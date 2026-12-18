@@ -1,0 +1,20 @@
+{
+  "30e9025e-2d29-4085-9bda-00e195a61337": {
+    "sandboxId": "imyf38cwx3harjuf9hv48",
+    "templateId": "base",
+    "createdAt": 1797568214997,
+    "status": "ready"
+  },
+  "645c0617-9fb3-4425-8de6-06b0ffd479dc": {
+    "sandboxId": "i5d9k35st76h9qt198v38",
+    "templateId": "base",
+    "createdAt": 1797569331939,
+    "status": "ready"
+  },
+  "d0f8a8f8-6993-4a4e-a355-47c515082f13": {
+    "sandboxId": "irhnll4ky7y3jfzzyq8eb",
+    "templateId": "base",
+    "createdAt": 1797570022777,
+    "status": "ready"
+  }
+}

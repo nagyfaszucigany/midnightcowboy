@@ -1,0 +1,446 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FitAddon } from '@xterm/addon-fit';
+import { Terminal, type ITheme } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
+import { buildWorkspaceWsUrl } from '../lib/workspaceApi';
+import { ICONS, SvgIcon } from './Icons';
+
+interface PtyTerminalProps {
+  workspaceId: string;
+  theme: 'Dark' | 'Light';
+  fontSize?: number;
+  reconnectNonce?: number;
+}
+
+const DARK_TERMINAL_THEME: ITheme = {
+  background: '#000000',
+  foreground: '#f5f5f7',
+  cursor: '#0a84ff',
+  cursorAccent: '#000000',
+  selectionBackground: 'rgba(10, 132, 255, 0.35)',
+  black: '#1c1c1e',
+  red: '#ff453a',
+  green: '#30d158',
+  yellow: '#ffd60a',
+  blue: '#0a84ff',
+  magenta: '#bf5af2',
+  cyan: '#64d2ff',
+  white: '#f5f5f7',
+  brightBlack: '#8e8e93',
+  brightRed: '#ff6961',
+  brightGreen: '#4cd964',
+  brightYellow: '#ffe620',
+  brightBlue: '#409cff',
+  brightMagenta: '#da8fff',
+  brightCyan: '#70d7ff',
+  brightWhite: '#ffffff',
+};
+
+const LIGHT_TERMINAL_THEME: ITheme = {
+  background: '#ffffff',
+  foreground: '#1c1c1e',
+  cursor: '#0a84ff',
+  cursorAccent: '#ffffff',
+  selectionBackground: 'rgba(10, 132, 255, 0.25)',
+  black: '#1c1c1e',
+  red: '#ff3b30',
+  green: '#34c759',
+  yellow: '#ffcc00',
+  blue: '#007aff',
+  magenta: '#af52de',
+  cyan: '#32ade6',
+  white: '#8e8e93',
+  brightBlack: '#636366',
+  brightRed: '#ff453a',
+  brightGreen: '#30d158',
+  brightYellow: '#ffd60a',
+  brightBlue: '#0a84ff',
+  brightMagenta: '#bf5af2',
+  brightCyan: '#64d2ff',
+  brightWhite: '#1c1c1e',
+};
+
+export function PtyTerminal({
+  workspaceId,
+  theme,
+  fontSize = 13,
+  reconnectNonce = 0,
+}: PtyTerminalProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const terminalRef = useRef<Terminal | null>(null);
+  const fitAddonRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const attemptRef = useRef<number>(0);
+  const disposedRef = useRef<boolean>(false);
+  const [copiedNotice, setCopiedNotice] = useState<string>('');
+
+  const focusTerminal = useCallback(() => {
+    terminalRef.current?.focus();
+  }, []);
+
+  const pasteText = useCallback((raw: string) => {
+    const term = terminalRef.current;
+    const ws = wsRef.current;
+    if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const normalized = raw.replace(/\r?\n/g, '\r');
+    const payload = term.modes.bracketedPasteMode
+      ? `\x1b[200~${normalized}\x1b[201~`
+      : normalized;
+    ws.send(JSON.stringify({ type: 'input', data: payload }));
+    term.focus();
+  }, []);
+
+  const pasteFromClipboard = useCallback(async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          pasteText(text);
+          return;
+        }
+      }
+      const term = terminalRef.current;
+      term?.focus();
+      document.execCommand('paste');
+    } catch {
+      terminalRef.current?.focus();
+    }
+  }, [pasteText]);
+
+  const handleCopySelection = useCallback(async () => {
+    const term = terminalRef.current;
+    if (!term) return;
+    const selection = term.getSelection();
+    if (!selection) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(selection);
+      } else {
+        const helper = document.createElement('textarea');
+        helper.value = selection;
+        helper.style.position = 'fixed';
+        helper.style.opacity = '0';
+        document.body.appendChild(helper);
+        helper.select();
+        document.execCommand('copy');
+        document.body.removeChild(helper);
+      }
+      setCopiedNotice('Copied');
+      window.setTimeout(() => setCopiedNotice(''), 1200);
+    } catch {
+      setCopiedNotice('');
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    disposedRef.current = false;
+
+    const isDark = theme === 'Dark';
+    const term = new Terminal({
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+      fontSize,
+      lineHeight: 1.32,
+      letterSpacing: 0,
+      scrollback: 5000,
+      convertEol: false,
+      allowTransparency: false,
+      macOptionIsMeta: true,
+      rightClickSelectsWord: true,
+      theme: isDark ? DARK_TERMINAL_THEME : LIGHT_TERMINAL_THEME,
+    });
+
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(el);
+    try {
+      fitAddon.fit();
+    } catch {
+      term.resize(80, 24);
+    }
+
+    terminalRef.current = term;
+    fitAddonRef.current = fitAddon;
+
+    let activeWs: WebSocket | null = null;
+
+    const sendResize = () => {
+      try {
+        fitAddon.fit();
+        if (activeWs && activeWs.readyState === WebSocket.OPEN && term.cols > 0 && term.rows > 0) {
+          activeWs.send(
+            JSON.stringify({
+              type: 'resize',
+              cols: term.cols,
+              rows: term.rows,
+            }),
+          );
+        }
+      } catch {
+        return;
+      }
+    };
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimerRef.current !== null) {
+        window.clearInterval(heartbeatTimerRef.current);
+        heartbeatTimerRef.current = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposedRef.current) return;
+      clearReconnectTimer();
+      const attempt = attemptRef.current;
+      attemptRef.current = attempt + 1;
+      const delay = Math.min(1500, 120 * 2 ** Math.min(attempt, 4));
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!disposedRef.current) connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposedRef.current) return;
+      clearReconnectTimer();
+      const previous = activeWs;
+      if (previous) {
+        previous.onopen = null;
+        previous.onmessage = null;
+        previous.onclose = null;
+        previous.onerror = null;
+        if (
+          previous.readyState === WebSocket.OPEN ||
+          previous.readyState === WebSocket.CONNECTING
+        ) {
+          try {
+            previous.close();
+          } catch {
+            activeWs = null;
+          }
+        }
+      }
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(buildWorkspaceWsUrl(workspaceId, 'terminal'));
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      activeWs = ws;
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (disposedRef.current || activeWs !== ws) return;
+        attemptRef.current = 0;
+        sendResize();
+      };
+
+      ws.onmessage = (event) => {
+        if (activeWs !== ws) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as { type?: string; data?: string };
+          if (msg.type === 'output' && typeof msg.data === 'string') {
+            term.write(msg.data);
+          }
+        } catch {
+          return;
+        }
+      };
+
+      ws.onclose = () => {
+        if (activeWs !== ws) return;
+        if (disposedRef.current) return;
+        scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        if (activeWs !== ws) return;
+        try {
+          ws.close();
+        } catch {
+          scheduleReconnect();
+        }
+      };
+    };
+
+    const dataDisposable = term.onData((data) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', data }));
+      }
+    });
+
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== 'keydown') return true;
+      const key = event.key.toLowerCase();
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && !event.altKey && key === 'v') {
+        event.preventDefault();
+        void pasteFromClipboard();
+        return false;
+      }
+      if (event.shiftKey && !mod && !event.altKey && key === 'insert') {
+        event.preventDefault();
+        void pasteFromClipboard();
+        return false;
+      }
+      if (mod && !event.altKey && key === 'c') {
+        if (term.hasSelection()) {
+          event.preventDefault();
+          void handleCopySelection();
+          return false;
+        }
+        return true;
+      }
+      return true;
+    });
+
+    const handlePasteEvent = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (typeof text === 'string' && text.length > 0) {
+        event.preventDefault();
+        pasteText(text);
+      }
+    };
+
+    el.addEventListener('paste', handlePasteEvent, true);
+    term.element?.addEventListener('paste', handlePasteEvent, true);
+
+    const handleContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      if (term.hasSelection()) {
+        void handleCopySelection();
+        term.clearSelection();
+      } else {
+        void pasteFromClipboard();
+      }
+    };
+    el.addEventListener('contextmenu', handleContextMenu);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            sendResize();
+          })
+        : null;
+    ro?.observe(el);
+
+    const onWindowResize = () => sendResize();
+    window.addEventListener('resize', onWindowResize);
+    window.visualViewport?.addEventListener('resize', onWindowResize);
+
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        attemptRef.current = 0;
+        connect();
+      } else {
+        sendResize();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onVisibility);
+    window.addEventListener('online', onVisibility);
+    window.addEventListener('focus', onVisibility);
+
+    heartbeatTimerRef.current = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 20_000);
+
+    connect();
+
+    return () => {
+      disposedRef.current = true;
+      clearReconnectTimer();
+      clearHeartbeat();
+      ro?.disconnect();
+      window.removeEventListener('resize', onWindowResize);
+      window.visualViewport?.removeEventListener('resize', onWindowResize);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onVisibility);
+      window.removeEventListener('online', onVisibility);
+      window.removeEventListener('focus', onVisibility);
+      el.removeEventListener('paste', handlePasteEvent, true);
+      term.element?.removeEventListener('paste', handlePasteEvent, true);
+      el.removeEventListener('contextmenu', handleContextMenu);
+      dataDisposable.dispose();
+      const ws = activeWs;
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          try {
+            ws.close();
+          } catch {
+            return;
+          }
+        }
+      }
+      wsRef.current = null;
+      term.dispose();
+      terminalRef.current = null;
+      fitAddonRef.current = null;
+    };
+  }, [workspaceId, reconnectNonce, fontSize, theme, pasteFromClipboard, handleCopySelection, pasteText]);
+
+  useEffect(() => {
+    if (!reconnectNonce) return;
+    attemptRef.current = 0;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'resize', cols: terminalRef.current?.cols ?? 80, rows: terminalRef.current?.rows ?? 24 }));
+    }
+  }, [reconnectNonce]);
+
+  return (
+    <div className="relative flex h-full w-full flex-col bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]">
+      <div
+        ref={containerRef}
+        onClick={focusTerminal}
+        className="flex-1 min-h-0 w-full overflow-hidden px-1.5 pb-1.5 pt-1"
+      />
+      <div className="flex items-center justify-end gap-2 border-t border-[var(--ide-border)] bg-[var(--ide-terminal-panel)] px-3 py-1.5 shrink-0">
+        {copiedNotice && (
+          <span className="mr-auto text-[11px] font-medium text-[var(--ide-terminal-green)]">{copiedNotice}</span>
+        )}
+        <button
+          type="button"
+          onClick={() => void handleCopySelection()}
+          aria-label="Copy terminal selection"
+          className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+        >
+          <SvgIcon d={ICONS.clipboard} size={13} />
+          <span>Copy</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => void pasteFromClipboard()}
+          aria-label="Paste into terminal"
+          className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+        >
+          <SvgIcon d={ICONS.clipboard} size={13} />
+          <span>Paste</span>
+        </button>
+      </div>
+    </div>
+  );
+}

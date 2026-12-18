@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="theme-color" content="#000000" />
+    <title>Workspace IDE — Agent, Shell &amp; Preview</title>
+    <meta
+      name="description"
+      content="A responsive developer workspace IDE featuring an AI coding agent, multi-file code editor, interactive shell, live web preview, secrets manager, and publishing tools."
+    />
+    <meta property="og:title" content="Workspace IDE — Agent, Shell &amp; Preview" />
+    <meta
+      property="og:description"
+      content="A responsive developer workspace IDE featuring an AI coding agent, multi-file code editor, interactive shell, live web preview, secrets manager, and publishing tools."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        try {
+          var raw = window.localStorage.getItem('workspace_ide_settings_v1');
+          var theme = raw ? JSON.parse(raw).theme : 'Dark';
+          document.documentElement.classList.toggle('dark', theme !== 'Light');
+        } catch (e) {
+          document.documentElement.classList.add('dark');
+        }
+        var prevent = function (event) {
+          if (event.touches && event.touches.length > 1) {
+            event.preventDefault();
+          }
+        };
+        document.addEventListener('gesturestart', function (event) {
+          event.preventDefault();
+        });
+        document.addEventListener('gesturechange', function (event) {
+          event.preventDefault();
+        });
+        document.addEventListener('gestureend', function (event) {
+          event.preventDefault();
+        });
+        document.addEventListener('touchmove', prevent, { passive: false });
+        document.addEventListener(
+          'wheel',
+          function (event) {
+            if (event.ctrlKey || event.metaKey) {
+              event.preventDefault();
+            }
+          },
+          { passive: false },
+        );
+        var isEditable = function (target) {
+          if (!target || !target.tagName) return false;
+          var tag = target.tagName.toUpperCase();
+          return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable === true;
+        };
+        document.addEventListener(
+          'touchstart',
+          function (event) {
+            if (event.touches && event.touches.length > 1 && !isEditable(event.target)) {
+              event.preventDefault();
+            }
+          },
+          { passive: false },
+        );
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

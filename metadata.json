@@ -1,0 +1,8 @@
+{
+  "name": "Workspace IDE",
+  "description": "A responsive developer workspace IDE featuring an AI coding agent, multi-file code editor, interactive shell, live web preview, secrets manager, and publishing controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

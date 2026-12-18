@@ -1,0 +1,3334 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  bundleWebPreviewHtml,
+  computeWorkspaceMetrics,
+  encodeOpenSshEd25519PublicKey,
+  encodePkcs8PrivateKeyPem,
+  getNixConfigFileNames,
+  normalizeAndValidatePublishDomain,
+  validateEnvVarKey,
+} from '../../lib/workspaceLogic';
+import type {
+  NixSearchResult,
+  PackageManagerId,
+  WorkspaceNixInstallResponse,
+  WorkspacePythonInstallResponse,
+  WorkspaceRuntimeEntry,
+} from '../../lib/workspaceApi';
+import type {
+  DeploymentRecord,
+  SecretEntry,
+  SshKeyRecord,
+  UserSettingsState,
+  WorkflowItem,
+  WorkspaceFile,
+} from '../../types/workspace';
+import { ICONS, NixFlakeIcon, SvgIcon } from '../Icons';
+import { PtyTerminal } from '../PtyTerminal';
+import { Toggle } from '../Toggle';
+
+
+interface PreviewPaneProps {
+  files: Record<string, WorkspaceFile>;
+  isRunning: boolean;
+  previewRevision: number;
+  pipActive: boolean;
+  suppressIframe?: boolean;
+  workspaceId?: string | null;
+  liveUrl?: string | null;
+  proxyUrl?: string | null;
+  previewPort?: number;
+  openPorts?: number[];
+  previewSourceMode?: 'live' | 'static';
+  onChangePreviewPort?: (port: number) => void;
+  onChangePreviewMode?: (mode: 'live' | 'static') => void;
+  onScanPorts?: () => void;
+  onToggleRun: () => void;
+  onRefreshPreview: () => void;
+  onTogglePip: () => void;
+  onOpenEditor: (fileName: string) => void;
+}
+
+export function PreviewPane({
+  files,
+  isRunning,
+  previewRevision,
+  pipActive,
+  suppressIframe = false,
+  workspaceId = null,
+  liveUrl = null,
+  proxyUrl = null,
+  previewPort = 3000,
+  openPorts = [],
+  previewSourceMode = 'static',
+  onChangePreviewPort,
+  onChangePreviewMode,
+  onScanPorts,
+  onToggleRun,
+  onRefreshPreview,
+  onTogglePip,
+  onOpenEditor,
+}: PreviewPaneProps) {
+  const [portInput, setPortInput] = useState(String(previewPort));
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useEffect(() => {
+    setPortInput(String(previewPort));
+  }, [previewPort]);
+
+  const useLiveRemote = Boolean(
+    workspaceId && previewSourceMode === 'live' && (proxyUrl || liveUrl),
+  );
+
+  const bundledHtml = useMemo(
+    () =>
+      isRunning && !suppressIframe && !useLiveRemote
+        ? bundleWebPreviewHtml(files)
+        : '',
+    [files, isRunning, suppressIframe, useLiveRemote],
+  );
+
+  const portSuggestions = useMemo(() => {
+    const merged = new Set<number>([...openPorts, 3000, 5173, 8000]);
+    return Array.from(merged).sort((a, b) => a - b);
+  }, [openPorts]);
+
+  const handlePortSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number.parseInt(portInput, 10);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 65535) {
+      onChangePreviewPort?.(parsed);
+      onChangePreviewMode?.('live');
+    }
+  };
+
+  const handleCopyUrl = async () => {
+    if (!liveUrl || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(liveUrl);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 1500);
+    } catch {
+    }
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ide-border)] px-3 py-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <SvgIcon d={ICONS.monitor} size={16} className="text-[var(--ide-text-muted)] shrink-0" />
+          <span className="truncate text-xs font-medium text-[var(--ide-text-secondary)] font-mono">
+            {useLiveRemote
+              ? `Live · :${previewPort}`
+              : 'Preview · index.html'}
+          </span>
+          {workspaceId && onChangePreviewMode && (
+            <div
+              role="group"
+              aria-label="Preview source mode"
+              className="flex items-center gap-0.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={previewSourceMode === 'live'}
+                onClick={() => onChangePreviewMode('live')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                  previewSourceMode === 'live'
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                Live Port
+              </button>
+              <button
+                type="button"
+                aria-pressed={previewSourceMode === 'static'}
+                onClick={() => onChangePreviewMode('static')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                  previewSourceMode === 'static'
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                Static HTML
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {useLiveRemote && liveUrl && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleCopyUrl()}
+                className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+              >
+                {copiedUrl ? 'Copied' : 'Copy URL'}
+              </button>
+              <a
+                href={liveUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] whitespace-nowrap"
+              >
+                Open
+              </a>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onRefreshPreview}
+            aria-label="Reload preview"
+            className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+          >
+            Reload
+          </button>
+          <button
+            type="button"
+            onClick={onTogglePip}
+            aria-pressed={pipActive}
+            className={`flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
+              pipActive
+                ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-accent)]'
+                : 'border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
+            }`}
+          >
+            PiP
+          </button>
+          <button
+            type="button"
+            onClick={onToggleRun}
+            className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
+              isRunning
+                ? 'bg-[var(--ide-red)] hover:opacity-90'
+                : 'bg-[var(--ide-green)] hover:opacity-90'
+            }`}
+          >
+            <SvgIcon d={isRunning ? ICONS.stopSquare : ICONS.playSmall} size={12} />
+            <span>{isRunning ? 'Stop' : 'Run'}</span>
+          </button>
+        </div>
+      </div>
+
+      {workspaceId && previewSourceMode === 'live' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ide-border-subtle)] bg-[var(--ide-bg-secondary)] px-3 py-1.5 shrink-0">
+          <form onSubmit={handlePortSubmit} className="flex items-center gap-1.5">
+            <label htmlFor="preview-port-input" className="text-[11px] font-medium text-[var(--ide-text-muted)]">
+              Port
+            </label>
+            <input
+              id="preview-port-input"
+              type="number"
+              min={1}
+              max={65535}
+              value={portInput}
+              onChange={(e) => setPortInput(e.target.value)}
+              className="h-7 w-20 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 font-mono text-xs text-[var(--ide-text-primary)]"
+            />
+            <button
+              type="submit"
+              className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+            >
+              Connect
+            </button>
+            <div className="hidden sm:flex items-center gap-1 ml-1">
+              {portSuggestions.map((p) => {
+                const isDetected = openPorts.includes(p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => {
+                      setPortInput(String(p));
+                      onChangePreviewPort?.(p);
+                    }}
+                    className={`h-6 rounded px-2 font-mono text-[11px] cursor-pointer border ${
+                      previewPort === p
+                        ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                        : isDetected
+                          ? 'border-[var(--ide-green-border)] bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                          : 'border-[var(--ide-border)] text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                    }`}
+                  >
+                    :{p}
+                  </button>
+                );
+              })}
+            </div>
+          </form>
+
+          <div className="flex items-center gap-2 min-w-0">
+            {liveUrl && (
+              <span className="hidden md:inline truncate max-w-xs font-mono text-[11px] text-[var(--ide-text-muted)]">
+                {liveUrl}
+              </span>
+            )}
+            {onScanPorts && (
+              <button
+                type="button"
+                onClick={onScanPorts}
+                className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+              >
+                Scan ports
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {isRunning ? (
+        suppressIframe ? (
+          <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
+              <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-green)]" />
+            </div>
+            <h3 className="text-sm font-semibold text-[var(--ide-text-primary)]">
+              Preview is running in another panel
+            </h3>
+            <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--ide-text-muted)]">
+              The active Preview tab is displaying the live frame so scripts and console output do not execute twice.
+            </p>
+          </div>
+        ) : useLiveRemote ? (
+          <div className="flex-1 min-h-0 bg-white">
+            <iframe
+              key={`${previewRevision}-${previewPort}-${proxyUrl ?? liveUrl ?? ''}`}
+              title="Live Sandbox App Preview"
+              src={proxyUrl || liveUrl || undefined}
+              allow="clipboard-read; clipboard-write"
+              className="h-full w-full border-0"
+            />
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 bg-white">
+            <iframe
+              key={previewRevision}
+              title="Live App Preview"
+              sandbox="allow-scripts allow-forms allow-modals allow-same-origin"
+              srcDoc={bundledHtml}
+              className="h-full w-full border-0"
+            />
+          </div>
+        )
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
+            <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-text-muted)]" />
+          </div>
+          <h3 className="text-sm font-semibold text-[var(--ide-text-primary)]">
+            Preview is stopped
+          </h3>
+          <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--ide-text-muted)]">
+            {workspaceId && previewSourceMode === 'live'
+              ? `Press Run to attach the live preview to sandbox port ${previewPort} (with WebSocket HMR forwarding).`
+              : 'Press Run to bundle index.html, styles.css, and script.js into the live preview frame.'}
+          </p>
+          <div className="mt-4 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleRun}
+              className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-4 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
+            >
+              <SvgIcon d={ICONS.playSmall} size={12} />
+              <span>Run preview</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenEditor('index.html')}
+              className="flex h-9 items-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            >
+              Edit index.html
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+interface SecretsPaneProps {
+  secrets: SecretEntry[];
+  onSaveSecret: (key: string, value: string, isConfig: boolean) => void;
+  onDeleteSecret: (id: string) => void;
+}
+
+export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPaneProps) {
+  const [keyInput, setKeyInput] = useState('');
+  const [valInput, setValInput] = useState('');
+  const [isConfig, setIsConfig] = useState(false);
+  const [error, setError] = useState('');
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyAnnouncement, setCopyAnnouncement] = useState('');
+  const [copyError, setCopyError] = useState('');
+
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const activeIds = new Set(secrets.map((s) => s.id));
+    setRevealedIds((prev) => {
+      const prevKeys = Object.keys(prev);
+      if (prevKeys.every((id) => activeIds.has(id))) return prev;
+      const next: Record<string, boolean> = {};
+      for (const id of prevKeys) {
+        if (activeIds.has(id) && prev[id]) {
+          next[id] = true;
+        }
+      }
+      return next;
+    });
+  }, [secrets]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleAdd = (e: React.FormEvent) => {
+    e.preventDefault();
+    const result = validateEnvVarKey(keyInput);
+    if (!result.ok) {
+      setError(result.error);
+      keyInputRef.current?.focus();
+      return;
+    }
+    onSaveSecret(result.key, valInput, isConfig);
+    setKeyInput('');
+    setValInput('');
+    setError('');
+  };
+
+  const handleCopy = async (item: SecretEntry) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopyError('');
+
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setCopiedId(null);
+      const msg = `Unable to copy ${item.key}: clipboard access is unavailable.`;
+      setCopyError(msg);
+      setCopyAnnouncement(msg);
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(item.value);
+      setCopiedId(item.id);
+      setCopyAnnouncement(`Copied ${item.key} to clipboard.`);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(null);
+        setCopyAnnouncement('');
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      setCopiedId(null);
+      const msg = `Unable to copy ${item.key}: clipboard permission denied.`;
+      setCopyError(msg);
+      setCopyAnnouncement(msg);
+    }
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
+      <div>
+        <h2 className="text-base font-semibold">Secrets &amp; Environment Configs</h2>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--ide-text-muted)]">
+          Variables stored here are persisted locally for your workspace environment and shell.
+        </p>
+      </div>
+
+      <form
+        onSubmit={handleAdd}
+        noValidate
+        className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5 space-y-3"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold">
+            Add {isConfig ? 'Configuration Variable' : 'Secret'}
+          </span>
+          <div
+            role="group"
+            aria-label="Variable type"
+            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={!isConfig}
+              onClick={() => setIsConfig(false)}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                !isConfig
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
+            >
+              Secret
+            </button>
+            <button
+              type="button"
+              aria-pressed={isConfig}
+              onClick={() => setIsConfig(true)}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                isConfig
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
+            >
+              Config
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div>
+            <label htmlFor="secret-key-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+              Variable Key
+            </label>
+            <input
+              ref={keyInputRef}
+              id="secret-key-input"
+              type="text"
+              value={keyInput}
+              onChange={(e) => {
+                setKeyInput(e.target.value);
+                setError('');
+              }}
+              placeholder="KEY_NAME"
+              required
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? 'secret-form-error' : undefined}
+              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+            />
+          </div>
+          <div>
+            <label htmlFor="secret-value-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+              Variable Value
+            </label>
+            <input
+              id="secret-value-input"
+              type={isConfig ? 'text' : 'password'}
+              value={valInput}
+              onChange={(e) => {
+                setValInput(e.target.value);
+                setError('');
+              }}
+              placeholder={isConfig ? 'Value (can be empty)' : 'Secret value'}
+              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+            />
+          </div>
+        </div>
+
+        {error && (
+          <p id="secret-form-error" role="alert" className="text-xs text-[var(--ide-red)]">
+            {error}
+          </p>
+        )}
+
+        <button
+          type="submit"
+          className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap"
+        >
+          <SvgIcon d={ICONS.plus} size={14} />
+          <span>Save {isConfig ? 'Config' : 'Secret'}</span>
+        </button>
+      </form>
+
+      <div role="status" aria-live="polite" className="sr-only">
+        {copyAnnouncement}
+      </div>
+      {copyError && (
+        <p role="alert" className="text-xs text-[var(--ide-red)]">
+          {copyError}
+        </p>
+      )}
+
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+          Stored Variables ({secrets.length})
+        </h3>
+        {secrets.map((item) => {
+          const isRevealed = item.isConfig || !!revealedIds[item.id];
+          const isCopied = copiedId === item.id;
+          return (
+            <div
+              key={item.id}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-2.5"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="truncate font-mono text-xs font-semibold text-[var(--ide-text-primary)]">
+                    {item.key}
+                  </span>
+                  <span className="text-[11px] text-[var(--ide-text-muted)]">
+                    · {item.isConfig ? 'Config' : 'Secret'}
+                  </span>
+                </div>
+                <p className="mt-0.5 truncate font-mono text-xs text-[var(--ide-text-secondary)]">
+                  {isRevealed ? (
+                    item.value === '' ? (
+                      <span className="italic text-[var(--ide-text-muted)]">(empty)</span>
+                    ) : (
+                      item.value
+                    )
+                  ) : (
+                    '••••••••••••••••'
+                  )}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {!item.isConfig && (
+                  <button
+                    type="button"
+                    aria-label={isRevealed ? `Hide ${item.key}` : `Reveal ${item.key}`}
+                    aria-pressed={isRevealed}
+                    onClick={() =>
+                      setRevealedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                    }
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                  >
+                    <SvgIcon d={isRevealed ? ICONS.eyeOff : ICONS.eye} size={15} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label={isCopied ? `Copied ${item.key}` : `Copy ${item.key}`}
+                  onClick={() => void handleCopy(item)}
+                  className="flex h-8 items-center justify-center rounded-lg px-2 text-xs text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                >
+                  {isCopied ? (
+                    <span className="text-[var(--ide-green)] font-medium">Copied</span>
+                  ) : (
+                    <SvgIcon d={ICONS.copy} size={14} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Delete ${item.key}`}
+                  onClick={() => onDeleteSecret(item.id)}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-red-soft)] hover:text-[var(--ide-red)] cursor-pointer"
+                >
+                  <SvgIcon d={ICONS.trash} size={14} />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+        {secrets.length === 0 && (
+          <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
+            No secrets or configuration variables added yet.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+interface ShellPaneProps {
+  lines: string[];
+  onExecute: (cmd: string) => void;
+  onClear: () => void;
+  workspaceId?: string | null;
+  workspaceStatus?: string;
+  theme?: 'Dark' | 'Light';
+  ptyReconnectNonce?: number;
+  onConnectWorkspace?: () => void;
+}
+
+export function ShellPane({
+  lines,
+  onExecute,
+  onClear,
+  workspaceId = null,
+  theme = 'Dark',
+  ptyReconnectNonce = 0,
+  onConnectWorkspace,
+}: ShellPaneProps) {
+  const [command, setCommand] = useState('');
+  const [history, setHistory] = useState<string[]>([]);
+  const [histCursor, setHistCursor] = useState(-1);
+  const [cloudTab, setCloudTab] = useState<'terminal' | 'console'>('terminal');
+
+  const draftRef = useRef<string>('');
+  const outputRef = useRef<HTMLDivElement>(null);
+  const shouldStickToBottomRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    const el = outputRef.current;
+    if (!el || !shouldStickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [lines]);
+
+  const handleOutputScroll = () => {
+    const el = outputRef.current;
+    if (!el) return;
+    shouldStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = command.trim();
+    if (!trimmed) return;
+    shouldStickToBottomRef.current = true;
+    setHistory((prev) => (prev[0] === trimmed ? prev : [trimmed, ...prev].slice(0, 50)));
+    setHistCursor(-1);
+    draftRef.current = '';
+    setCommand('');
+    onExecute(trimmed);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (history.length === 0) return;
+      if (histCursor === -1) {
+        draftRef.current = command;
+      }
+      const next = Math.min(histCursor + 1, history.length - 1);
+      setHistCursor(next);
+      setCommand(history[next] ?? '');
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (histCursor <= -1) {
+        return;
+      }
+      const next = histCursor - 1;
+      if (next < 0) {
+        setHistCursor(-1);
+        setCommand(draftRef.current);
+      } else {
+        setHistCursor(next);
+        setCommand(history[next] ?? '');
+      }
+    }
+  };
+
+  if (workspaceId) {
+    return (
+      <div className="flex h-full w-full flex-col bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--ide-border)] px-3 py-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <SvgIcon d={ICONS.shell} size={14} className="text-[var(--ide-terminal-green)] shrink-0" />
+            <span className="truncate font-mono text-xs font-semibold">
+              sandbox:{workspaceId.slice(0, 8)}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setCloudTab('terminal')}
+                className={`rounded px-2 py-0.5 font-medium cursor-pointer ${
+                  cloudTab === 'terminal'
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                Terminal
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloudTab('console')}
+                className={`rounded px-2 py-0.5 font-medium cursor-pointer ${
+                  cloudTab === 'console'
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                Console ({lines.length})
+              </button>
+            </div>
+            {cloudTab === 'console' && (
+              <button
+                type="button"
+                onClick={() => {
+                  shouldStickToBottomRef.current = true;
+                  onClear();
+                }}
+                aria-label="Clear console output"
+                className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+              >
+                <SvgIcon d={ICONS.trash} size={12} />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className={`flex-1 min-h-0 ${cloudTab === 'terminal' ? 'block' : 'hidden'}`}>
+          <PtyTerminal
+            workspaceId={workspaceId}
+            theme={theme}
+            reconnectNonce={ptyReconnectNonce}
+          />
+        </div>
+        {cloudTab === 'console' && (
+          <div
+            ref={outputRef}
+            onScroll={handleOutputScroll}
+            className="flex-1 overflow-y-auto p-3 font-mono text-xs leading-relaxed space-y-1"
+          >
+            {lines.map((line, i) => (
+              <div key={i} className="whitespace-pre-wrap break-all">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--ide-border)] px-3 py-2 shrink-0">
+        <div className="flex items-center gap-2">
+          <SvgIcon d={ICONS.shell} size={14} className="text-[var(--ide-terminal-green)]" />
+          <span className="font-mono text-xs font-semibold">workspace:~$</span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {onConnectWorkspace && (
+            <button
+              type="button"
+              onClick={onConnectWorkspace}
+              className="h-7 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
+            >
+              Connect Sandbox
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              shouldStickToBottomRef.current = true;
+              onExecute('help');
+            }}
+            className="h-7 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+          >
+            Help
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              shouldStickToBottomRef.current = true;
+              onClear();
+            }}
+            aria-label="Clear terminal output"
+            className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+          >
+            <SvgIcon d={ICONS.trash} size={12} />
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={outputRef}
+        onScroll={handleOutputScroll}
+        className="flex-1 overflow-y-auto p-3 font-mono text-xs leading-relaxed space-y-1"
+      >
+        {lines.map((line, i) => (
+          <div key={i} className="whitespace-pre-wrap break-all">
+            {line}
+          </div>
+        ))}
+      </div>
+
+      <form
+        onSubmit={handleSubmit}
+        className="flex items-center gap-2 border-t border-[var(--ide-border)] bg-[var(--ide-terminal-panel)] px-3 py-2 shrink-0"
+      >
+        <span className="font-mono text-xs font-semibold text-[var(--ide-terminal-green)] shrink-0">$</span>
+        <input
+          type="text"
+          value={command}
+          onChange={(e) => {
+            const val = e.target.value;
+            setCommand(val);
+            setHistCursor(-1);
+            draftRef.current = val;
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder="Type a command (ls, cat README.md, grep, run, help)..."
+          aria-label="Terminal command input"
+          className="borderless-focus flex-1 bg-transparent font-mono text-xs text-[var(--ide-terminal-fg)] placeholder:text-[var(--ide-text-muted)]"
+        />
+        <button
+          type="submit"
+          className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Run
+        </button>
+      </form>
+    </div>
+  );
+}
+
+
+interface PublishingPaneProps {
+  workspaceId: string | null;
+  secrets: SecretEntry[];
+  deployments: DeploymentRecord[];
+  onPublish: (payload: {
+    domain: string;
+    access: 'Public' | 'Private';
+    deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
+    buildCommand: string;
+    runCommand: string;
+    portMapping: string;
+  }) => Promise<{ ok: boolean; error?: string; deployment?: DeploymentRecord }>;
+  onStopDeployment: (deployId: string) => Promise<void>;
+  onFetchLogs: (
+    deployId: string,
+  ) => Promise<{ status: string; buildLog: string; runtimeLog: string }>;
+  onRefreshDeployments: () => Promise<void>;
+}
+
+export function PublishingPane({
+  workspaceId,
+  secrets,
+  deployments,
+  onPublish,
+  onStopDeployment,
+  onFetchLogs,
+  onRefreshDeployments,
+}: PublishingPaneProps) {
+  const [domain, setDomain] = useState('');
+  const [domainError, setDomainError] = useState('');
+  const [access, setAccess] = useState<'Public' | 'Private'>('Public');
+  const [deploymentType, setDeploymentType] =
+    useState<'Autoscale' | 'Reserved VM' | 'Static'>('Autoscale');
+  const [buildCommand, setBuildCommand] = useState('');
+  const [runCommand, setRunCommand] = useState('python3 -m http.server $PORT');
+  const [portConfig, setPortConfig] = useState('3000 -> 80');
+  const [showAdvanced, setShowAdvanced] = useState(true);
+  const [publishing, setPublishing] = useState(false);
+  const [publishNotice, setPublishNotice] = useState('');
+  const [publishError, setPublishError] = useState('');
+  const [expandedLogsId, setExpandedLogsId] = useState<string | null>(null);
+  const [logsById, setLogsById] = useState<
+    Record<string, { status: string; buildLog: string; runtimeLog: string }>
+  >({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const domainInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePublish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validation = normalizeAndValidatePublishDomain(domain);
+    if (!validation.ok) {
+      setDomainError(validation.error);
+      setPublishNotice('');
+      setPublishError('');
+      domainInputRef.current?.focus();
+      return;
+    }
+
+    setDomainError('');
+    setPublishError('');
+    setPublishNotice('');
+    setDomain(validation.host);
+    setPublishing(true);
+    try {
+      const res = await onPublish({
+        domain: validation.host,
+        access,
+        deploymentType,
+        buildCommand,
+        runCommand,
+        portMapping: portConfig.trim() || '3000 -> 80',
+      });
+      if (res.ok && res.deployment) {
+        setPublishNotice(`Deployment is live at ${res.deployment.url}`);
+        setExpandedLogsId(res.deployment.id);
+      } else {
+        setPublishError(res.error || 'Deployment failed. Inspect logs below.');
+        if (res.deployment) {
+          setExpandedLogsId(res.deployment.id);
+        }
+      }
+    } catch (err) {
+      setPublishError(
+        err instanceof Error ? err.message : 'Failed to publish deployment.',
+      );
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleToggleLogs = async (deployId: string) => {
+    if (expandedLogsId === deployId) {
+      setExpandedLogsId(null);
+      return;
+    }
+    setExpandedLogsId(deployId);
+    if (workspaceId) {
+      try {
+        const data = await onFetchLogs(deployId);
+        setLogsById((prev) => ({ ...prev, [deployId]: data }));
+      } catch {
+      }
+    }
+  };
+
+  const formatShareHref = (d: DeploymentRecord): string => {
+    const base = d.url;
+    if (d.access === 'Private' && d.accessToken && base.startsWith('/apps/')) {
+      return `${base}?token=${encodeURIComponent(d.accessToken)}`;
+    }
+    return base;
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold">Publish Workspace App</h2>
+          <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
+            Build inside your cloud sandbox, inject Secrets into .env, and serve a live endpoint.
+          </p>
+        </div>
+        {workspaceId && (
+          <button
+            type="button"
+            onClick={() => void onRefreshDeployments()}
+            className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+          >
+            Refresh Status
+          </button>
+        )}
+      </div>
+
+      <form
+        onSubmit={(e) => void handlePublish(e)}
+        noValidate
+        className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-4"
+      >
+        <div>
+          <label
+            htmlFor="publish-domain"
+            className="block text-xs font-medium text-[var(--ide-text-secondary)] mb-1"
+          >
+            App Slug or Primary Domain
+          </label>
+          <input
+            ref={domainInputRef}
+            id="publish-domain"
+            type="text"
+            value={domain}
+            onChange={(e) => {
+              setDomain(e.target.value);
+              setDomainError('');
+            }}
+            placeholder="my-app"
+            required
+            aria-invalid={Boolean(domainError)}
+            aria-describedby={domainError ? 'publish-domain-error' : undefined}
+            className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+          />
+          {domainError && (
+            <p id="publish-domain-error" role="alert" className="mt-1.5 text-xs text-[var(--ide-red)]">
+              {domainError}
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <p id="publish-access-label" className="text-xs font-medium">
+              App Access
+            </p>
+            <p className="text-[11px] text-[var(--ide-text-muted)]">
+              Private endpoints require a generated access token on /apps/.
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-labelledby="publish-access-label"
+            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+          >
+            {(['Public', 'Private'] as const).map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                aria-pressed={access === opt}
+                onClick={() => setAccess(opt)}
+                className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
+                  access === opt
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          aria-expanded={showAdvanced}
+          aria-controls="publish-advanced-settings"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="flex w-full items-center justify-between rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 py-2 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+        >
+          <span>Build &amp; runtime settings</span>
+          <SvgIcon d={showAdvanced ? ICONS.chevronUp : ICONS.chevronDown} size={14} />
+        </button>
+
+        {showAdvanced && (
+          <div
+            id="publish-advanced-settings"
+            className="space-y-3 border-t border-[var(--ide-border-subtle)] pt-3"
+          >
+            <div>
+              <span id="publish-deployment-type-label" className="block text-xs font-medium mb-1">
+                Deployment Type
+              </span>
+              <div
+                role="group"
+                aria-labelledby="publish-deployment-type-label"
+                className="grid grid-cols-3 gap-1.5"
+              >
+                {(['Autoscale', 'Reserved VM', 'Static'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    aria-pressed={deploymentType === t}
+                    onClick={() => setDeploymentType(t)}
+                    className={`h-8 rounded-lg border text-xs font-medium cursor-pointer ${
+                      deploymentType === t
+                        ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                        : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-secondary)]'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label htmlFor="publish-build-cmd" className="block text-xs font-medium mb-1">
+                  Build command (optional)
+                </label>
+                <input
+                  id="publish-build-cmd"
+                  type="text"
+                  value={buildCommand}
+                  onChange={(e) => setBuildCommand(e.target.value)}
+                  placeholder="e.g. npm run build"
+                  className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="publish-run-cmd" className="block text-xs font-medium mb-1">
+                  Run command
+                </label>
+                <input
+                  id="publish-run-cmd"
+                  type="text"
+                  value={runCommand}
+                  onChange={(e) => setRunCommand(e.target.value)}
+                  placeholder="uvicorn main:app --host 0.0.0.0 --port $PORT"
+                  className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="publish-port-mapping" className="block text-xs font-medium mb-1">
+                Port mapping
+              </label>
+              <input
+                id="publish-port-mapping"
+                type="text"
+                value={portConfig}
+                onChange={(e) => setPortConfig(e.target.value)}
+                className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+              />
+            </div>
+
+            <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5">
+              <p className="text-[11px] font-medium text-[var(--ide-text-muted)]">
+                Synced workspace variables ({secrets.length}):{' '}
+                <span className="font-mono text-[var(--ide-text-secondary)]">
+                  {secrets.map((s) => s.key).join(', ') || 'None'}
+                </span>
+              </p>
+            </div>
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={publishing}
+          className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[var(--ide-accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap disabled:opacity-60"
+        >
+          <SvgIcon d={ICONS.publish} size={15} />
+          <span>{publishing ? 'Building & launching...' : 'Publish live deployment'}</span>
+        </button>
+
+        {publishNotice && (
+          <p role="status" className="text-xs font-medium text-[var(--ide-green)]">
+            {publishNotice}
+          </p>
+        )}
+        {publishError && (
+          <p role="alert" className="text-xs font-medium text-[var(--ide-red)]">
+            {publishError}
+          </p>
+        )}
+      </form>
+
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+          Deployments ({deployments.length})
+        </h3>
+        {deployments.map((d) => {
+          const statusLabel = d.status ?? 'Live';
+          const liveHref = formatShareHref(d);
+          const logData = logsById[d.id];
+          const isExpanded = expandedLogsId === d.id;
+          return (
+            <div
+              key={d.id}
+              className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={liveHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="truncate font-mono text-xs font-semibold text-[var(--ide-accent)] hover:underline"
+                    >
+                      {d.url}
+                    </a>
+                    {d.directUrl && d.access === 'Public' && (
+                      <a
+                        href={d.directUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="rounded border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--ide-text-secondary)] hover:border-[var(--ide-accent)]"
+                      >
+                        Direct E2B URL
+                      </a>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[var(--ide-text-muted)]">
+                    {d.deploymentType} · {d.access}
+                    {d.portMapping ? ` · ${d.portMapping}` : ''} ·{' '}
+                    {new Date(d.publishedAt).toLocaleString()}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                      statusLabel === 'Live'
+                        ? 'bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                        : statusLabel === 'Failed'
+                          ? 'bg-[var(--ide-red-soft)] text-[var(--ide-red)]'
+                          : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                  {d.access === 'Private' && d.accessToken && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fullUrl = `${window.location.origin}${liveHref}`;
+                        void navigator.clipboard?.writeText(fullUrl);
+                        setCopiedId(d.id);
+                        setTimeout(() => setCopiedId(null), 1500);
+                      }}
+                      className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-1 text-[11px] hover:border-[var(--ide-accent)] cursor-pointer"
+                    >
+                      {copiedId === d.id ? 'Copied!' : 'Copy Token URL'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleLogs(d.id)}
+                    className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-1 text-[11px] hover:border-[var(--ide-accent)] cursor-pointer"
+                  >
+                    {isExpanded ? 'Hide Logs' : 'Logs'}
+                  </button>
+                  {statusLabel === 'Live' && workspaceId && (
+                    <button
+                      type="button"
+                      onClick={() => void onStopDeployment(d.id)}
+                      className="rounded-md border border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] px-2 py-1 text-[11px] text-[var(--ide-red)] hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
+                    >
+                      Stop
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isExpanded && (
+                <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-2.5 font-mono text-[11px] text-[var(--ide-text-secondary)] whitespace-pre-wrap">
+                  {[
+                    logData?.buildLog || d.buildLog,
+                    logData?.runtimeLog ? `=== Live Runtime Log ===\n${logData.runtimeLog}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n') || 'No deployment output captured.'}
+                </pre>
+              )}
+            </div>
+          );
+        })}
+        {deployments.length === 0 && (
+          <p className="text-xs text-[var(--ide-text-muted)]">No deployments published yet.</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+interface WorkflowsPaneProps {
+  workflows: WorkflowItem[];
+  onCreateWorkflow: (name: string, command: string, description: string) => void;
+  onRunWorkflow: (id: string) => void;
+}
+
+export function WorkflowsPane({
+  workflows,
+  onCreateWorkflow,
+  onRunWorkflow,
+}: WorkflowsPaneProps) {
+  const [search, setSearch] = useState('');
+  const [showNew, setShowNew] = useState(false);
+  const [name, setName] = useState('');
+  const [command, setCommand] = useState('');
+  const [description, setDescription] = useState('');
+  const [formError, setFormError] = useState<{
+    field: 'name' | 'command';
+    message: string;
+  } | null>(null);
+
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const commandInputRef = useRef<HTMLInputElement>(null);
+
+  const filtered = workflows.filter(
+    (w) =>
+      w.name.toLowerCase().includes(search.toLowerCase()) ||
+      w.command.toLowerCase().includes(search.toLowerCase()),
+  );
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setFormError({ field: 'name', message: 'Enter a workflow name.' });
+      nameInputRef.current?.focus();
+      return;
+    }
+    if (!command.trim()) {
+      setFormError({ field: 'command', message: 'Enter a shell command to run.' });
+      commandInputRef.current?.focus();
+      return;
+    }
+
+    onCreateWorkflow(
+      name.trim(),
+      command.trim(),
+      description.trim() || `Runs "${command.trim()}"`,
+    );
+    setName('');
+    setCommand('');
+    setDescription('');
+    setFormError(null);
+    setShowNew(false);
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold">Workflows</h2>
+          <p className="text-xs text-[var(--ide-text-muted)]">
+            Automate preview runs and shell tasks.
+          </p>
+        </div>
+        <button
+          type="button"
+          aria-expanded={showNew}
+          aria-controls="new-workflow-form"
+          onClick={() => {
+            setShowNew((v) => !v);
+            setFormError(null);
+          }}
+          className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <SvgIcon d={ICONS.plus} size={14} />
+          <span>New workflow</span>
+        </button>
+      </div>
+
+      {showNew && (
+        <form
+          id="new-workflow-form"
+          onSubmit={handleSubmit}
+          noValidate
+          className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5 space-y-2.5"
+        >
+          <div>
+            <label htmlFor="wf-name" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+              Workflow name
+            </label>
+            <input
+              ref={nameInputRef}
+              id="wf-name"
+              type="text"
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (formError?.field === 'name') setFormError(null);
+              }}
+              placeholder="Workflow name (e.g. Check HTML)"
+              required
+              aria-invalid={formError?.field === 'name'}
+              aria-describedby={formError?.field === 'name' ? 'workflow-form-error' : undefined}
+              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+            />
+          </div>
+          <div>
+            <label htmlFor="wf-command" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+              Command
+            </label>
+            <input
+              ref={commandInputRef}
+              id="wf-command"
+              type="text"
+              value={command}
+              onChange={(e) => {
+                setCommand(e.target.value);
+                if (formError?.field === 'command') setFormError(null);
+              }}
+              placeholder="Command (e.g. ls -l, grep TODO, run)"
+              required
+              aria-invalid={formError?.field === 'command'}
+              aria-describedby={formError?.field === 'command' ? 'workflow-form-error' : undefined}
+              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label htmlFor="wf-description" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+              Description (optional)
+            </label>
+            <input
+              id="wf-description"
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Short description (optional)"
+              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+            />
+          </div>
+
+          {formError && (
+            <p id="workflow-form-error" role="alert" className="text-xs text-[var(--ide-red)]">
+              {formError.message}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowNew(false);
+                setFormError(null);
+              }}
+              className="h-8 rounded-lg border border-[var(--ide-border)] px-3 text-xs cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white cursor-pointer"
+            >
+              Save workflow
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="flex items-center gap-2 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 h-9 focus-within:border-[var(--ide-accent)]">
+        <SvgIcon d={ICONS.search} size={14} className="text-[var(--ide-text-muted)]" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search workflows..."
+          aria-label="Search workflows"
+          className="borderless-focus w-full bg-transparent text-xs"
+        />
+      </div>
+
+      <div className="space-y-2.5">
+        {filtered.map((wf) => {
+          const status = wf.lastStatus ?? 'idle';
+          const statusBadge =
+            status === 'success'
+              ? { label: 'Success', cls: 'text-[var(--ide-green)] bg-[var(--ide-green-soft)]' }
+              : status === 'error'
+                ? { label: 'Error', cls: 'text-[var(--ide-red)] bg-[var(--ide-red-soft)]' }
+                : status === 'running'
+                  ? { label: 'Running', cls: 'text-[var(--ide-amber)] bg-[var(--ide-amber-soft)]' }
+                  : null;
+          return (
+            <div
+              key={wf.id}
+              className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <p className="truncate text-sm font-semibold">{wf.name}</p>
+                    {statusBadge && (
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${statusBadge.cls}`}
+                      >
+                        {statusBadge.label}
+                      </span>
+                    )}
+                  </div>
+                  <p className="font-mono text-xs text-[var(--ide-text-muted)]">$ {wf.command}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRunWorkflow(wf.id)}
+                  className="flex h-8 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <SvgIcon d={ICONS.playSmall} size={11} />
+                  <span>Run</span>
+                </button>
+              </div>
+              <p className="text-xs text-[var(--ide-text-secondary)]">{wf.description}</p>
+              {wf.lastOutput && (
+                <pre className="overflow-x-auto rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2 font-mono text-[11px] text-[var(--ide-text-secondary)]">
+                  {wf.lastOutput}
+                </pre>
+              )}
+            </div>
+          );
+        })}
+        {workflows.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
+            No workflows yet. Create a workflow to automate commands.
+          </p>
+        ) : filtered.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
+            No workflows match &quot;{search}&quot;.
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+
+interface UserSettingsPaneProps {
+  settings: UserSettingsState;
+  onUpdate: <K extends keyof UserSettingsState>(key: K, val: UserSettingsState[K]) => void;
+}
+
+export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) {
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
+      <div>
+        <h2 className="text-base font-semibold">Workspace &amp; Editor Settings</h2>
+        <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
+          Changes apply immediately and persist across reloads.
+        </p>
+      </div>
+
+      <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+          Appearance &amp; Layout
+        </h3>
+
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <p id="settings-theme-label" className="text-xs font-semibold">
+              Theme
+            </p>
+            <p className="text-[11px] text-[var(--ide-text-muted)]">
+              Switch workspace surface contrast.
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-labelledby="settings-theme-label"
+            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+          >
+            {(['Dark', 'Light'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                aria-pressed={settings.theme === t}
+                onClick={() => onUpdate('theme', t)}
+                className={`flex items-center gap-1 rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
+                  settings.theme === t
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                <SvgIcon d={t === 'Dark' ? ICONS.moon : ICONS.sun} size={13} />
+                <span>{t}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+      </div>
+
+      <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+          Code Editor
+        </h3>
+
+        <div className="flex items-center justify-between gap-3">
+          <span id="settings-fontsize-label" className="text-xs font-semibold">
+            Font size
+          </span>
+          <div role="group" aria-labelledby="settings-fontsize-label" className="flex items-center gap-1">
+            {[12, 13, 14, 16].map((sz) => (
+              <button
+                key={sz}
+                type="button"
+                aria-pressed={settings.fontSize === sz}
+                onClick={() => onUpdate('fontSize', sz)}
+                className={`h-8 rounded-lg border px-2.5 text-xs font-medium tabular-nums cursor-pointer ${
+                  settings.fontSize === sz
+                    ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                    : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
+                }`}
+              >
+                {sz}px
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 border-t border-[var(--ide-border-subtle)] pt-3">
+          <span id="settings-indent-label" className="text-xs font-semibold">
+            Indent size
+          </span>
+          <div role="group" aria-labelledby="settings-indent-label" className="flex items-center gap-1">
+            {[2, 4].map((spaces) => (
+              <button
+                key={spaces}
+                type="button"
+                aria-pressed={settings.indentSize === spaces}
+                onClick={() => onUpdate('indentSize', spaces)}
+                className={`h-8 rounded-lg border px-2.5 text-xs font-medium tabular-nums cursor-pointer ${
+                  settings.indentSize === spaces
+                    ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                    : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
+                }`}
+              >
+                {spaces} spaces
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
+          <span className="text-xs font-semibold">Word wrap</span>
+          <Toggle
+            isOn={settings.wordWrap}
+            onToggle={() => onUpdate('wordWrap', !settings.wordWrap)}
+            ariaLabel="Word wrap"
+          />
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+          Runtime &amp; Notifications
+        </h3>
+
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="text-xs font-semibold">Automatic preview</p>
+            <p className="text-[11px] text-[var(--ide-text-muted)]">
+              Auto-refresh live preview when HTML, CSS, or JS changes.
+            </p>
+          </div>
+          <Toggle
+            isOn={settings.autoPreview}
+            onToggle={() => onUpdate('autoPreview', !settings.autoPreview)}
+            ariaLabel="Automatic preview"
+          />
+        </div>
+
+        <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
+          <span className="text-xs font-semibold">Agent audio notification</span>
+          <Toggle
+            isOn={settings.agentAudio}
+            onToggle={() => onUpdate('agentAudio', !settings.agentAudio)}
+            ariaLabel="Agent audio notification"
+          />
+        </div>
+
+        <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
+          <span className="text-xs font-semibold">Agent push notification</span>
+          <Toggle
+            isOn={settings.agentPush}
+            onToggle={() => onUpdate('agentPush', !settings.agentPush)}
+            ariaLabel="Agent push notification"
+          />
+        </div>
+
+        <div className="border-t border-[var(--ide-border-subtle)] pt-3">
+          <label htmlFor="settings-forward-ports" className="block text-xs font-semibold mb-1">
+            Forward opened ports
+          </label>
+          <input
+            id="settings-forward-ports"
+            type="text"
+            value={settings.forwardPorts}
+            onChange={(e) => onUpdate('forwardPorts', e.target.value)}
+            className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+type DevSection = 'overview' | 'dependencies' | 'networking' | 'nix' | 'ssh';
+
+const DEV_TABS: { id: DevSection; label: string; icon: string }[] = [
+  { id: 'overview', label: 'Resources', icon: ICONS.cube },
+  { id: 'dependencies', label: 'Dependencies', icon: ICONS.plus },
+  { id: 'networking', label: 'Networking', icon: ICONS.networking },
+  { id: 'nix', label: 'System (Nix)', icon: ICONS.cube },
+  { id: 'ssh', label: 'SSH Keys', icon: ICONS.key },
+];
+
+interface DeveloperPaneProps {
+  files: Record<string, WorkspaceFile>;
+  forwardPorts: string;
+  sshKeys: SshKeyRecord[];
+  workspaceId?: string | null;
+  workspaceStatus?: string;
+  sandboxId?: string | null;
+  e2bConfigured?: boolean | null;
+  workspaceError?: string;
+  openPorts?: number[];
+  previewPort?: number;
+  runtimes?: WorkspaceRuntimeEntry[];
+  runtimesLoading?: boolean;
+  uvInstalled?: boolean;
+  nixInstalled?: boolean;
+  pythonVersions?: string[];
+  nixPackages?: string[];
+  onRefreshRuntimes?: () => void;
+  onInstallRuntime?: (
+    runtimeId: string,
+  ) => Promise<{ stdout: string; stderr: string; exit_code: number }>;
+  onInstallPackages?: (
+    manager: PackageManagerId,
+    packages: string[],
+  ) => Promise<{ stdout: string; stderr: string; exit_code: number }>;
+  onInstallPythonVersion?: (
+    version: string,
+  ) => Promise<WorkspacePythonInstallResponse>;
+  onInstallNixPackages?: (
+    packages: string[],
+  ) => Promise<WorkspaceNixInstallResponse>;
+  onSearchNixPackages?: (
+    query: string,
+  ) => Promise<{ query: string; results: NixSearchResult[] }>;
+  onOpenAgent?: () => void;
+  onConnectWorkspace?: (existingId?: string) => void;
+  onNewWorkspace?: () => void;
+  onTerminateWorkspace?: () => void;
+  onSelectPreviewPort?: (port: number) => void;
+  onScanPorts?: () => void;
+  onCompileTarget?: (
+    targetFile: string,
+    backendType: 'c' | 'multicore',
+  ) => Promise<{ stdout: string; stderr: string; exit_code: number }>;
+  onAddSshKey: (key: SshKeyRecord) => void;
+  onDeleteSshKey: (id: string) => void;
+  onOpenFile: (fileName: string) => void;
+  onRunCommand: (cmd: string) => void;
+}
+
+const PYTHON_VERSION_PRESETS = ['3.13', '3.12', '3.11', '3.10', '3.9', 'pypy3.10'];
+const NIX_LANGUAGE_PRESETS = [
+  'ruby',
+  'bun',
+  'deno',
+  'elixir',
+  'ghc',
+  'jdk21',
+  'php',
+  'julia',
+  'lua',
+  'ocaml',
+  'nim',
+  'postgresql',
+  'ffmpeg',
+  'ripgrep',
+];
+
+function splitPackageList(raw: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let bracketDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '[') bracketDepth += 1;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+    if (bracketDepth === 0 && /[\s,]/.test(ch)) {
+      if (current.trim()) tokens.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) tokens.push(current.trim());
+  return tokens;
+}
+
+export function DeveloperPane({
+  files,
+  forwardPorts,
+  sshKeys,
+  workspaceId = null,
+  workspaceStatus = 'unconfigured',
+  sandboxId = null,
+  e2bConfigured = null,
+  workspaceError = '',
+  openPorts = [],
+  previewPort = 3000,
+  runtimes = [],
+  runtimesLoading = false,
+  uvInstalled = false,
+  nixInstalled = false,
+  pythonVersions = [],
+  nixPackages = [],
+  onRefreshRuntimes,
+  onInstallRuntime,
+  onInstallPackages,
+  onInstallPythonVersion,
+  onInstallNixPackages,
+  onSearchNixPackages,
+  onOpenAgent,
+  onConnectWorkspace,
+  onNewWorkspace,
+  onTerminateWorkspace,
+  onSelectPreviewPort,
+  onScanPorts,
+  onCompileTarget,
+  onAddSshKey,
+  onDeleteSshKey,
+  onOpenFile,
+  onRunCommand,
+}: DeveloperPaneProps) {
+  const [section, setSection] = useState<DevSection>('overview');
+  const [installingRuntimeId, setInstallingRuntimeId] = useState<string | null>(null);
+  const [runtimeActionLog, setRuntimeActionLog] = useState<{
+    title: string;
+    stdout: string;
+    stderr: string;
+    exit_code: number;
+  } | null>(null);
+  const [runtimeActionError, setRuntimeActionError] = useState('');
+  const [pyVersionInput, setPyVersionInput] = useState('');
+  const [installingPythonVer, setInstallingPythonVer] = useState<string | null>(null);
+  const [pyVerResult, setPyVerResult] = useState<{
+    stdout: string;
+    stderr: string;
+    exit_code: number;
+  } | null>(null);
+  const [pyVerError, setPyVerError] = useState('');
+  const [nixPkgInput, setNixPkgInput] = useState('');
+  const [installingNix, setInstallingNix] = useState(false);
+  const [nixInstallResult, setNixInstallResult] = useState<{
+    stdout: string;
+    stderr: string;
+    exit_code: number;
+  } | null>(null);
+  const [nixInstallError, setNixInstallError] = useState('');
+  const [nixSearchQuery, setNixSearchQuery] = useState('');
+  const [searchingNix, setSearchingNix] = useState(false);
+  const [nixSearchResults, setNixSearchResults] = useState<NixSearchResult[]>([]);
+  const [nixSearchError, setNixSearchError] = useState('');
+  const [pkgManager, setPkgManager] = useState<PackageManagerId>('pip');
+  const [pkgInput, setPkgInput] = useState('');
+  const [installingPackages, setInstallingPackages] = useState(false);
+  const [pkgResult, setPkgResult] = useState<{
+    stdout: string;
+    stderr: string;
+    exit_code: number;
+  } | null>(null);
+  const [pkgError, setPkgError] = useState('');
+  const [sshKeyName, setSshKeyName] = useState('');
+  const [sshError, setSshError] = useState('');
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+  const [sshStatusMsg, setSshStatusMsg] = useState('');
+  const [attachIdInput, setAttachIdInput] = useState('');
+  const [copiedWsId, setCopiedWsId] = useState(false);
+  const [compileFile, setCompileFile] = useState('main.zig');
+  const [futharkBackend, setFutharkBackend] = useState<'multicore' | 'c'>('multicore');
+  const [compiling, setCompiling] = useState(false);
+  const [compileResult, setCompileResult] = useState<{
+    stdout: string;
+    stderr: string;
+    exit_code: number;
+  } | null>(null);
+  const [compileError, setCompileError] = useState('');
+
+  const copyTimerRef = useRef<number | null>(null);
+  const refreshRuntimesRef = useRef(onRefreshRuntimes);
+  refreshRuntimesRef.current = onRefreshRuntimes;
+
+  useEffect(() => {
+    if (section === 'dependencies' && workspaceId) {
+      refreshRuntimesRef.current?.();
+    }
+  }, [section, workspaceId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const metrics = useMemo(() => computeWorkspaceMetrics(files), [files]);
+  const nixFiles = useMemo(() => getNixConfigFileNames(files), [files]);
+  const compilableFiles = useMemo(
+    () =>
+      Object.keys(files).filter((name) => {
+        const lower = name.toLowerCase();
+        return lower.endsWith('.zig') || lower.endsWith('.fut') || lower === 'build.zig';
+      }),
+    [files],
+  );
+
+  useEffect(() => {
+    if (compilableFiles.length > 0 && !compilableFiles.includes(compileFile)) {
+      setCompileFile(compilableFiles[0]!);
+    }
+  }, [compilableFiles, compileFile]);
+
+  const handleCopyWorkspaceId = async () => {
+    if (!workspaceId || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(workspaceId);
+      setCopiedWsId(true);
+      window.setTimeout(() => setCopiedWsId(false), 1500);
+    } catch {
+    }
+  };
+
+  const handleRunCompile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCompileTarget || !compileFile.trim()) return;
+    setCompiling(true);
+    setCompileError('');
+    try {
+      const res = await onCompileTarget(compileFile.trim(), futharkBackend);
+      setCompileResult(res);
+    } catch (err) {
+      setCompileError(err instanceof Error ? err.message : 'Compilation failed.');
+    } finally {
+      setCompiling(false);
+    }
+  };
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = DEV_TABS.findIndex((t) => t.id === section);
+    if (idx === -1) return;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = DEV_TABS[(idx + 1) % DEV_TABS.length];
+      if (next) setSection(next.id);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const prev = DEV_TABS[(idx - 1 + DEV_TABS.length) % DEV_TABS.length];
+      if (prev) setSection(prev.id);
+    }
+  };
+
+  const handleGenerateKey = async () => {
+    setSshError('');
+    setSshStatusMsg('');
+    if (typeof window === 'undefined' || !window.crypto?.subtle) {
+      setSshError('Web Crypto API is unavailable in this environment.');
+      return;
+    }
+
+    setIsGenerating(true);
+    try {
+      const kp = (await window.crypto.subtle.generateKey(
+        { name: 'Ed25519' },
+        true,
+        ['sign', 'verify'],
+      )) as CryptoKeyPair;
+
+      const rawPubBuffer = await window.crypto.subtle.exportKey('raw', kp.publicKey);
+      const pkcs8PrivBuffer = await window.crypto.subtle.exportKey('pkcs8', kp.privateKey);
+
+      const label = sshKeyName.trim() || 'workspace-ed25519';
+      const publicKey = encodeOpenSshEd25519PublicKey(new Uint8Array(rawPubBuffer), label);
+      const privateKeyPem = encodePkcs8PrivateKeyPem(new Uint8Array(pkcs8PrivBuffer));
+
+      const record: SshKeyRecord = {
+        id: `ssh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        publicKey,
+        privateKeyPem,
+        createdAt: Date.now(),
+      };
+      onAddSshKey(record);
+      setSshStatusMsg(`Generated Ed25519 SSH key pair "${label}".`);
+    } catch {
+      setSshError('Ed25519 key generation is not supported in this browser.');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleCopyPublicKey = async (record: SshKeyRecord) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setSshError('');
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setSshError('Clipboard access is unavailable.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(record.publicKey);
+      setCopiedKeyId(record.id);
+      setSshStatusMsg(`Copied public key for ${record.label}.`);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKeyId(null);
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      setSshError('Unable to copy public key to clipboard.');
+    }
+  };
+
+  const handleDownloadPrivateKey = (record: SshKeyRecord) => {
+    const safeSlug = record.label.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'id_ed25519';
+    const blob = new Blob([record.privateKeyPem + '\n'], { type: 'application/x-pem-file' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeSlug}.pem`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setSshStatusMsg(`Downloaded private key PEM for ${record.label}.`);
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
+      <div>
+        <h2 className="text-base font-semibold">Developer Tools &amp; Environment</h2>
+        <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
+          Manage your persistent E2B microVM (Python default), install extra languages &amp; packages, inspect open ports, and configure SSH keys.
+        </p>
+      </div>
+
+      <div
+        role="tablist"
+        aria-label="Developer sections"
+        onKeyDown={handleTabKeyDown}
+        className="grid grid-cols-2 gap-2 sm:grid-cols-5"
+      >
+        {DEV_TABS.map((tab) => {
+          const isSelected = section === tab.id;
+          return (
+            <button
+              key={tab.id}
+              id={`dev-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              aria-controls={`dev-panel-${tab.id}`}
+              tabIndex={isSelected ? 0 : -1}
+              onClick={() => setSection(tab.id)}
+              className={`flex h-9 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                isSelected
+                  ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)]'
+                  : 'border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]'
+              }`}
+            >
+              {tab.id === 'nix' ? (
+                <NixFlakeIcon size={14} />
+              ) : (
+                <SvgIcon d={tab.icon} size={14} />
+              )}
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div
+        role="tabpanel"
+        id={`dev-panel-${section}`}
+        aria-labelledby={`dev-tab-${section}`}
+      >
+        {section === 'overview' && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <p className="text-xs font-semibold">Persistent Cloud Sandbox (E2B)</p>
+                    <span className="rounded bg-[var(--ide-green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-green)]">
+                      Python default
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--ide-text-muted)]">
+                    Auto-pauses on idle and resumes your `/home/user/workspace` session across browser restarts.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSection('dependencies')}
+                    className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                  >
+                    Languages &amp; Deps
+                  </button>
+                  <span className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[11px] uppercase">
+                    {workspaceStatus}
+                  </span>
+                </div>
+              </div>
+
+              {e2bConfigured === false && (
+                <p className="rounded-lg border border-[var(--ide-amber-border)] bg-[var(--ide-amber-soft)] p-2.5 text-xs text-[var(--ide-amber)]">
+                  Set <code>E2B_API_KEY</code> in your environment to enable persistent microVM sandboxes, PTY shells, and live port previews.
+                </p>
+              )}
+
+              {workspaceError && (
+                <p role="alert" className="rounded-lg border border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] p-2.5 text-xs text-[var(--ide-red)]">
+                  {workspaceError}
+                </p>
+              )}
+
+              {workspaceId && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] uppercase text-[var(--ide-text-muted)]">Workspace ID</p>
+                    <p className="truncate font-mono text-xs text-[var(--ide-text-primary)]">
+                      {workspaceId}
+                    </p>
+                    {sandboxId && (
+                      <p className="truncate font-mono text-[10px] text-[var(--ide-text-muted)]">
+                        Sandbox: {sandboxId}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyWorkspaceId()}
+                    className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                  >
+                    {copiedWsId ? 'Copied' : 'Copy ID'}
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                {onConnectWorkspace && (
+                  <button
+                    type="button"
+                    onClick={() => onConnectWorkspace()}
+                    className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
+                  >
+                    {workspaceId ? 'Resume / Reconnect' : 'Start Sandbox'}
+                  </button>
+                )}
+                {onNewWorkspace && (
+                  <button
+                    type="button"
+                    onClick={onNewWorkspace}
+                    className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                  >
+                    New Sandbox
+                  </button>
+                )}
+                {workspaceId && onTerminateWorkspace && (
+                  <button
+                    type="button"
+                    onClick={onTerminateWorkspace}
+                    className="h-8 rounded-lg border border-[var(--ide-red-border)] px-3 text-xs font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
+                  >
+                    Terminate
+                  </button>
+                )}
+              </div>
+
+              {onConnectWorkspace && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = attachIdInput.trim();
+                    if (trimmed) {
+                      onConnectWorkspace(trimmed);
+                      setAttachIdInput('');
+                    }
+                  }}
+                  className="flex flex-col gap-2 border-t border-[var(--ide-border-subtle)] pt-3 sm:flex-row"
+                >
+                  <input
+                    type="text"
+                    value={attachIdInput}
+                    onChange={(e) => setAttachIdInput(e.target.value)}
+                    placeholder="Paste saved Workspace ID to resume session..."
+                    aria-label="Workspace ID to resume"
+                    className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+                  >
+                    Attach ID
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Workspace Files</p>
+                <p className="mt-1 text-xl font-semibold tabular-nums">{metrics.fileCount}</p>
+              </div>
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Total Lines</p>
+                <p className="mt-1 text-xl font-semibold tabular-nums">{metrics.totalLines}</p>
+              </div>
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Source Size</p>
+                <p className="mt-1 text-xl font-semibold tabular-nums">
+                  {metrics.formattedSize}
+                </p>
+              </div>
+            </div>
+
+            {workspaceId && onCompileTarget && (
+              <form
+                onSubmit={(e) => void handleRunCompile(e)}
+                className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3"
+              >
+                <div>
+                  <p className="text-xs font-semibold">Zig &amp; Futhark Compiler Pipeline</p>
+                  <p className="text-[11px] text-[var(--ide-text-muted)]">
+                    Compile and run <code>.zig</code>, <code>build.zig</code>, or <code>.fut</code> targets directly in your sandbox.
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={compileFile}
+                    onChange={(e) => setCompileFile(e.target.value)}
+                    placeholder="main.zig or kernel.fut"
+                    aria-label="Target file to compile"
+                    className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                  />
+                  <select
+                    value={futharkBackend}
+                    onChange={(e) => setFutharkBackend(e.target.value === 'c' ? 'c' : 'multicore')}
+                    aria-label="Futhark backend"
+                    className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-xs"
+                  >
+                    <option value="multicore">Futhark Multicore</option>
+                    <option value="c">Futhark C</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={compiling}
+                    className="h-8 rounded-lg bg-[var(--ide-green)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {compiling ? 'Compiling...' : 'Compile & Run'}
+                  </button>
+                </div>
+
+                {compileError && (
+                  <p role="alert" className="text-xs text-[var(--ide-red)]">
+                    {compileError}
+                  </p>
+                )}
+
+                {compileResult && (
+                  <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                    <p className={compileResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      Exit code: {compileResult.exit_code}
+                    </p>
+                    {compileResult.stdout && (
+                      <pre className="whitespace-pre-wrap text-[var(--ide-text-primary)]">{compileResult.stdout}</pre>
+                    )}
+                    {compileResult.stderr && (
+                      <pre className="whitespace-pre-wrap text-[var(--ide-red)]">{compileResult.stderr}</pre>
+                    )}
+                  </div>
+                )}
+              </form>
+            )}
+          </div>
+        )}
+
+        {section === 'dependencies' && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <p className="text-xs font-semibold">Languages &amp; Runtimes</p>
+                    <span className="rounded-md border border-[var(--ide-green-border)] bg-[var(--ide-green-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--ide-green)]">
+                      Default: Python
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--ide-text-muted)]">
+                    Every new project starts with Python ready. Add extra languages here, from Shell, or by asking Agent.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onRefreshRuntimes && workspaceId && (
+                    <button
+                      type="button"
+                      disabled={runtimesLoading}
+                      onClick={onRefreshRuntimes}
+                      className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {runtimesLoading ? 'Checking...' : 'Refresh'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onRunCommand('python3 --version')}
+                    className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                  >
+                    Open Shell
+                  </button>
+                  {onOpenAgent && (
+                    <button
+                      type="button"
+                      onClick={onOpenAgent}
+                      className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                    >
+                      Ask Agent
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!workspaceId ? (
+                <div className="rounded-lg border border-dashed border-[var(--ide-border)] p-4 text-center space-y-2">
+                  <p className="text-xs text-[var(--ide-text-muted)]">
+                    Connect or start your E2B sandbox to detect and install languages or packages.
+                  </p>
+                  {onConnectWorkspace && e2bConfigured !== false && (
+                    <button
+                      type="button"
+                      onClick={() => onConnectWorkspace()}
+                      className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
+                    >
+                      Start Sandbox
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {runtimes.map((rt) => {
+                    const isBusy = installingRuntimeId === rt.id;
+                    return (
+                      <div
+                        key={rt.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-[var(--ide-text-primary)]">
+                              {rt.label}
+                            </span>
+                            {rt.isDefault && (
+                              <span className="rounded bg-[var(--ide-surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-accent)]">
+                                Default
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] font-medium ${
+                                rt.installed ? 'text-[var(--ide-green)]' : 'text-[var(--ide-text-muted)]'
+                              }`}
+                            >
+                              {rt.installed ? 'Installed' : 'Available'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--ide-text-secondary)]">
+                            {rt.version || rt.description}
+                          </p>
+                        </div>
+
+                        {onInstallRuntime && (
+                          <button
+                            type="button"
+                            disabled={Boolean(installingRuntimeId)}
+                            onClick={async () => {
+                              setInstallingRuntimeId(rt.id);
+                              setRuntimeActionError('');
+                              try {
+                                const res = await onInstallRuntime(rt.id);
+                                setRuntimeActionLog({
+                                  title: `Install ${rt.label}`,
+                                  stdout: res.stdout,
+                                  stderr: res.stderr,
+                                  exit_code: res.exit_code,
+                                });
+                              } catch (err) {
+                                setRuntimeActionError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : `Failed to install ${rt.label}.`,
+                                );
+                              } finally {
+                                setInstallingRuntimeId(null);
+                              }
+                            }}
+                            className={`h-8 shrink-0 rounded-lg px-2.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                              rt.installed
+                                ? 'border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
+                                : 'bg-[var(--ide-accent)] text-white hover:opacity-90'
+                            }`}
+                          >
+                            {isBusy ? 'Installing...' : rt.installed ? 'Reinstall' : 'Install'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {runtimes.length === 0 && (
+                    <p className="col-span-full text-xs text-[var(--ide-text-muted)]">
+                      {runtimesLoading ? 'Detecting installed runtimes...' : 'Click Refresh to inspect sandbox runtimes.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {runtimeActionError && (
+                <p role="alert" className="text-xs text-[var(--ide-red)]">
+                  {runtimeActionError}
+                </p>
+              )}
+
+              {runtimeActionLog && (
+                <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={runtimeActionLog.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      {runtimeActionLog.title} · exit {runtimeActionLog.exit_code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRuntimeActionLog(null)}
+                      className="text-[10px] text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                  </div>
+                  {runtimeActionLog.stdout && (
+                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
+                      {runtimeActionLog.stdout}
+                    </pre>
+                  )}
+                  {runtimeActionLog.stderr && (
+                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
+                      {runtimeActionLog.stderr}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {workspaceId && onInstallPythonVersion && (
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-semibold">Any Python Version (uv)</p>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          uvInstalled
+                            ? 'bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                            : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
+                        }`}
+                      >
+                        {uvInstalled ? 'uv ready' : 'auto-installs uv'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
+                      Install and switch to any Python release (e.g. 3.13, 3.12, 3.11, 3.10, 3.9, pypy3.10) immediately.
+                    </p>
+                  </div>
+                </div>
+
+                {pythonVersions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--ide-text-muted)]">Installed:</span>
+                    {pythonVersions.map((ver) => (
+                      <span
+                        key={ver}
+                        className="rounded border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[11px] text-[var(--ide-green)]"
+                      >
+                        {ver}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1.5">
+                  {PYTHON_VERSION_PRESETS.map((ver) => (
+                    <button
+                      key={ver}
+                      type="button"
+                      disabled={Boolean(installingPythonVer)}
+                      onClick={async () => {
+                        setInstallingPythonVer(ver);
+                        setPyVerError('');
+                        try {
+                          const res = await onInstallPythonVersion(ver);
+                          setPyVerResult(res);
+                        } catch (err) {
+                          setPyVerError(
+                            err instanceof Error
+                              ? err.message
+                              : `Failed to install Python ${ver}.`,
+                          );
+                        } finally {
+                          setInstallingPythonVer(null);
+                        }
+                      }}
+                      className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-[11px] hover:border-[var(--ide-accent)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {installingPythonVer === ver ? `Installing ${ver}...` : `Python ${ver}`}
+                    </button>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const trimmed = pyVersionInput.trim();
+                    if (!trimmed) {
+                      setPyVerError('Enter a Python version (e.g. 3.12 or 3.13.1).');
+                      return;
+                    }
+                    setInstallingPythonVer(trimmed);
+                    setPyVerError('');
+                    try {
+                      const res = await onInstallPythonVersion(trimmed);
+                      setPyVerResult(res);
+                      if (res.exit_code === 0) setPyVersionInput('');
+                    } catch (err) {
+                      setPyVerError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Failed to install Python version.',
+                      );
+                    } finally {
+                      setInstallingPythonVer(null);
+                    }
+                  }}
+                  className="flex flex-col gap-2 sm:flex-row"
+                >
+                  <input
+                    type="text"
+                    value={pyVersionInput}
+                    onChange={(e) => {
+                      setPyVersionInput(e.target.value);
+                      setPyVerError('');
+                    }}
+                    placeholder="Custom version: 3.13, 3.12.7, 3.8, pypy3.10..."
+                    aria-label="Custom Python version"
+                    className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={Boolean(installingPythonVer)}
+                    className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {installingPythonVer ? 'Installing...' : 'Install & Activate'}
+                  </button>
+                </form>
+
+                {pyVerError && (
+                  <p role="alert" className="text-xs text-[var(--ide-red)]">
+                    {pyVerError}
+                  </p>
+                )}
+
+                {pyVerResult && (
+                  <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                    <p className={pyVerResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      Exit code: {pyVerResult.exit_code}
+                    </p>
+                    {pyVerResult.stdout && (
+                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
+                        {pyVerResult.stdout}
+                      </pre>
+                    )}
+                    {pyVerResult.stderr && (
+                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
+                        {pyVerResult.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {workspaceId && onInstallPackages && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const pkgs = splitPackageList(pkgInput);
+                  if (pkgs.length === 0) {
+                    setPkgError('Enter one or more package names.');
+                    return;
+                  }
+                  setInstallingPackages(true);
+                  setPkgError('');
+                  try {
+                    const res = await onInstallPackages(pkgManager, pkgs);
+                    setPkgResult(res);
+                    if (res.exit_code === 0) {
+                      setPkgInput('');
+                    }
+                  } catch (err) {
+                    setPkgError(
+                      err instanceof Error ? err.message : 'Package installation failed.',
+                    );
+                  } finally {
+                    setInstallingPackages(false);
+                  }
+                }}
+                className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3"
+              >
+                <div>
+                  <p className="text-xs font-semibold">Package Installer</p>
+                  <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
+                    Install any packages using pip, uv (fast Python), npm, cargo, go, or nix (Nixpkgs).
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <select
+                    value={pkgManager}
+                    onChange={(e) => setPkgManager(e.target.value as PackageManagerId)}
+                    aria-label="Package manager"
+                    className="h-9 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium"
+                  >
+                    <option value="pip">pip (Python)</option>
+                    <option value="uv">uv (Python fast)</option>
+                    <option value="nix">nix (Nixpkgs)</option>
+                    <option value="npm">npm (Node.js)</option>
+                    <option value="cargo">cargo (Rust)</option>
+                    <option value="go">go get (Go)</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={pkgInput}
+                    onChange={(e) => {
+                      setPkgInput(e.target.value);
+                      setPkgError('');
+                    }}
+                    placeholder={
+                      pkgManager === 'pip' || pkgManager === 'uv'
+                        ? 'fastapi[standard] uvicorn requests torch'
+                        : pkgManager === 'nix'
+                          ? 'ruby bun deno elixir postgresql ffmpeg'
+                          : pkgManager === 'npm'
+                            ? 'express zod'
+                            : pkgManager === 'cargo'
+                              ? 'serde tokio'
+                              : 'github.com/gin-gonic/gin'
+                    }
+                    aria-label="Package names"
+                    className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={installingPackages}
+                    className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {installingPackages ? 'Installing...' : 'Install Packages'}
+                  </button>
+                </div>
+
+                {pkgError && (
+                  <p role="alert" className="text-xs text-[var(--ide-red)]">
+                    {pkgError}
+                  </p>
+                )}
+
+                {pkgResult && (
+                  <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                    <p className={pkgResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      Exit code: {pkgResult.exit_code}
+                    </p>
+                    {pkgResult.stdout && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
+                        {pkgResult.stdout}
+                      </pre>
+                    )}
+                    {pkgResult.stderr && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
+                        {pkgResult.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </form>
+            )}
+
+            {workspaceId && onInstallNixPackages && (
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-semibold">Any Nix Language &amp; Nixpkgs Package</p>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          nixInstalled
+                            ? 'bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                            : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
+                        }`}
+                      >
+                        {nixInstalled ? 'Nix active' : 'Auto-installs Nix'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
+                      Install any language or tool from 100,000+ Nixpkgs packages immediately (e.g. ruby, bun, deno, elixir, ghc, jdk21, php, ffmpeg, postgresql).
+                    </p>
+                  </div>
+                </div>
+
+                {nixPackages.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--ide-text-muted)]">Nix profile:</span>
+                    {nixPackages.map((pkg) => (
+                      <span
+                        key={pkg}
+                        className="rounded border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[11px] text-[var(--ide-green)]"
+                      >
+                        {pkg}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1.5">
+                  {NIX_LANGUAGE_PRESETS.map((attr) => (
+                    <button
+                      key={attr}
+                      type="button"
+                      disabled={installingNix}
+                      onClick={async () => {
+                        setInstallingNix(true);
+                        setNixInstallError('');
+                        try {
+                          const res = await onInstallNixPackages([attr]);
+                          setNixInstallResult(res);
+                        } catch (err) {
+                          setNixInstallError(
+                            err instanceof Error ? err.message : `Failed to install ${attr}.`,
+                          );
+                        } finally {
+                          setInstallingNix(false);
+                        }
+                      }}
+                      className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-[11px] hover:border-[var(--ide-accent)] disabled:opacity-50 cursor-pointer"
+                    >
+                      + {attr}
+                    </button>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const pkgs = splitPackageList(nixPkgInput);
+                    if (pkgs.length === 0) {
+                      setNixInstallError('Enter one or more Nixpkgs package names.');
+                      return;
+                    }
+                    setInstallingNix(true);
+                    setNixInstallError('');
+                    try {
+                      const res = await onInstallNixPackages(pkgs);
+                      setNixInstallResult(res);
+                      if (res.exit_code === 0) setNixPkgInput('');
+                    } catch (err) {
+                      setNixInstallError(
+                        err instanceof Error ? err.message : 'Nix install failed.',
+                      );
+                    } finally {
+                      setInstallingNix(false);
+                    }
+                  }}
+                  className="flex flex-col gap-2 sm:flex-row"
+                >
+                  <input
+                    type="text"
+                    value={nixPkgInput}
+                    onChange={(e) => {
+                      setNixPkgInput(e.target.value);
+                      setNixInstallError('');
+                    }}
+                    placeholder="Any nixpkgs attr: ruby jdk21 elixir sqlite ffmpeg..."
+                    aria-label="Nixpkgs package names"
+                    className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={installingNix}
+                    className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {installingNix ? 'Installing via Nix...' : 'Install via Nix'}
+                  </button>
+                </form>
+
+                {onSearchNixPackages && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const q = nixSearchQuery.trim();
+                      if (!q) return;
+                      setSearchingNix(true);
+                      setNixSearchError('');
+                      try {
+                        const res = await onSearchNixPackages(q);
+                        setNixSearchResults(res.results);
+                        if (res.results.length === 0) {
+                          setNixSearchError(`No Nixpkgs matches found for "${q}".`);
+                        }
+                      } catch (err) {
+                        setNixSearchError(
+                          err instanceof Error ? err.message : 'Nixpkgs search failed.',
+                        );
+                      } finally {
+                        setSearchingNix(false);
+                      }
+                    }}
+                    className="flex flex-col gap-2 border-t border-[var(--ide-border-subtle)] pt-3 sm:flex-row"
+                  >
+                    <input
+                      type="text"
+                      value={nixSearchQuery}
+                      onChange={(e) => {
+                        setNixSearchQuery(e.target.value);
+                        setNixSearchError('');
+                      }}
+                      placeholder="Search Nixpkgs catalog (e.g. haskell, erlang, redis, neovim)..."
+                      aria-label="Search Nixpkgs catalog"
+                      className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={searchingNix}
+                      className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {searchingNix ? 'Searching...' : 'Search Nixpkgs'}
+                    </button>
+                  </form>
+                )}
+
+                {nixSearchError && (
+                  <p role="alert" className="text-xs text-[var(--ide-amber)]">
+                    {nixSearchError}
+                  </p>
+                )}
+
+                {nixSearchResults.length > 0 && (
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2">
+                    {nixSearchResults.map((item) => (
+                      <div
+                        key={item.attr}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[var(--ide-border-subtle)] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate font-mono text-xs font-semibold text-[var(--ide-text-primary)]">
+                              {item.attr}
+                            </span>
+                            {item.version && (
+                              <span className="text-[10px] text-[var(--ide-text-muted)]">
+                                {item.version}
+                              </span>
+                            )}
+                          </div>
+                          {item.description && (
+                            <p className="truncate text-[11px] text-[var(--ide-text-secondary)]">
+                              {item.description}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={installingNix}
+                          onClick={async () => {
+                            setInstallingNix(true);
+                            setNixInstallError('');
+                            try {
+                              const res = await onInstallNixPackages([item.attr]);
+                              setNixInstallResult(res);
+                            } catch (err) {
+                              setNixInstallError(
+                                err instanceof Error
+                                  ? err.message
+                                  : `Failed to install ${item.attr}.`,
+                              );
+                            } finally {
+                              setInstallingNix(false);
+                            }
+                          }}
+                          className="h-7 shrink-0 rounded bg-[var(--ide-accent)] px-2.5 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          Install
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {nixInstallError && (
+                  <p role="alert" className="text-xs text-[var(--ide-red)]">
+                    {nixInstallError}
+                  </p>
+                )}
+
+                {nixInstallResult && (
+                  <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                    <p className={nixInstallResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      Nix install · exit code: {nixInstallResult.exit_code}
+                    </p>
+                    {nixInstallResult.stdout && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
+                        {nixInstallResult.stdout}
+                      </pre>
+                    )}
+                    {nixInstallResult.stderr && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
+                        {nixInstallResult.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {section === 'networking' && (
+          <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold">Active Sandbox Ports</p>
+              {onScanPorts && workspaceId && (
+                <button
+                  type="button"
+                  onClick={onScanPorts}
+                  className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                >
+                  Scan open ports
+                </button>
+              )}
+            </div>
+            <p className="font-mono text-xs text-[var(--ide-text-secondary)]">
+              Active preview port: {previewPort} (Mode: {forwardPorts})
+            </p>
+            {openPorts.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {openPorts.map((port) => (
+                  <button
+                    key={port}
+                    type="button"
+                    onClick={() => onSelectPreviewPort?.(port)}
+                    className={`h-8 rounded-lg border px-3 font-mono text-xs cursor-pointer ${
+                      previewPort === port
+                        ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)]'
+                        : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] hover:border-[var(--ide-accent)]'
+                    }`}
+                  >
+                    Open :{port} in Preview
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--ide-text-muted)]">
+                No listening TCP ports detected yet. Start a dev server (e.g. Vite on 5173 or Next.js on 3000) in Shell.
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => onRunCommand('env')}
+              className="mt-2 h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium cursor-pointer"
+            >
+              Open Shell
+            </button>
+          </div>
+        )}
+
+        {section === 'nix' && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold">Packager &amp; Runtime Files</p>
+                <button
+                  type="button"
+                  onClick={() => setSection('dependencies')}
+                  className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                >
+                  Open Dependencies &amp; Nixpkgs
+                </button>
+              </div>
+              {nixFiles.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {nixFiles.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      onClick={() => onOpenFile(name)}
+                      className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 font-mono text-xs hover:border-[var(--ide-accent)] cursor-pointer"
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--ide-text-muted)]">
+                  No Nix or container configuration files (flake.nix, replit.nix, Dockerfile) found.
+                </p>
+              )}
+            </div>
+
+            {workspaceId && onInstallNixPackages && (
+              <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+                <p className="text-xs font-semibold">Quick Nixpkgs Install</p>
+                <p className="text-[11px] text-[var(--ide-text-muted)]">
+                  Install any Nix language or package directly into your sandbox profile, or switch to Dependencies to search the full Nixpkgs catalog.
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {NIX_LANGUAGE_PRESETS.slice(0, 10).map((attr) => (
+                    <button
+                      key={`nixtab-${attr}`}
+                      type="button"
+                      disabled={installingNix}
+                      onClick={async () => {
+                        setInstallingNix(true);
+                        setNixInstallError('');
+                        try {
+                          const res = await onInstallNixPackages([attr]);
+                          setNixInstallResult(res);
+                        } catch (err) {
+                          setNixInstallError(
+                            err instanceof Error ? err.message : `Failed to install ${attr}.`,
+                          );
+                        } finally {
+                          setInstallingNix(false);
+                        }
+                      }}
+                      className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-[11px] hover:border-[var(--ide-accent)] disabled:opacity-50 cursor-pointer"
+                    >
+                      + {attr}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {section === 'ssh' && (
+          <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+            <div>
+              <p className="text-xs font-semibold">SSH Keys (Ed25519)</p>
+              <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
+                Generate cryptographic Ed25519 key pairs via Web Crypto and export your private key PEM.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <label htmlFor="dev-ssh-label" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+                  Key label
+                </label>
+                <input
+                  id="dev-ssh-label"
+                  type="text"
+                  value={sshKeyName}
+                  onChange={(e) => setSshKeyName(e.target.value)}
+                  placeholder="workspace-ed25519"
+                  className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void handleGenerateKey()}
+                className="h-9 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                {isGenerating ? 'Generating...' : 'Generate key'}
+              </button>
+            </div>
+
+            <div role="status" aria-live="polite" className="sr-only">
+              {sshStatusMsg}
+            </div>
+            {sshError && (
+              <p role="alert" className="text-xs text-[var(--ide-red)]">
+                {sshError}
+              </p>
+            )}
+
+            <div className="space-y-2">
+              {sshKeys.map((k) => {
+                const isCopied = copiedKeyId === k.id;
+                return (
+                  <div
+                    key={k.id}
+                    className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--ide-text-primary)]">
+                        {k.label}
+                      </span>
+                      <span className="text-[11px] text-[var(--ide-text-muted)]">
+                        {new Date(k.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <p className="truncate font-mono text-[11px] text-[var(--ide-text-secondary)]">
+                      {k.publicKey}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPublicKey(k)}
+                        aria-label={isCopied ? `Copied public key ${k.label}` : `Copy public key ${k.label}`}
+                        className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                      >
+                        {isCopied ? 'Copied' : 'Copy public key'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadPrivateKey(k)}
+                        className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                      >
+                        Download private PEM
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete SSH key ${k.label}`}
+                        onClick={() => onDeleteSshKey(k.id)}
+                        className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {sshKeys.length === 0 && (
+                <p className="rounded-lg border border-dashed border-[var(--ide-border)] p-3 text-center text-xs text-[var(--ide-text-muted)]">
+                  No SSH keys generated yet. Click Generate key to create a real Ed25519 key pair.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+interface ReadmePaneProps {
+  readmeContent: string | null;
+  onEditReadme: () => void;
+}
+
+export function ReadmePane({ readmeContent, onEditReadme }: ReadmePaneProps) {
+  return (
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--ide-border)] pb-3">
+        <div className="flex items-center gap-2">
+          <SvgIcon d={ICONS.readme} size={18} className="text-[var(--ide-text-muted)]" />
+          <span className="font-mono text-sm font-semibold">README.md</span>
+        </div>
+        <button
+          type="button"
+          onClick={onEditReadme}
+          className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+        >
+          {readmeContent === null ? 'Create README.md' : 'Edit in Code Editor'}
+        </button>
+      </div>
+
+      {readmeContent === null ? (
+        <div className="rounded-xl border border-dashed border-[var(--ide-border)] p-6 text-center text-xs text-[var(--ide-text-muted)]">
+          No README.md file in this workspace yet.
+        </div>
+      ) : (
+      <article className="space-y-3 text-xs leading-relaxed text-[var(--ide-text-secondary)]">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            h1: ({ children }) => (
+              <h1 className="text-xl font-bold tracking-tight text-[var(--ide-text-primary)]">
+                {children}
+              </h1>
+            ),
+            h2: ({ children }) => (
+              <h2 className="pt-2 text-base font-semibold text-[var(--ide-text-primary)]">
+                {children}
+              </h2>
+            ),
+            h3: ({ children }) => (
+              <h3 className="pt-1.5 text-sm font-semibold text-[var(--ide-text-primary)]">
+                {children}
+              </h3>
+            ),
+            h4: ({ children }) => (
+              <h4 className="pt-1 text-xs font-semibold uppercase tracking-wide text-[var(--ide-text-primary)]">
+                {children}
+              </h4>
+            ),
+            h5: ({ children }) => (
+              <h5 className="text-xs font-semibold text-[var(--ide-text-primary)]">
+                {children}
+              </h5>
+            ),
+            h6: ({ children }) => (
+              <h6 className="text-xs font-medium text-[var(--ide-text-muted)]">
+                {children}
+              </h6>
+            ),
+            p: ({ children }) => (
+              <p className="text-xs leading-relaxed text-[var(--ide-text-secondary)]">
+                {children}
+              </p>
+            ),
+            ul: ({ children }) => (
+              <ul className="list-disc pl-5 space-y-1 text-xs text-[var(--ide-text-secondary)]">
+                {children}
+              </ul>
+            ),
+            ol: ({ children }) => (
+              <ol className="list-decimal pl-5 space-y-1 text-xs text-[var(--ide-text-secondary)]">
+                {children}
+              </ol>
+            ),
+            li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+            blockquote: ({ children }) => (
+              <blockquote className="border-l-2 border-[var(--ide-accent)] pl-3 italic text-[var(--ide-text-muted)]">
+                {children}
+              </blockquote>
+            ),
+            hr: () => <hr className="border-[var(--ide-border)] my-3" />,
+            a: ({ href, children }) => (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[var(--ide-accent)] underline hover:opacity-80"
+              >
+                {children}
+              </a>
+            ),
+            pre: ({ children }) => (
+              <pre className="overflow-x-auto rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-3 font-mono text-[11px] text-[var(--ide-text-primary)] [&_code]:bg-transparent [&_code]:p-0 [&_code]:rounded-none">
+                {children}
+              </pre>
+            ),
+            img: ({ src, alt }) => (
+              <img
+                src={src}
+                alt={alt ?? ''}
+                className="max-w-full rounded-lg border border-[var(--ide-border)]"
+              />
+            ),
+            code: ({ className, children, ...props }) => {
+              const isBlock = Boolean(className?.includes('language-'));
+              if (isBlock) {
+                return (
+                  <code className={`font-mono text-[11px] ${className ?? ''}`} {...props}>
+                    {children}
+                  </code>
+                );
+              }
+              return (
+                <code
+                  className="rounded bg-[var(--ide-bg-secondary)] px-1 py-0.5 font-mono text-[11px] text-[var(--ide-text-primary)]"
+                  {...props}
+                >
+                  {children}
+                </code>
+              );
+            },
+            table: ({ children }) => (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse border border-[var(--ide-border)] text-left text-xs">
+                  {children}
+                </table>
+              </div>
+            ),
+            th: ({ children }) => (
+              <th className="border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 py-1.5 font-semibold text-[var(--ide-text-primary)]">
+                {children}
+              </th>
+            ),
+            td: ({ children }) => (
+              <td className="border border-[var(--ide-border)] px-2.5 py-1.5">
+                {children}
+              </td>
+            ),
+          }}
+        >
+          {readmeContent}
+        </ReactMarkdown>
+      </article>
+      )}
+    </div>
+  );
+}
