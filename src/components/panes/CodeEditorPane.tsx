@@ -1330,7 +1330,7 @@ export function CodeEditorPane({
   const copyText = useCallback(
     async (text: string, label: string) => {
       if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-        showNotice('Clipboard unavailable', true);
+        showNotice('A vágólap nem érhető el', true);
         return;
       }
       const requestNonce = ++copyNonceRef.current;
@@ -1353,7 +1353,7 @@ export function CodeEditorPane({
         ) {
           return;
         }
-        showNotice('Clipboard copy failed', true);
+        showNotice('A vágólapra másolás sikertelen', true);
       }
     },
     [file.name, showNotice, trackedFileName],
@@ -1414,7 +1414,7 @@ export function CodeEditorPane({
             <button
               type="button"
               onClick={onBack}
-              aria-label="Back from editor"
+              aria-label="Vissza a szerkesztőből"
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
             >
               <SvgIcon d={ICONS.chevronLeft} size={16} />
@@ -1442,8 +1442,8 @@ export function CodeEditorPane({
             type="button"
             onClick={handleUndo}
             disabled={!canUndo}
-            aria-label="Undo edit"
-            title="Undo (Ctrl/Cmd+Z)"
+            aria-label="Módosítás visszavonása"
+            title="Visszavonás (Ctrl/Cmd+Z)"
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <SvgIcon d={ICONS.undo} size={16} />
@@ -1452,8 +1452,8 @@ export function CodeEditorPane({
             type="button"
             onClick={handleRedo}
             disabled={!canRedo}
-            aria-label="Redo edit"
-            title="Redo (Ctrl/Cmd+Shift+Z)"
+            aria-label="Módosítás visszaállítása"
+            title="Újra (Ctrl/Cmd+Shift+Z)"
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <SvgIcon d={ICONS.redo} size={16} />
@@ -1466,8 +1466,8 @@ export function CodeEditorPane({
               setShowHistoryPopover(false);
               setShowFind((v) => !v);
             }}
-            aria-label="Toggle find in file"
-            title="Find in file (Ctrl/Cmd+F)"
+            aria-label="Keresés a fájlban"
+            title="Keresés a fájlban (Ctrl/Cmd+F)"
             className={`flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer ${
               showFind
                 ? 'bg-[var(--ide-surface-active)] text-[var(--ide-accent)]'
@@ -1487,7 +1487,7 @@ export function CodeEditorPane({
                 setShowHistoryPopover(false);
                 setShowMenu((v) => !v);
               }}
-              aria-label="File menu"
+              aria-label="Fájl menü"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
             >
               <SvgIcon d={ICONS.moreVert} size={16} />
@@ -1497,26 +1497,26 @@ export function CodeEditorPane({
               <div
                 ref={menuPopoverRef}
                 role="menu"
-                aria-label="File actions"
+                aria-label="Fájlműveletek"
                 onKeyDown={(e) =>
                   handlePopoverKeyDown(e, '[role="menuitem"]', () => {
                     setShowMenu(false);
                     menuButtonRef.current?.focus();
                   })
                 }
-                className="menu-animate absolute right-0 top-9 z-30 w-48 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-1 shadow-xl"
+                className="menu-animate absolute right-0 top-9 z-30 w-52 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-1 shadow-xl"
               >
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setShowMenu(false);
-                    void copyText(file.name, 'Copied file name');
+                    void copyText(file.name, 'Fájlnév másolva');
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.clipboard} size={14} className="text-[var(--ide-text-muted)]" />
-                  Copy file name
+                  Fájlnév másolása
                 </button>
                 <button
                   type="button"
@@ -1528,7 +1528,7 @@ export function CodeEditorPane({
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.duplicate} size={14} className="text-[var(--ide-text-muted)]" />
-                  Duplicate file
+                  Fájl duplikálása
                 </button>
                 <button
                   type="button"
@@ -1540,7 +1540,7 @@ export function CodeEditorPane({
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.download} size={14} className="text-[var(--ide-text-muted)]" />
-                  Download file
+                  Fájl letöltése
                 </button>
                 <button
                   type="button"
@@ -1552,7 +1552,7 @@ export function CodeEditorPane({
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.revealInTree} size={14} className="text-[var(--ide-text-muted)]" />
-                  Reveal in Files
+                  Megjelenítés a fájlokban
                 </button>
                 <button
                   type="button"
@@ -1563,9 +1563,9 @@ export function CodeEditorPane({
                   }}
                   className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
-                  <span>Word wrap</span>
+                  <span>Sortörés</span>
                   <span className="text-[var(--ide-text-muted)]">
-                    {settings.wordWrap ? 'On' : 'Off'}
+                    {settings.wordWrap ? 'Be' : 'Ki'}
                   </span>
                 </button>
                 <div className="my-1 border-t border-[var(--ide-border-subtle)]" />
@@ -1579,7 +1579,7 @@ export function CodeEditorPane({
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.trash} size={14} />
-                  Delete file
+                  Fájl törlése
                 </button>
                 <button
                   type="button"
@@ -1591,7 +1591,7 @@ export function CodeEditorPane({
                   className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
                   <SvgIcon d={ICONS.close} size={14} />
-                  Close tab
+                  Lap bezárása
                 </button>
               </div>
             )}
@@ -1602,7 +1602,7 @@ export function CodeEditorPane({
       {showFind && (
         <div
           role="search"
-          aria-label="Find in file"
+          aria-label="Keresés a fájlban"
           className="flex flex-wrap items-center gap-2 border-b border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-2 shrink-0"
         >
           <input
@@ -1624,8 +1624,8 @@ export function CodeEditorPane({
                 closeFindBar(true);
               }
             }}
-            placeholder="Find in file..."
-            aria-label="Find text in file"
+            placeholder="Keresés a fájlban..."
+            aria-label="Szöveg keresése a fájlban"
             className="h-8 flex-1 min-w-[140px] rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs text-[var(--ide-text-primary)]"
           />
           <span
@@ -1633,34 +1633,34 @@ export function CodeEditorPane({
             className="text-xs text-[var(--ide-text-muted)] tabular-nums whitespace-nowrap"
           >
             {activeMatchNumber > 0 && findCount > 0
-              ? `${activeMatchNumber} of ${findCount}`
-              : `${findCount} ${findCount === 1 ? 'match' : 'matches'}`}
+              ? `${activeMatchNumber} / ${findCount}`
+              : `${findCount} találat`}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               disabled={findCount === 0}
               onClick={() => navigateFindMatch('prev')}
-              aria-label="Previous match"
-              title="Previous match (Shift+Enter)"
+              aria-label="Előző találat"
+              title="Előző találat (Shift+Enter)"
               className="h-8 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
             >
-              Prev
+              Előző
             </button>
             <button
               type="button"
               disabled={findCount === 0}
               onClick={() => navigateFindMatch('next')}
-              aria-label="Next match"
-              title="Next match (Enter)"
+              aria-label="Következő találat"
+              title="Következő találat (Enter)"
               className="h-8 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
             >
-              Next
+              Következő
             </button>
             <button
               type="button"
               onClick={() => closeFindBar(true)}
-              aria-label="Close find bar"
+              aria-label="Keresősáv bezárása"
               className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
             >
               <SvgIcon d={ICONS.close} size={14} />
@@ -1742,7 +1742,7 @@ export function CodeEditorPane({
           onScroll={() => syncGutterScroll(true)}
           spellCheck={false}
           wrap={settings.wordWrap ? 'soft' : 'off'}
-          aria-label={`Code editor for ${file.name}. Press Escape to exit editor focus.`}
+          aria-label={`Kódszerkesztő: ${file.name}. Nyomd meg az Escape billentyűt a fókusz elhagyásához.`}
           style={{
             fontSize: `${safeFontSize}px`,
             lineHeight: '1.6',
@@ -1763,15 +1763,15 @@ export function CodeEditorPane({
             {file.language}
           </span>
           <span className="whitespace-nowrap">
-            Ln {cursorPos.line}, Col {cursorPos.col}
+            Sor {cursorPos.line}, Oszlop {cursorPos.col}
           </span>
-          <span className="whitespace-nowrap">Spaces: {safeIndentSize}</span>
+          <span className="whitespace-nowrap">Szóköz: {safeIndentSize}</span>
           <button
             type="button"
             onClick={onToggleWrap}
             className="hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
           >
-            Wrap: {settings.wordWrap ? 'On' : 'Off'}
+            Sortörés: {settings.wordWrap ? 'Be' : 'Ki'}
           </button>
         </div>
 
@@ -1788,14 +1788,14 @@ export function CodeEditorPane({
             className="flex items-center gap-1 hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap tabular-nums"
           >
             <SvgIcon d={ICONS.history} size={12} />
-            <span>History ({history.entries.length})</span>
+            <span>Előzmények ({history.entries.length})</span>
           </button>
 
           {showHistoryPopover && (
             <div
               ref={historyPopoverRef}
               role="listbox"
-              aria-label="Session Snapshots"
+              aria-label="Munkamenet-pillanatképek"
               onKeyDown={(e) =>
                 handlePopoverKeyDown(e, '[role="option"]', () => {
                   setShowHistoryPopover(false);
@@ -1805,7 +1805,7 @@ export function CodeEditorPane({
               className="menu-animate absolute bottom-7 right-0 z-30 w-56 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-2 shadow-xl"
             >
               <p className="px-2 py-1 text-[11px] font-semibold text-[var(--ide-text-primary)]">
-                Session Snapshots
+                Munkamenet-pillanatképek
               </p>
               <div className="max-h-40 overflow-y-auto space-y-1 mt-1">
                 {history.entries.map((entry, idx) => {
@@ -1829,9 +1829,9 @@ export function CodeEditorPane({
                           : 'text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)]'
                       }`}
                     >
-                      <span>Snapshot #{idx + 1}</span>
+                      <span>Állapot #{idx + 1}</span>
                       <span className="tabular-nums text-[10px] text-[var(--ide-text-muted)]">
-                        {entry.lineCount} {entry.lineCount === 1 ? 'line' : 'lines'}
+                        {entry.lineCount} sor
                       </span>
                     </button>
                   );

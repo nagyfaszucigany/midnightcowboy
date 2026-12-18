@@ -45,6 +45,11 @@ interface AgentPaneProps {
 
 const VISIBLE_MESSAGE_BATCH = 60;
 
+const MODE_LABELS: Record<'Build' | 'Plan', string> = {
+  Build: 'Építés',
+  Plan: 'Tervezés',
+};
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -199,14 +204,14 @@ const MessageItem = memo(function MessageItem({
               const isErrorAction = status === 'error';
               const btnLabel =
                 isRunningAction
-                  ? 'Running...'
+                  ? 'Futtatás...'
                   : isSuccessAction
-                    ? 'Done'
+                    ? 'Kész'
                     : isErrorAction
-                      ? 'Retry'
+                      ? 'Újra'
                       : action.kind === 'runCommand'
-                        ? 'Run'
-                        : 'Install';
+                        ? 'Futtatás'
+                        : 'Telepítés';
               return (
                 <div
                   key={`${msg.id}-act-${idx}-${action.id}`}
@@ -286,14 +291,14 @@ const MessageItem = memo(function MessageItem({
                         {edit.fileName}{' '}
                         {!existsInWorkspace && (
                           <span className="font-sans text-[10px] text-[var(--ide-text-muted)]">
-                            (new file)
+                            (új fájl)
                           </span>
                         )}
                       </span>
                     )}
                     {edit.partial && (
                       <span className="shrink-0 text-[10px] font-medium text-[var(--ide-amber)]">
-                        (partial)
+                        (részleges)
                       </span>
                     )}
                   </div>
@@ -307,7 +312,7 @@ const MessageItem = memo(function MessageItem({
                           onClick={() => onUndoFileEdit(msg.id, edit, idx)}
                           className="h-7 rounded-md border border-[var(--ide-border)] px-2 text-xs font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
                         >
-                          Undo
+                          Visszavonás
                         </button>
                       )}
                     <button
@@ -320,7 +325,7 @@ const MessageItem = memo(function MessageItem({
                           : 'bg-[var(--ide-accent)] text-white hover:bg-[var(--ide-accent-hover)]'
                       }`}
                     >
-                      {edit.applied ? 'Applied' : 'Apply change'}
+                      {edit.applied ? 'Alkalmazva' : 'Módosítás alkalmazása'}
                     </button>
                   </div>
                 </div>
@@ -530,7 +535,7 @@ export function AgentPane({
             className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.history} size={14} />
-            <span>Chats ({allChatsCount})</span>
+            <span>Csevegések ({allChatsCount})</span>
           </button>
           <button
             type="button"
@@ -538,7 +543,7 @@ export function AgentPane({
             className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.newChat} size={14} />
-            <span>New chat</span>
+            <span>Új csevegés</span>
           </button>
         </div>
       </div>
@@ -549,7 +554,7 @@ export function AgentPane({
         role="log"
         aria-live="polite"
         aria-relevant="additions"
-        aria-label="Agent conversation"
+        aria-label="Ügynök beszélgetés"
         className="flex-1 overflow-y-auto px-3 py-4"
       >
         {totalMessages === 0 && !isSending ? (
@@ -559,18 +564,18 @@ export function AgentPane({
                 <AgentIcon size={22} />
               </div>
               <h2 className="text-lg font-semibold tracking-tight text-[var(--ide-text-primary)]">
-                What do you want to build or inspect?
+                Mit szeretnél építeni vagy megvizsgálni?
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--ide-text-muted)]">
-                Agent reads your workspace files and returns explanations or file updates you can
-                apply with one click.
+                Az Ügynök beolvassa a munkaterület fájljait, és egy kattintással alkalmazható
+                módosításokat vagy magyarázatot ad.
               </p>
             </div>
 
             {AGENT_SUGGESTIONS.length > 0 && (
               <div className="space-y-2">
                 <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--ide-text-muted)]">
-                  Suggestions
+                  Javaslatok
                 </p>
                 <div className="flex flex-col gap-2">
                   {AGENT_SUGGESTIONS.map((row, rowIdx) => (
@@ -603,7 +608,7 @@ export function AgentPane({
                   }
                   className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-1.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
                 >
-                  Show earlier messages ({hiddenCount} hidden)
+                  Korábbi üzenetek megjelenítése ({hiddenCount} rejtve)
                 </button>
               </div>
             )}
@@ -629,8 +634,8 @@ export function AgentPane({
                 <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--ide-accent)] border-t-transparent shrink-0" />
                 <span>
                   {activeLoadingMeta.mode === 'Plan'
-                    ? 'Agent is planning...'
-                    : `Agent is reviewing workspace (${activeLoadingMeta.fastMode ? 'Fast' : 'Deep'})...`}
+                    ? 'Az Ügynök tervez...'
+                    : `Az Ügynök elemzi a munkaterületet (${activeLoadingMeta.fastMode ? 'Gyors' : 'Mély'})...`}
                 </span>
                 {onCancelSend && (
                   <button
@@ -638,7 +643,7 @@ export function AgentPane({
                     onClick={handleCancelClick}
                     className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
                   >
-                    Cancel
+                    Mégse
                   </button>
                 )}
               </div>
@@ -664,11 +669,11 @@ export function AgentPane({
             }}
             placeholder={
               mode === 'Build'
-                ? 'Ask Agent to edit files, fix bugs, or explain code...'
-                : 'Ask Agent to outline an architecture or step-by-step plan...'
+                ? 'Kérd meg az Ügynököt fájlok szerkesztésére, hibajavításra vagy kódmagyarázatra...'
+                : 'Kérd meg az Ügynököt architektúra vagy lépésről lépésre szóló terv készítésére...'
             }
             rows={2}
-            aria-label="Prompt Agent"
+            aria-label="Üzenet az Ügynöknek"
             className="borderless-focus w-full max-h-40 resize-none overflow-y-auto bg-transparent text-[13px] text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
           />
 
@@ -683,13 +688,13 @@ export function AgentPane({
                   onClick={() => setShowModeMenu((v) => !v)}
                   className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
                 >
-                  <span>{mode}</span>
+                  <span>{MODE_LABELS[mode]}</span>
                   <SvgIcon d={ICONS.chevronDown} size={13} className="text-[var(--ide-text-muted)]" />
                 </button>
                 {showModeMenu && (
                   <div
                     role="menu"
-                    aria-label="Agent mode"
+                    aria-label="Ügynök mód"
                     onKeyDown={(e) => {
                       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                         e.preventDefault();
@@ -723,7 +728,7 @@ export function AgentPane({
                             : 'text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)]'
                         }`}
                       >
-                        <span>{opt}</span>
+                        <span>{MODE_LABELS[opt]}</span>
                         {mode === opt && (
                           <SvgIcon d={ICONS.check} size={14} className="text-[var(--ide-accent)]" />
                         )}
@@ -744,7 +749,7 @@ export function AgentPane({
                 }`}
               >
                 <SvgIcon d={ICONS.bolt} size={13} />
-                <span>Fast</span>
+                <span>Gyors</span>
               </button>
             </div>
 
@@ -752,16 +757,16 @@ export function AgentPane({
               <button
                 type="button"
                 onClick={handleCancelClick}
-                aria-label="Cancel agent request"
+                aria-label="Ügynök kérés megszakítása"
                 className="flex h-8 items-center justify-center rounded-lg bg-[var(--ide-red)] px-2.5 text-xs font-semibold text-white hover:opacity-90 cursor-pointer shrink-0"
               >
-                Stop
+                Leállítás
               </button>
             ) : (
               <button
                 type="submit"
                 disabled={!inputValue.trim() || isSending}
-                aria-label="Send message to Agent"
+                aria-label="Üzenet küldése az Ügynöknek"
                 className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors shrink-0 ${
                   inputValue.trim() && !isSending
                     ? 'bg-[var(--ide-accent)] text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer'

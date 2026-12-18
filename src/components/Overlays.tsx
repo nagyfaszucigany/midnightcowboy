@@ -20,6 +20,12 @@ export interface PaletteItem {
   fileName?: string;
 }
 
+const PALETTE_KIND_LABELS: Record<PaletteItem['kind'], string> = {
+  pane: 'Panel',
+  file: 'Fájl',
+  action: 'Művelet',
+};
+
 
 interface CommandPaletteProps {
   open: boolean;
@@ -74,7 +80,7 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Command Palette"
+        aria-label="Parancspaletta"
         onClick={(e) => e.stopPropagation()}
         className="menu-animate w-full max-w-lg overflow-hidden rounded-2xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] shadow-2xl"
       >
@@ -105,21 +111,21 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
                 onClose();
               }
             }}
-            placeholder="Jump to tool, pane, or workspace file..."
-            aria-label="Search commands and files"
+            placeholder="Ugrás eszközre, panelre vagy fájlra..."
+            aria-label="Parancsok és fájlok keresése"
             className="borderless-focus flex-1 bg-transparent text-sm text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
           />
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close command palette"
+            aria-label="Parancspaletta bezárása"
             className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
           >
             <SvgIcon d={ICONS.close} size={15} />
           </button>
         </div>
 
-        <div role="listbox" aria-label="Search results" className="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
+        <div role="listbox" aria-label="Keresési találatok" className="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.map((item, idx) => {
             const isSelected = idx === activeIdx;
             return (
@@ -160,7 +166,7 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
                   </div>
                 </div>
                 <span className="text-[10px] uppercase tracking-wider text-[var(--ide-text-muted)] shrink-0">
-                  {item.kind}
+                  {PALETTE_KIND_LABELS[item.kind]}
                 </span>
               </button>
             );
@@ -168,7 +174,7 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
 
           {filtered.length === 0 && (
             <div className="py-8 text-center text-xs text-[var(--ide-text-muted)]">
-              No matching tools or files for &ldquo;{query}&rdquo;.
+              Nincs találat a következőre: &ldquo;{query}&rdquo;.
             </div>
           )}
         </div>
@@ -238,13 +244,13 @@ export function AppSwitcher({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Workspace Tabs"
+      aria-label="Munkaterület lapok"
       className="fixed inset-0 z-40 flex flex-col justify-between bg-[var(--ide-bg-outer)] p-4"
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <SvgIcon d={ICONS.appSwitcher} size={18} className="text-[var(--ide-accent)]" />
-          <span className="text-sm font-semibold">Workspace Tabs ({tabs.length})</span>
+          <span className="text-sm font-semibold">Munkaterület lapok ({tabs.length})</span>
         </div>
         <button
           ref={doneBtnRef}
@@ -252,7 +258,7 @@ export function AppSwitcher({
           onClick={onClose}
           className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium cursor-pointer"
         >
-          <span>Done</span>
+          <span>Kész</span>
         </button>
       </div>
 
@@ -263,8 +269,8 @@ export function AppSwitcher({
           const cardDescription =
             tab.pane === 'codeEditor' && tab.fileName
               ? fileInfo
-                ? `${fileInfo.language} · ${fileInfo.content.split('\n').length} lines`
-                : 'File no longer in workspace'
+                ? `${fileInfo.language} · ${fileInfo.content.split('\n').length} sor`
+                : 'A fájl már nincs a munkaterületben'
               : PANE_DESCRIPTIONS[tab.pane];
 
           return (
@@ -283,7 +289,7 @@ export function AppSwitcher({
                 {tabs.length > 1 && (
                   <button
                     type="button"
-                    aria-label={`Close ${tab.title}`}
+                    aria-label={`${tab.title} bezárása`}
                     onClick={() => onCloseTab(tab.id)}
                     className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-red)] cursor-pointer"
                   >
@@ -343,7 +349,7 @@ export function AppSwitcher({
               className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-xs font-semibold cursor-pointer"
             >
               <SvgIcon d={ICONS.home} size={16} />
-              <span>Apps</span>
+              <span>Appok</span>
             </button>
           )}
           <button
@@ -355,7 +361,7 @@ export function AppSwitcher({
             className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-xs font-semibold cursor-pointer"
           >
             <SvgIcon d={ICONS.folder} size={16} />
-            <span>Files</span>
+            <span>Fájlok</span>
           </button>
           <button
             type="button"
@@ -366,7 +372,7 @@ export function AppSwitcher({
             className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-xs font-semibold cursor-pointer"
           >
             <SvgIcon d={ICONS.search} size={16} />
-            <span>Search</span>
+            <span>Keresés</span>
           </button>
         </div>
       </div>
@@ -425,12 +431,12 @@ export function ChatsDrawer({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Agent Chat History"
+        aria-label="Ügynök csevegési előzmények"
         onClick={(e) => e.stopPropagation()}
         className="drawer-slide-up w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3 shadow-2xl"
       >
         <div className="flex items-center justify-between">
-          <span className="text-sm font-semibold">Agent Chat History</span>
+          <span className="text-sm font-semibold">Ügynök csevegési előzmények</span>
           <div className="flex items-center gap-1.5">
             <button
               ref={newChatBtnRef}
@@ -441,12 +447,12 @@ export function ChatsDrawer({
               }}
               className="h-8 rounded-lg bg-[var(--ide-accent)] px-2.5 text-xs font-semibold text-white cursor-pointer"
             >
-              New chat
+              Új csevegés
             </button>
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close chat history"
+              aria-label="Csevegési előzmények bezárása"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
             >
               <SvgIcon d={ICONS.close} size={15} />
@@ -474,13 +480,13 @@ export function ChatsDrawer({
               >
                 <p className="truncate text-xs font-semibold">{c.title}</p>
                 <p className="text-[11px] text-[var(--ide-text-muted)]">
-                  {c.messages.length} messages
+                  {c.messages.length} üzenet
                 </p>
               </button>
               {chats.length > 1 && (
                 <button
                   type="button"
-                  aria-label={`Delete chat ${c.title}`}
+                  aria-label={`Csevegés törlése: ${c.title}`}
                   onClick={() => onDeleteChat(c.id)}
                   className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer"
                 >
@@ -550,8 +556,8 @@ export function QuickActionDrawer({
 
   const drawerTitle =
     action === 'database'
-      ? 'Configure Workspace Database'
-      : 'Open Workspace Tool';
+      ? 'Munkaterület adatbázis beállítása'
+      : 'Munkaterület eszköz megnyitása';
 
   return (
     <div
@@ -571,7 +577,7 @@ export function QuickActionDrawer({
             ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            aria-label="Close drawer"
+            aria-label="Ablak bezárása"
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] cursor-pointer"
           >
             <SvgIcon d={ICONS.close} size={15} />
@@ -581,8 +587,8 @@ export function QuickActionDrawer({
         {action === 'database' && (
           <div className="space-y-3">
             <p className="text-xs text-[var(--ide-text-secondary)]">
-              Open the Database pane to provision PostgreSQL, browse tables, or run SQL queries
-              against Postgres or SQLite files in your workspace.
+              Nyisd meg az Adatbázis panelt PostgreSQL létrehozásához, táblák böngészéséhez vagy
+              SQL-lekérdezések futtatásához Postgres vagy SQLite fájlokon.
             </p>
             <button
               type="button"
@@ -592,7 +598,7 @@ export function QuickActionDrawer({
               }}
               className="h-10 w-full rounded-xl bg-[var(--ide-accent)] text-xs font-semibold text-white cursor-pointer"
             >
-              Open Database Manager
+              Adatbázis-kezelő megnyitása
             </button>
           </div>
         )}
@@ -607,7 +613,7 @@ export function QuickActionDrawer({
               }}
               className="flex h-10 items-center justify-start rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:border-[var(--ide-accent)] cursor-pointer"
             >
-              Code Editor
+              Kódszerkesztő
             </button>
             {toolPanes.map((pane) => (
               <button
@@ -659,19 +665,19 @@ export function FloatingPipPreview({
   return (
     <div className="fixed bottom-20 right-4 z-40 w-64 overflow-hidden rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] shadow-2xl">
       <div className="flex items-center justify-between border-b border-[var(--ide-border)] px-2.5 py-1.5">
-        <span className="text-[11px] font-semibold">Live Preview (PiP)</span>
+        <span className="text-[11px] font-semibold">Élő előnézet (PiP)</span>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={onExpand}
             className="rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-accent)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
           >
-            Expand
+            Nagyítás
           </button>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close picture in picture preview"
+            aria-label="Kép a képben előnézet bezárása"
             className="flex h-6 w-6 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
           >
             <SvgIcon d={ICONS.close} size={12} />
@@ -683,7 +689,7 @@ export function FloatingPipPreview({
           liveSrc ? (
             <iframe
               key={`${revision}-${liveSrc}`}
-              title="Floating PiP Preview"
+              title="Lebegő PiP előnézet"
               src={liveSrc}
               allow="clipboard-read; clipboard-write"
               className="h-full w-full border-0 bg-white"
@@ -691,7 +697,7 @@ export function FloatingPipPreview({
           ) : (
             <iframe
               key={revision}
-              title="Floating PiP Preview"
+              title="Lebegő PiP előnézet"
               sandbox="allow-scripts allow-forms allow-modals allow-same-origin"
               srcDoc={html}
               className="h-full w-full border-0 bg-white"
@@ -699,7 +705,7 @@ export function FloatingPipPreview({
           )
         ) : (
           <div className="flex h-full w-full items-center justify-center p-3 text-center text-[11px] text-[var(--ide-text-muted)]">
-            Preview is stopped
+            Az előnézet leállítva
           </div>
         )}
       </div>

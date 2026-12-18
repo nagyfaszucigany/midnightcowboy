@@ -48,7 +48,7 @@ export function DatabasePane({
           setTables([]);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to inspect database.');
+        setError(err instanceof Error ? err.message : 'Nem sikerült lekérdezni az adatbázis állapotát.');
       } finally {
         setLoading(false);
       }
@@ -70,11 +70,11 @@ export function DatabasePane({
       setStatus(res.status);
       onSyncEnvSecrets(res.envVars);
       setTarget('postgresql');
-      setNotice('PostgreSQL provisioned and DATABASE_URL synced to Secrets & .env.');
+      setNotice('A PostgreSQL létrehozva, és a DATABASE_URL szinkronizálva lett a Titkok és .env fájlba.');
       const tblRes = await fetchWorkspaceDatabaseTables(workspaceId, 'postgresql');
       setTables(tblRes.tables);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to provision PostgreSQL.');
+      setError(err instanceof Error ? err.message : 'Nem sikerült létrehozni a PostgreSQL adatbázist.');
     } finally {
       setProvisioning(false);
     }
@@ -93,7 +93,7 @@ export function DatabasePane({
         void loadDatabaseState(target);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'SQL execution failed.');
+      setError(err instanceof Error ? err.message : 'Az SQL végrehajtása sikertelen.');
     } finally {
       setRunningQuery(false);
     }
@@ -102,7 +102,7 @@ export function DatabasePane({
   if (!workspaceId) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-[var(--ide-bg-primary)] p-6 text-center text-xs text-[var(--ide-text-muted)]">
-        Connect to a cloud workspace sandbox to provision and inspect databases.
+        Csatlakozz egy felhős munkaterület-sandboxhoz az adatbázisok létrehozásához és kezeléséhez.
       </div>
     );
   }
@@ -111,9 +111,9 @@ export function DatabasePane({
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold">Workspace Database</h2>
+          <h2 className="text-base font-semibold">Munkaterület adatbázis</h2>
           <p className="text-xs text-[var(--ide-text-muted)]">
-            Built-in PostgreSQL &amp; SQLite database manager synced with your workspace .env.
+            Beépített PostgreSQL és SQLite adatbázis-kezelő, szinkronizálva a munkaterület .env fájljával.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -123,14 +123,14 @@ export function DatabasePane({
             disabled={loading}
             className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer disabled:opacity-50"
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {loading ? 'Frissítés...' : 'Frissítés'}
           </button>
           <button
             type="button"
             onClick={onOpenSecrets}
             className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
           >
-            View Secrets
+            Titkok megtekintése
           </button>
         </div>
       </div>
@@ -150,7 +150,7 @@ export function DatabasePane({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold">PostgreSQL Server</span>
+              <span className="text-xs font-semibold">PostgreSQL szerver</span>
               <span
                 className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                   status?.postgresRunning && status?.databaseUrlConfigured
@@ -159,14 +159,14 @@ export function DatabasePane({
                 }`}
               >
                 {status?.postgresRunning && status?.databaseUrlConfigured
-                  ? 'Active'
+                  ? 'Aktív'
                   : status?.postgresInstalled
-                    ? 'Needs Setup'
-                    : 'Not Provisioned'}
+                    ? 'Beállítás szükséges'
+                    : 'Nincs létrehozva'}
               </span>
             </div>
             <p className="font-mono text-[11px] text-[var(--ide-text-muted)] break-all">
-              {status?.maskedDatabaseUrl ?? 'DATABASE_URL not configured yet'}
+              {status?.maskedDatabaseUrl ?? 'A DATABASE_URL még nincs beállítva'}
             </p>
           </div>
 
@@ -177,16 +177,16 @@ export function DatabasePane({
             className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer disabled:opacity-60 whitespace-nowrap"
           >
             {provisioning
-              ? 'Provisioning PostgreSQL...'
+              ? 'PostgreSQL létrehozása...'
               : status?.postgresRunning && status?.databaseUrlConfigured
-                ? 'Re-sync PostgreSQL'
-                : 'Provision PostgreSQL Database'}
+                ? 'PostgreSQL újraszinkronizálása'
+                : 'PostgreSQL adatbázis létrehozása'}
           </button>
         </div>
 
         {status && status.sqliteFiles.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--ide-border-subtle)] pt-3">
-            <span className="text-[11px] text-[var(--ide-text-muted)]">Target:</span>
+            <span className="text-[11px] text-[var(--ide-text-muted)]">Célpont:</span>
             <button
               type="button"
               onClick={() => {
@@ -227,13 +227,13 @@ export function DatabasePane({
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-            Tables ({tables.length})
+            Táblák ({tables.length})
           </h3>
           <span className="font-mono text-[11px] text-[var(--ide-text-muted)]">{target}</span>
         </div>
         {tables.length === 0 ? (
           <p className="text-xs text-[var(--ide-text-muted)]">
-            No tables found yet. Create a table via SQL below or run your app migrations.
+            Még nem található tábla. Hozz létre egy táblát az alábbi SQL-konzollal vagy futtasd az alkalmazás migrációit.
           </p>
         ) : (
           <div className="space-y-2">
@@ -248,7 +248,7 @@ export function DatabasePane({
                       {t.name}
                     </span>
                     <span className="text-[11px] text-[var(--ide-text-muted)]">
-                      ~{t.rowCount} rows
+                      ~{t.rowCount} sor
                     </span>
                   </div>
                   <button
@@ -261,7 +261,7 @@ export function DatabasePane({
                     }}
                     className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    Browse rows
+                    Sorok böngészése
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -283,7 +283,7 @@ export function DatabasePane({
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-            SQL Query Console
+            SQL-lekérdező konzol
           </h3>
           <button
             type="button"
@@ -291,7 +291,7 @@ export function DatabasePane({
             disabled={runningQuery}
             className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer disabled:opacity-60"
           >
-            {runningQuery ? 'Running...' : 'Run SQL'}
+            {runningQuery ? 'Futtatás...' : 'SQL futtatása'}
           </button>
         </div>
 
@@ -306,7 +306,7 @@ export function DatabasePane({
           }}
           rows={4}
           spellCheck={false}
-          aria-label="SQL query input"
+          aria-label="SQL-lekérdezés mező"
           placeholder="SELECT * FROM ...;"
           className="w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-2.5 font-mono text-xs text-[var(--ide-text-primary)]"
         />

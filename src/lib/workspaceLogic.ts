@@ -97,7 +97,7 @@ function validateFileNameSyntax(rawName: string): FileNameValidation {
   if (rawName.includes('\0')) {
     return {
       ok: false,
-      error: 'File name cannot contain control characters.',
+      error: 'A fájlnév nem tartalmazhat vezérlőkaraktereket.',
     };
   }
 
@@ -108,20 +108,20 @@ function validateFileNameSyntax(rawName: string): FileNameValidation {
     .replace(/\/+$/, '');
 
   if (!fileName) {
-    return { ok: false, error: 'Enter a valid file name.' };
+    return { ok: false, error: 'Adj meg egy érvényes fájlnevet.' };
   }
 
   if (/[\0-\x1f\x7f]/.test(fileName)) {
     return {
       ok: false,
-      error: 'File name cannot contain control characters.',
+      error: 'A fájlnév nem tartalmazhat vezérlőkaraktereket.',
     };
   }
 
   if (fileName.includes('\\')) {
     return {
       ok: false,
-      error: 'Use forward slashes (/) for subdirectories.',
+      error: 'Az alkönyvtárakhoz használj perjelet (/).',
     };
   }
 
@@ -130,11 +130,11 @@ function validateFileNameSyntax(rawName: string): FileNameValidation {
     if (!segment || segment === '.' || segment === '..') {
       return {
         ok: false,
-        error: 'Path cannot contain empty segments, ".", or "..".',
+        error: 'Az elérési út nem tartalmazhat üres elemet, "." vagy ".." részt.',
       };
     }
     if (segment.endsWith('.')) {
-      return { ok: false, error: 'File or folder names cannot end with a dot.' };
+      return { ok: false, error: 'A fájl- vagy mappanév nem végződhet ponttal.' };
     }
   }
 
@@ -153,7 +153,7 @@ export function validateNewFileName(
   for (const existing of Object.keys(existingFiles)) {
     const existingLower = existing.toLowerCase();
     if (existingLower === lower) {
-      return { ok: false, error: `"${existing}" already exists.` };
+      return { ok: false, error: `A(z) „${existing}” már létezik.` };
     }
     if (
       existingLower.startsWith(`${lower}/`) ||
@@ -161,7 +161,7 @@ export function validateNewFileName(
     ) {
       return {
         ok: false,
-        error: `"${result.fileName}" conflicts with existing path "${existing}".`,
+        error: `A(z) „${result.fileName}” ütközik egy meglévő útvonallal: „${existing}”.`,
       };
     }
   }
@@ -3117,22 +3117,22 @@ export function executeShellCommand(
       case 'help':
         return shellSuccess(
           [
-            'Available commands:',
-            '  ls [-lah] [--] [file...]       List workspace files',
-            '  cat [--] <file...>             Print file contents',
-            '  head [-n N] [--] <file...>      Print first lines',
-            '  wc [-lwcm] [--] <file...>      Count lines, words, bytes, or characters',
-            '  touch [--] <file...>            Create or update files',
-            '  rm [-frR] [--] <file...>        Delete workspace files',
-            '  echo [-neE] <text>             Print text',
-            '  grep [-niFHh] [--] <pattern> [file...]',
-            '                                 Search using a JavaScript regular expression',
-            '  env                            Show config values and secret key names',
-            '  run                            Start the live app preview',
-            '  pwd | whoami | date | uname     Print workspace or runtime information',
-            '  clear                          Clear terminal output',
-            '  > file | >> file               Redirect standard output',
-            '  2> file | 2>> file              Redirect diagnostic output',
+            'Elérhető parancsok:',
+            '  ls [-lah] [--] [fájl...]       Munkaterület fájljainak listázása',
+            '  cat [--] <fájl...>             Fájltartalom kiírása',
+            '  head [-n N] [--] <fájl...>     Első N sor megjelenítése',
+            '  wc [-lwcm] [--] <fájl...>      Sorok, szavak, bájtok vagy karakterek száma',
+            '  touch [--] <fájl...>           Fájl létrehozása vagy frissítése',
+            '  rm [-frR] [--] <fájl...>       Fájlok törlése',
+            '  echo [-neE] <szöveg>           Szöveg kiírása',
+            '  grep [-niFHh] [--] <minta> [fájl...]',
+            '                                 Keresés JavaScript reguláris kifejezéssel',
+            '  env                            Konfigurációs értékek és titkok megjelenítése',
+            '  run                            Élő webes előnézet indítása',
+            '  pwd | whoami | date | uname    Munkaterület és környezet adatai',
+            '  clear                          Terminál kimenetének törlése',
+            '  > fájl | >> fájl               Normál kimenet átirányítása',
+            '  2> fájl | 2>> fájl             Hibakimenet átirányítása',
           ].join('\n') + '\n',
         );
 
@@ -3598,15 +3598,15 @@ export function executeShellCommand(
         );
 
       case 'run':
-        if (args.length) return shellFailure('run: unexpected operand', 2);
+        if (args.length) return shellFailure('run: váratlan paraméter', 2);
 
-        return shellSuccess('Starting live web preview from index.html...\n', {
+        return shellSuccess('Élő webes előnézet indítása az index.html fájlból...\n', {
           runPreview: true,
         });
 
       default:
         return shellFailure(
-          `bash: ${command}: command not found. Type "help" for available commands.`,
+          `bash: ${command}: a parancs nem található. Írd be a „help” parancsot az elérhető parancsokhoz.`,
           127,
         );
     }
@@ -3817,7 +3817,7 @@ function parseAgentActionLine(
     return {
       id: `act-py-${index}-${pythonVersion}`,
       kind: 'installPythonVersion',
-      label: `Install Python ${pythonVersion} (uv)`,
+      label: `Python ${pythonVersion} telepítése (uv)`,
       pythonVersion,
     };
   }
@@ -3829,7 +3829,7 @@ function parseAgentActionLine(
     return {
       id: `act-nix-${index}`,
       kind: 'installNix',
-      label: `Install Nix: ${packages.join(', ')}`,
+      label: `Nix telepítés: ${packages.join(', ')}`,
       packages,
     };
   }
@@ -3841,7 +3841,7 @@ function parseAgentActionLine(
     return {
       id: `act-rt-${index}-${runtime}`,
       kind: 'installRuntime',
-      label: `Install runtime: ${runtime}`,
+      label: `Futtatókörnyezet telepítése: ${runtime}`,
       runtime,
     };
   }
@@ -3863,7 +3863,7 @@ function parseAgentActionLine(
     return {
       id: `act-pkg-${index}-${manager}`,
       kind: 'installPackages',
-      label: `Install ${manager}: ${packages.join(', ')}`,
+      label: `${manager} telepítés: ${packages.join(', ')}`,
       manager,
       packages,
     };
@@ -3876,7 +3876,7 @@ function parseAgentActionLine(
     return {
       id: `act-cmd-${index}`,
       kind: 'runCommand',
-      label: `Run: ${command}`,
+      label: `Futtatás: ${command}`,
       command,
     };
   }
@@ -4065,27 +4065,27 @@ export function validateEnvVarKey(
   if (raw.includes('\0')) {
     return {
       ok: false,
-      error: 'Variable key cannot contain a NUL character.',
+      error: 'A változó kulcsa nem tartalmazhat NUL karaktert.',
     };
   }
 
   const trimmed = raw.trim();
 
   if (!trimmed) {
-    return { ok: false, error: 'Enter a variable key name.' };
+    return { ok: false, error: 'Add meg a változó kulcsnevét.' };
   }
 
   if (trimmed.includes('=')) {
     return {
       ok: false,
-      error: 'Variable key cannot contain "=". Put the value in the value field.',
+      error: 'A változó kulcsa nem tartalmazhat "=" jelet. Az értéket az érték mezőbe írd.',
     };
   }
 
   if (/[\x01-\x08\x0e-\x1f\x7f]/.test(raw)) {
     return {
       ok: false,
-      error: 'Variable key cannot contain control characters.',
+      error: 'A változó kulcsa nem tartalmazhat vezérlőkaraktereket.',
     };
   }
 
@@ -4095,7 +4095,7 @@ export function validateEnvVarKey(
     return {
       ok: false,
       error:
-        'Use only letters, digits, and underscores, starting with a letter or "_".',
+        'Csak betűket, számokat és aláhúzást használj, és betűvel vagy „_” jellel kezdődjön.',
     };
   }
 
@@ -4108,18 +4108,18 @@ export function normalizeAndValidatePublishDomain(
   if (/[\0-\x1f\x7f]/.test(raw)) {
     return {
       ok: false,
-      error: 'Primary domain cannot contain control characters.',
+      error: 'Az elsődleges domain nem tartalmazhat vezérlőkaraktereket.',
     };
   }
 
   const trimmed = raw.trim();
 
   if (!trimmed) {
-    return { ok: false, error: 'Enter a primary domain.' };
+    return { ok: false, error: 'Adj meg egy app azonosítót vagy domaint.' };
   }
 
   if (/\s/.test(trimmed)) {
-    return { ok: false, error: 'Primary domain cannot contain spaces.' };
+    return { ok: false, error: 'Az elsődleges domain nem tartalmazhat szóközt.' };
   }
 
   if (
@@ -4128,7 +4128,7 @@ export function normalizeAndValidatePublishDomain(
   ) {
     return {
       ok: false,
-      error: 'Only http:// or https:// domain prefixes are supported.',
+      error: 'Csak a http:// és https:// előtagok támogatottak.',
     };
   }
 
@@ -4140,14 +4140,14 @@ export function normalizeAndValidatePublishDomain(
     return {
       ok: false,
       error:
-        'Enter a valid hostname without paths, query strings, or credentials.',
+        'Adj meg érvényes hostnevet útvonal, lekérdezési karakterlánc és hitelesítő adatok nélkül.',
     };
   }
 
   if (withoutScheme.includes('%')) {
     return {
       ok: false,
-      error: 'Enter a domain name without URL-encoded characters.',
+      error: 'URL-kódolt karakterek nélkül add meg a domainnevet.',
     };
   }
 
@@ -4158,7 +4158,7 @@ export function normalizeAndValidatePublishDomain(
   } catch {
     return {
       ok: false,
-      error: 'Enter a valid domain name (e.g. my-app.example.com).',
+      error: 'Adj meg egy érvényes domainnevet (pl. my-app.example.com).',
     };
   }
 
@@ -4173,7 +4173,7 @@ export function normalizeAndValidatePublishDomain(
     return {
       ok: false,
       error:
-        'Enter a valid hostname without paths, query strings, or credentials.',
+        'Adj meg érvényes hostnevet útvonal, lekérdezési karakterlánc és hitelesítő adatok nélkül.',
     };
   }
 
@@ -4190,14 +4190,14 @@ export function normalizeAndValidatePublishDomain(
   ) {
     return {
       ok: false,
-      error: 'Enter an app slug (e.g. my-app) or domain name (e.g. my-app.example.com).',
+      error: 'Adj meg egy app azonosítót (pl. sajat-app) vagy domainnevet (pl. sajat-app.example.com).',
     };
   }
 
   if (withoutScheme.endsWith(':')) {
     return {
       ok: false,
-      error: 'Enter a valid port number after the colon.',
+      error: 'Adj meg érvényes portszámot a kettőspont után.',
     };
   }
 

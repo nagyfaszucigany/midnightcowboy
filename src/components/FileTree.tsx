@@ -108,7 +108,7 @@ const FileRow = memo(function FileRow({
         <button
           ref={menuBtnRef}
           type="button"
-          aria-label={`File options for ${file.name}`}
+          aria-label={`Fájlműveletek: ${file.name}`}
           aria-haspopup="menu"
           aria-expanded={isMenuOpen}
           onClick={(e) => {
@@ -372,7 +372,7 @@ export function FileTree({
     e.preventDefault();
     const res = onCreateFile(newFileName);
     if (!res.ok) {
-      setCreateError(res.error ?? 'Could not create file.');
+      setCreateError(res.error ?? 'Nem sikerült létrehozni a fájlt.');
       return;
     }
     setNewFileName('');
@@ -410,14 +410,14 @@ export function FileTree({
             <button
               type="button"
               onClick={onBack}
-              aria-label="Back from Files"
+              aria-label="Vissza a fájlokból"
               className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
             >
               <SvgIcon d={ICONS.chevronLeft} size={18} />
             </button>
           )}
           <SvgIcon d={ICONS.folder} size={17} className="text-[var(--ide-text-muted)] shrink-0" />
-          <span className="truncate text-sm font-semibold">Files</span>
+          <span className="truncate text-sm font-semibold">Fájlok</span>
           <span className="text-xs text-[var(--ide-text-muted)] tabular-nums">
             ({totalFileCount})
           </span>
@@ -429,12 +429,12 @@ export function FileTree({
             setShowNewFileInput((v) => !v);
             setCreateError('');
           }}
-          aria-label="Create new file"
+          aria-label="Új fájl létrehozása"
           aria-expanded={showNewFileInput}
           className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
         >
           <SvgIcon d={ICONS.plus} size={14} />
-          New file
+          Új fájl
         </button>
       </div>
 
@@ -451,9 +451,9 @@ export function FileTree({
                 setNewFileName(e.target.value);
                 setCreateError('');
               }}
-              placeholder="e.g. src/app.ts or utils.py"
+              placeholder="pl. src/app.ts vagy utils.py"
               autoFocus
-              aria-label="New file name"
+              aria-label="Új fájlnév"
               aria-invalid={Boolean(createError)}
               aria-describedby={createError ? createErrorId : undefined}
               className="h-9 flex-1 min-w-0 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
@@ -462,7 +462,7 @@ export function FileTree({
               type="submit"
               className="h-9 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap shrink-0"
             >
-              Create
+              Létrehozás
             </button>
             <button
               type="button"
@@ -472,7 +472,7 @@ export function FileTree({
               }}
               className="h-9 rounded-lg border border-[var(--ide-border)] px-2.5 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
             >
-              Cancel
+              Mégse
             </button>
           </div>
           {createError && (
@@ -490,14 +490,14 @@ export function FileTree({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter files or code..."
-            aria-label="Filter files"
+            placeholder="Fájlok vagy kód szűrése..."
+            aria-label="Fájlok szűrése"
             className="borderless-focus w-full bg-transparent text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
           />
           {query && (
             <button
               type="button"
-              aria-label="Clear file filter"
+              aria-label="Szűrő törlése"
               onClick={() => setQuery('')}
               className="text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
             >
@@ -538,7 +538,7 @@ export function FileTree({
                 d={isPackagerOpen ? ICONS.chevronDown : ICONS.chevronRight}
                 size={14}
               />
-              <span>Packager files</span>
+              <span>Csomagkezelő fájlok</span>
               <span className="tabular-nums">({packagerFiles.length})</span>
             </button>
             {isPackagerOpen && (
@@ -564,8 +564,8 @@ export function FileTree({
         {visibleFileNames.size === 0 && (
           <div className="py-10 px-4 text-center text-xs text-[var(--ide-text-muted)]">
             {totalFileCount === 0 && !normalizedQuery
-              ? 'No files in this workspace yet. Click New file to create one.'
-              : `No workspace files match \u201c${query}\u201d.`}
+              ? 'Még nincsenek fájlok ebben a munkaterületben. Kattints az Új fájl gombra a létrehozáshoz.'
+              : `Nincs a(z) \u201e${query}\u201d keresésnek megfelelő fájl.`}
           </div>
         )}
       </div>
@@ -574,7 +574,7 @@ export function FileTree({
         <div
           ref={menuRef}
           role="menu"
-          aria-label={`Actions for ${activeMenuTarget.fileName}`}
+          aria-label={`Műveletek: ${activeMenuTarget.fileName}`}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={handleMenuKeyDown}
           style={{ top: activeMenuTarget.top, left: activeMenuTarget.left }}
@@ -592,7 +592,7 @@ export function FileTree({
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.duplicate} size={14} className="text-[var(--ide-text-muted)]" />
-            Duplicate
+            Duplikálás
           </button>
           <button
             ref={deleteMenuItemRef}
@@ -606,7 +606,7 @@ export function FileTree({
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.trash} size={14} />
-            Delete file
+            Fájl törlése
           </button>
         </div>
       )}

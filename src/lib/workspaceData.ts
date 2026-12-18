@@ -8,48 +8,48 @@ import type {
 } from '../types/workspace';
 
 export const PANE_TITLES: Record<PaneType, string> = {
-  agent: 'Agent',
-  publishing: 'Publishing',
-  preview: 'Preview',
-  secrets: 'Secrets',
-  database: 'Database',
-  shell: 'Shell',
-  userSettings: 'User Settings',
-  workflows: 'Workflows',
+  agent: 'Ügynök',
+  publishing: 'Publikálás',
+  preview: 'Előnézet',
+  secrets: 'Titkok',
+  database: 'Adatbázis',
+  shell: 'Terminál',
+  userSettings: 'Beállítások',
+  workflows: 'Munkafolyamatok',
   readme: 'README.md',
-  codeEditor: 'Code Editor',
-  developer: 'Developer',
+  codeEditor: 'Kódszerkesztő',
+  developer: 'Fejlesztő',
 };
 
 export const PANE_DESCRIPTIONS: Record<PaneType, string> = {
-  agent: 'Agent can make changes, review its work, and debug itself automatically.',
-  publishing: 'Build and publish your app to a live endpoint.',
-  preview: 'Preview your app in the browser before publishing.',
-  secrets: 'Store sensitive information like API keys and environment variables.',
-  database: 'Provision PostgreSQL, browse tables, and run SQL queries in your workspace.',
-  shell: 'Run shell commands in your workspace terminal.',
-  userSettings: 'Configure your workspace and account settings.',
-  workflows: 'Automate tasks with configurable workflows.',
-  readme: 'View and edit your project README file.',
-  codeEditor: 'Edit your source code files.',
-  developer: 'Access debugging tools, monitor resources, and manage your development environment.',
+  agent: 'Az Ügynök módosításokat végez, ellenőrzi a munkáját, és automatikusan hibát keres.',
+  publishing: 'Buildeld és publikáld az alkalmazásod egy élő végpontra.',
+  preview: 'Nézd meg az alkalmazásod élő előnézetét a böngészőben publikálás előtt.',
+  secrets: 'Tárolj biztonságosan érzékeny adatokat, például API-kulcsokat és környezeti változókat.',
+  database: 'Hozz létre PostgreSQL adatbázist, böngéssz táblákat és futtass SQL-lekérdezéseket.',
+  shell: 'Futtass parancsokat a munkaterület termináljában.',
+  userSettings: 'Szabd testre a munkaterület és a szerkesztő beállításait.',
+  workflows: 'Automatizálj feladatokat testreszabható munkafolyamatokkal.',
+  readme: 'Tekintsd meg és szerkeszd a projekt README fájlját.',
+  codeEditor: 'Szerkeszd a forráskódfájljaidat.',
+  developer: 'Hibakereső eszközök, erőforrás-figyelés és fejlesztői környezet kezelése.',
 };
 
 export const AGENT_SUGGESTIONS: string[][] = [
   [
-    'Build an interactive Pomodoro timer with audio alerts',
-    'Inspect main.py and add a FastAPI health endpoint',
+    'Készíts egy interaktív Pomodoro időzítőt hangjelzéssel',
+    'Vizsgáld meg a main.py fájlt és adj hozzá egy FastAPI health végpontot',
   ],
   [
-    'Create a responsive markdown notes app in index.html',
-    'Set up SQLite persistence and explain the schema',
+    'Készíts egy reszponzív Markdown jegyzetelő appot az index.html-ben',
+    'Állíts be SQLite adattárolást és magyarázd el a sémát',
   ],
 ];
 
 export const QUICK_ACTIONS: { id: QuickActionId; label: string; color: string }[] = [
-  { id: 'secrets', label: 'Secrets', color: '#ffd60a' },
-  { id: 'database', label: 'Database', color: '#0a84ff' },
-  { id: 'newTab', label: 'New Tab', color: '#5e5ce6' },
+  { id: 'secrets', label: 'Titkok', color: '#ffd60a' },
+  { id: 'database', label: 'Adatbázis', color: '#0a84ff' },
+  { id: 'newTab', label: 'Új lap', color: '#5e5ce6' },
 ];
 
 export const DEFAULT_FILES: Record<string, WorkspaceFile> = {
@@ -59,18 +59,18 @@ export const DEFAULT_FILES: Record<string, WorkspaceFile> = {
     category: 'root',
     modifiedAt: 1,
     content: `<!doctype html>
-<html lang="en">
+<html lang="hu">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Workspace App</title>
+    <title>Munkaterület App</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <main class="card">
       <h1>Workspace IDE</h1>
-      <p>Edit <code>index.html</code>, <code>styles.css</code>, <code>script.js</code>, or <code>main.py</code> to get started.</p>
-      <button id="counterBtn" type="button">Clicks: <span id="counterVal">0</span></button>
+      <p>Kezdéshez szerkeszd az <code>index.html</code>, <code>styles.css</code>, <code>script.js</code> vagy <code>main.py</code> fájlt.</p>
+      <button id="counterBtn" type="button">Kattintások: <span id="counterVal">0</span></button>
     </main>
     <script src="script.js"></script>
   </body>
@@ -164,11 +164,11 @@ if __name__ == "__main__":
     language: 'Markdown',
     category: 'root',
     modifiedAt: 1,
-    content: `# Workspace Starter
+    content: `# Kezdő munkaterület
 
-- **Preview**: Serves \`index.html\` locally or connects to open sandbox ports.
-- **Run**: Starts your workspace entrypoint in the cloud sandbox.
-- **Agent**: Inspects, edits, and runs commands in your workspace.
+- **Előnézet**: Lokálisan jeleníti meg az \`index.html\` fájlt vagy csatlakozik a megnyitott sandbox portokhoz.
+- **Futtatás**: Elindítja a munkaterület belépési pontját a felhős sandboxban.
+- **Ügynök**: Átnézi, szerkeszti a fájlokat és parancsokat futtat a munkaterületeden.
 `,
   },
 };
@@ -188,37 +188,37 @@ export interface AppTemplateOption {
 export const APP_TEMPLATES: AppTemplateOption[] = [
   {
     id: 'web',
-    label: 'Web App',
+    label: 'Webalkalmazás',
     runtimeLabel: 'HTML / CSS / JS',
-    description: 'Interactive browser app with live preview and hot bundle reload.',
+    description: 'Interaktív böngészős alkalmazás élő előnézettel és gyors frissítéssel.',
     entryFile: 'index.html',
   },
   {
     id: 'python-server',
-    label: 'Python Web Server',
+    label: 'Python webszerver',
     runtimeLabel: 'Python 3 · HTTP / FastAPI',
-    description: 'Backend server entrypoint ready for API endpoints and live port preview.',
+    description: 'Backend szerver belépési pont API-végpontokhoz és élő portos előnézethez.',
     entryFile: 'main.py',
   },
   {
     id: 'python-cli',
-    label: 'Python Script',
+    label: 'Python szkript',
     runtimeLabel: 'Python 3',
-    description: 'Clean Python entrypoint for automation, data scripts, and CLI tools.',
+    description: 'Letisztult Python alap automatizáláshoz, adatszkriptekhez és CLI eszközökhöz.',
     entryFile: 'main.py',
   },
   {
     id: 'node-server',
-    label: 'Node.js App',
+    label: 'Node.js app',
     runtimeLabel: 'Node.js',
-    description: 'Node.js HTTP server with package.json start script on port 3000.',
+    description: 'Node.js HTTP szerver package.json start szkripttel a 3000-es porton.',
     entryFile: 'index.js',
   },
   {
     id: 'blank',
-    label: 'Blank Workspace',
-    runtimeLabel: 'Empty',
-    description: 'Minimal workspace starting with README.md so you or Agent can build from scratch.',
+    label: 'Üres munkaterület',
+    runtimeLabel: 'Üres',
+    description: 'Minimális munkaterület README.md fájllal, hogy te vagy az Ügynök nulláról építhess.',
     entryFile: 'README.md',
   },
 ];
@@ -239,8 +239,8 @@ export function extractLanguagesFromFiles(files: Record<string, WorkspaceFile>):
 export function inferAppMetaFromFiles(
   files: Record<string, WorkspaceFile>,
 ): { name: string; description: string; template: AppTemplateId } {
-  let name = 'Current Workspace';
-  let description = 'Your active workspace project.';
+  let name = 'Jelenlegi munkaterület';
+  let description = 'Az aktív munkaterület-projekted.';
   const readme = files['README.md']?.content;
   if (typeof readme === 'string') {
     const headingMatch = readme.match(/^#\s+([^\r\n]+)/m);
@@ -283,7 +283,7 @@ export function buildFilesForTemplate(
   appName: string,
 ): Record<string, WorkspaceFile> {
   const now = Date.now();
-  const safeTitle = appName.trim() || 'Untitled App';
+  const safeTitle = appName.trim() || 'Névtelen app';
   const slug = safeTitle
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -297,7 +297,7 @@ export function buildFilesForTemplate(
         category: 'root',
         modifiedAt: now,
         content: `<!doctype html>
-<html lang="en">
+<html lang="hu">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -307,8 +307,8 @@ export function buildFilesForTemplate(
   <body>
     <main class="shell">
       <h1>${safeTitle}</h1>
-      <p>Edit <code>index.html</code>, <code>styles.css</code>, or <code>script.js</code> to build your app.</p>
-      <button id="actionBtn" type="button">Clicks: <span id="actionCount">0</span></button>
+      <p>Szerkeszd az <code>index.html</code>, <code>styles.css</code> vagy <code>script.js</code> fájlt az alkalmazás építéséhez.</p>
+      <button id="actionBtn" type="button">Kattintások: <span id="actionCount">0</span></button>
     </main>
     <script src="script.js"></script>
   </body>
@@ -379,7 +379,7 @@ if (btn && countEl) {
         modifiedAt: now,
         content: `# ${safeTitle}
 
-Interactive web application created in Workspace IDE.
+Interaktív webalkalmazás a Workspace IDE környezetben.
 `,
       },
     };
@@ -415,7 +415,7 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
   <head><meta charset="utf-8"><title>${safeTitle}</title></head>
   <body style="font-family:system-ui,sans-serif;padding:2rem;">
     <h1>${safeTitle}</h1>
-    <p>Python server running on port {PORT}.</p>
+    <p>A Python szerver fut a(z) {PORT} porton.</p>
   </body>
 </html>""".encode("utf-8")
         self.send_response(200)
@@ -444,7 +444,7 @@ if __name__ == "__main__":
         modifiedAt: now,
         content: `# ${safeTitle}
 
-Python web server running on port 3000.
+Python webszerver a 3000-es porton.
 `,
       },
     };
@@ -472,7 +472,7 @@ if __name__ == "__main__":
         modifiedAt: now,
         content: `# ${safeTitle}
 
-Python script workspace. Press Run to execute \`main.py\`.
+Python szkript munkaterület. Nyomd meg a Futtatás gombot a \`main.py\` indításához.
 `,
       },
     };
@@ -515,7 +515,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(\`<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem;"><h1>${safeTitle}</h1><p>Node.js server listening on port \${port}.</p></body></html>\`);
+  res.end(\`<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:2rem;"><h1>${safeTitle}</h1><p>A Node.js szerver figyel a(z) \${port} porton.</p></body></html>\`);
 });
 
 server.listen(port, '0.0.0.0', () => {
@@ -530,7 +530,7 @@ server.listen(port, '0.0.0.0', () => {
         modifiedAt: now,
         content: `# ${safeTitle}
 
-Node.js server application. Press Run to launch \`npm start\`.
+Node.js szerveralkalmazás. Nyomd meg a Futtatás gombot az \`npm start\` indításához.
 `,
       },
     };
@@ -544,7 +544,7 @@ Node.js server application. Press Run to launch \`npm start\`.
       modifiedAt: now,
       content: `# ${safeTitle}
 
-Blank workspace ready for your files or Agent prompts.
+Üres munkaterület — készen áll a fájljaidra és az Ügynök utasításaira.
 `,
     },
   };

@@ -151,7 +151,7 @@ function getAppStorageKey(appId: string, field: AppScopedField): string {
 }
 
 const REMOTE_WORKSPACE_ROOT = '/home/user/workspace';
-const DEFAULT_MAIN_PY = `def main() -> None:\n    print("Workspace Python runtime ready.")\n\n\nif __name__ == "__main__":\n    main()\n`;
+const DEFAULT_MAIN_PY = `def main() -> None:\n    print("A munkaterület Python futtatókörnyezete kész.")\n\n\nif __name__ == "__main__":\n    main()\n`;
 const IGNORED_SYNC_DIRS = new Set([
   'node_modules',
   '.git',
@@ -243,8 +243,8 @@ const DEFAULT_SETTINGS: UserSettingsState = {
 };
 
 const DEFAULT_TABS: OpenTab[] = [
-  { id: 'tab-agent', pane: 'agent', title: 'Agent', timestamp: 1 },
-  { id: 'tab-preview', pane: 'preview', title: 'Preview', timestamp: 2 },
+  { id: 'tab-agent', pane: 'agent', title: 'Ügynök', timestamp: 1 },
+  { id: 'tab-preview', pane: 'preview', title: 'Előnézet', timestamp: 2 },
 ];
 
 const VALID_PANES = new Set<PaneType>([
@@ -658,8 +658,8 @@ function useDebouncedPersist<T>(
       } catch (err) {
         const msg =
           err instanceof DOMException && err.name === 'QuotaExceededError'
-            ? 'Browser storage quota exceeded; latest edits may not persist after reload.'
-            : 'Unable to save workspace changes to browser storage.';
+            ? 'A böngésző tárhelykvótája betelt; a legutóbbi módosítások újratöltés után elveszhetnek.'
+            : 'Nem sikerült menteni a munkaterület módosításait a böngésző tárhelyébe.';
         onQuotaError(msg);
       }
     };
@@ -706,7 +706,7 @@ function createInitialChat(): ChatSession {
   const ts = Date.now();
   return {
     id: `chat-${ts}`,
-    title: 'New Agent session',
+    title: 'Új ügynök-munkamenet',
     messages: [],
     createdAt: ts,
     updatedAt: ts,
@@ -714,16 +714,16 @@ function createInitialChat(): ChatSession {
 }
 
 const TOOL_NAV_ITEMS: { pane: PaneType; label: string; icon: string }[] = [
-  { pane: 'agent', label: 'Agent', icon: ICONS.aiSparkle },
-  { pane: 'preview', label: 'Preview', icon: ICONS.monitor },
-  { pane: 'shell', label: 'Shell', icon: ICONS.shell },
-  { pane: 'database', label: 'Database', icon: ICONS.database },
-  { pane: 'secrets', label: 'Secrets', icon: ICONS.lock },
-  { pane: 'workflows', label: 'Workflows', icon: ICONS.bolt },
-  { pane: 'publishing', label: 'Publish', icon: ICONS.publish },
-  { pane: 'developer', label: 'Developer', icon: ICONS.cube },
+  { pane: 'agent', label: 'Ügynök', icon: ICONS.aiSparkle },
+  { pane: 'preview', label: 'Előnézet', icon: ICONS.monitor },
+  { pane: 'shell', label: 'Terminál', icon: ICONS.shell },
+  { pane: 'database', label: 'Adatbázis', icon: ICONS.database },
+  { pane: 'secrets', label: 'Titkok', icon: ICONS.lock },
+  { pane: 'workflows', label: 'Munkafolyamatok', icon: ICONS.bolt },
+  { pane: 'publishing', label: 'Publikálás', icon: ICONS.publish },
+  { pane: 'developer', label: 'Fejlesztő', icon: ICONS.cube },
   { pane: 'readme', label: 'README', icon: ICONS.readme },
-  { pane: 'userSettings', label: 'Settings', icon: ICONS.gear },
+  { pane: 'userSettings', label: 'Beállítások', icon: ICONS.gear },
 ];
 
 function useIsDesktop(): boolean {
@@ -791,7 +791,7 @@ export default function App() {
   );
   const [pipActive, setPipActive] = useState<boolean>(false);
   const [shellLines, setShellLines] = useState<string[]>([
-    'Workspace terminal ready. Type "help" for available commands.',
+    'Munkaterület terminál készen áll. Írd be a „help” parancsot az elérhető parancsokhoz.',
   ]);
 
   const [e2bConfigured, setE2bConfigured] = useState<boolean | null>(null);
@@ -1149,7 +1149,7 @@ export default function App() {
         return true;
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Unable to connect to E2B workspace.';
+          err instanceof Error ? err.message : 'Nem sikerült csatlakozni az E2B munkaterülethez.';
         if (!silent) {
           setWorkspaceError(msg);
           setSandboxStatus('error');
@@ -1195,7 +1195,7 @@ export default function App() {
       setNixPackages([]);
       setSandboxStatus(e2bConfigured ? 'checking' : 'unconfigured');
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Failed to terminate sandbox.');
+      setWorkspaceError(err instanceof Error ? err.message : 'Nem sikerült leállítani a sandboxot.');
     }
   }, [e2bConfigured, workspaceId]);
 
@@ -1208,7 +1208,7 @@ export default function App() {
   const handleInstallRuntime = useCallback(
     async (runtimeId: string) => {
       if (!workspaceId) {
-        throw new Error('Start or connect a sandbox first.');
+        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
       }
       const res = await installWorkspaceRuntime(workspaceId, runtimeId);
       await refreshRuntimes(workspaceId);
@@ -1220,7 +1220,7 @@ export default function App() {
   const handleInstallPackages = useCallback(
     async (manager: PackageManagerId, packages: string[]) => {
       if (!workspaceId) {
-        throw new Error('Start or connect a sandbox first.');
+        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
       }
       await flushPendingRemoteWrites(false);
       const res = await installWorkspacePackages(workspaceId, manager, packages);
@@ -1234,7 +1234,7 @@ export default function App() {
   const handleInstallPythonVersion = useCallback(
     async (version: string) => {
       if (!workspaceId) {
-        throw new Error('Start or connect a sandbox first.');
+        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
       }
       const res = await installPythonVersionRemote(workspaceId, version);
       await refreshRuntimes(workspaceId);
@@ -1246,7 +1246,7 @@ export default function App() {
   const handleInstallNixPackages = useCallback(
     async (packages: string[]) => {
       if (!workspaceId) {
-        throw new Error('Start or connect a sandbox first.');
+        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
       }
       const res = await installNixPackagesRemote(workspaceId, packages);
       await refreshRuntimes(workspaceId);
@@ -1258,7 +1258,7 @@ export default function App() {
   const handleSearchNixPackages = useCallback(
     async (query: string) => {
       if (!workspaceId) {
-        throw new Error('Start or connect a sandbox first.');
+        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
       }
       return searchNixPackagesRemote(workspaceId, query);
     },
@@ -1287,7 +1287,7 @@ export default function App() {
           setE2bConfigured(false);
           setSandboxStatus('error');
           setWorkspaceError(
-            err instanceof Error ? err.message : 'Workspace backend check failed.',
+            err instanceof Error ? err.message : 'A munkaterület háttérszolgáltatás ellenőrzése sikertelen.',
           );
         }
       }
@@ -1377,10 +1377,10 @@ export default function App() {
       if (data && data.source === 'workspace-preview' && typeof data.text === 'string') {
         const prefix =
           data.level === 'error'
-            ? '[preview error]'
+            ? '[előnézet hiba]'
             : data.level === 'warn'
-              ? '[preview warn]'
-              : '[preview]';
+              ? '[előnézet figy.]'
+              : '[előnézet]';
         setShellLines((prev) => [...prev.slice(-140), `${prefix} ${data.text}`]);
       }
     };
@@ -1578,7 +1578,7 @@ export default function App() {
             setShellLines((prev) => [...prev, tail].slice(-200));
           }
           if (!session.stopping) {
-            setShellLines((prev) => [...prev, `Process exited with code ${code}`].slice(-200));
+            setShellLines((prev) => [...prev, `A folyamat kilépett (${code} kód)`].slice(-200));
           }
           const executedCommand = session.command;
           runSessionRef.current = null;
@@ -1614,7 +1614,7 @@ export default function App() {
         session.exited = true;
         runSessionRef.current = null;
         setIsRunningScript(false);
-        setShellLines((prev) => [...prev, 'Lost connection to workspace run.'].slice(-200));
+        setShellLines((prev) => [...prev, 'Megszakadt a kapcsolat a munkaterület futtatásával.'].slice(-200));
         return;
       }
       session.retries += 1;
@@ -1637,7 +1637,7 @@ export default function App() {
     if (sandboxStatusRef.current !== 'ready') {
       const ok = (await connectWorkspaceRef.current?.(workspaceId, false, true)) ?? false;
       if (!ok) {
-        setWorkspaceError('Unable to reach the sandbox. Retrying in the background.');
+        setWorkspaceError('A sandbox nem érhető el. Újrapróbálkozás a háttérben...');
         return;
       }
     }
@@ -1661,7 +1661,7 @@ export default function App() {
           await autoInstallWorkspaceImports(workspaceId, currentFiles);
           autoInstallRef.current.signature = signature;
         } catch {
-          setWorkspaceError('Automatic package installation failed. Continuing to run.');
+          setWorkspaceError('Az automatikus csomagtelepítés sikertelen. Folytatás futtatással.');
         } finally {
           autoInstallRef.current.busy = false;
         }
@@ -1736,7 +1736,7 @@ export default function App() {
         `pkill -f '${safeToken}' || true`,
       ).catch(() => undefined);
     }
-    setShellLines((prev) => [...prev, 'Stopped workspace script.'].slice(-200));
+    setShellLines((prev) => [...prev, 'Munkaterület szkript leállítva.'].slice(-200));
     if (session) {
       session.exited = true;
       const socket = session.socket;
@@ -2012,7 +2012,7 @@ export default function App() {
     (rawCmd: string) => {
       const res = executeShellCommand(rawCmd, { files, secrets });
       if (res.clear) {
-        setShellLines(['Workspace terminal cleared.']);
+        setShellLines(['Munkaterület terminál törölve.']);
         return;
       }
       applyShellResult(res);
@@ -2119,7 +2119,7 @@ export default function App() {
                   ...w,
                   lastRunAt: Date.now(),
                   lastStatus: 'running',
-                  lastOutput: 'Running in sandbox...',
+                  lastOutput: 'Futtatás a sandboxban...',
                 }
               : w,
           ),
@@ -2140,7 +2140,7 @@ export default function App() {
                       ...w,
                       lastRunAt: Date.now(),
                       lastStatus: res.exit_code === 0 ? 'success' : 'error',
-                      lastOutput: combined || `Exited with code ${res.exit_code}`,
+                      lastOutput: combined || `Kilépési kód: ${res.exit_code}`,
                     }
                   : w,
               ),
@@ -2157,7 +2157,7 @@ export default function App() {
                       lastRunAt: Date.now(),
                       lastStatus: 'error',
                       lastOutput:
-                        err instanceof Error ? err.message : 'Command execution failed.',
+                        err instanceof Error ? err.message : 'A parancs végrehajtása sikertelen.',
                     }
                   : w,
               ),
@@ -2168,7 +2168,7 @@ export default function App() {
 
       const res = executeShellCommand(target.command, { files, secrets });
       applyShellResult(res);
-      const outputText = res.output.join('\n') || 'Completed.';
+      const outputText = res.output.join('\n') || 'Kész.';
 
       setWorkflows((prev) =>
         prev.map((w) =>
@@ -2322,12 +2322,12 @@ export default function App() {
 
         if (!res.ok) {
           throw new Error(
-            payload?.error || `Request failed (${res.status} ${res.statusText})`.trim(),
+            payload?.error || `A kérés sikertelen (${res.status} ${res.statusText})`.trim(),
           );
         }
         if (!payload || typeof payload.text !== 'string' || !payload.text.trim()) {
           throw new Error(
-            payload?.error || 'Agent returned an empty response. Please try again.',
+            payload?.error || 'Az Ügynök üres választ adott vissza. Próbáld újra.',
           );
         }
 
@@ -2346,8 +2346,8 @@ export default function App() {
         const parsed = parseAgentFileEdits(payload.text);
         const toolStepsText =
           Array.isArray(payload.toolActions) && payload.toolActions.length > 0
-            ? `\n\n---\nWorkspace actions executed:\n${payload.toolActions
-                .map((a) => `- ${a.ok ? '[ok]' : '[error]'} ${a.summary}`)
+            ? `\n\n---\nVégrehajtott munkaterület-műveletek:\n${payload.toolActions
+                .map((a) => `- ${a.ok ? '[ok]' : '[hiba]'} ${a.summary}`)
                 .join('\n')}`
             : '';
 
@@ -2357,8 +2357,8 @@ export default function App() {
           text:
             (parsed.cleanText ||
               (parsed.actions.length > 0
-                ? 'Suggested workspace actions:'
-                : 'Suggested workspace updates:')) + toolStepsText,
+                ? 'Javasolt munkaterület-műveletek:'
+                : 'Javasolt munkaterület-módosítások:')) + toolStepsText,
           timestamp: Date.now(),
           fileEdits: parsed.edits.length > 0 ? parsed.edits : undefined,
           actions: parsed.actions.length > 0 ? parsed.actions : undefined,
@@ -2401,7 +2401,7 @@ export default function App() {
           Notification.permission === 'granted'
         ) {
           try {
-            new Notification('Agent finished', {
+            new Notification('Az Ügynök végzett', {
               body: assistantMsg.text.slice(0, 120),
             });
           } catch {
@@ -2412,12 +2412,12 @@ export default function App() {
         const reason = controller.signal.reason;
         const message =
           reason === 'timeout'
-            ? 'Agent request timed out after 180s. Please try again.'
+            ? 'Az Ügynök kérése időtúllépés miatt megszakadt (180 mp). Próbáld újra.'
             : reason === 'cancelled' || (err instanceof DOMException && err.name === 'AbortError')
-              ? 'Request cancelled.'
+              ? 'Kérés megszakítva.'
               : err instanceof Error
                 ? err.message
-                : 'Unable to reach Agent service.';
+                : 'Az Ügynök szolgáltatás nem érhető el.';
         const errMsg: AgentMessage = {
           id: `msg-${Date.now()}-e`,
           role: 'error',
@@ -2590,7 +2590,7 @@ export default function App() {
       if (!activeWsId) {
         updateActionState(
           'error',
-          'Sandbox is not connected. Add E2B_API_KEY and start the sandbox in Developer -> Resources.',
+          'A sandbox nincs csatlakoztatva. Add meg az E2B_API_KEY kulcsot, és indítsd el a sandboxot a Fejlesztő -> Erőforrások fülön.',
         );
         return;
       }
@@ -2644,7 +2644,7 @@ export default function App() {
           await refreshRuntimes(activeWsId);
           await scanWorkspacePorts(activeWsId);
         } else {
-          throw new Error('Invalid agent action parameters.');
+          throw new Error('Érvénytelen ügynök-művelet paraméterek.');
         }
 
         const combinedOutput = [stdout.trim(), stderr.trim()]
@@ -2653,12 +2653,12 @@ export default function App() {
           .slice(-6000);
         updateActionState(
           exitCode === 0 ? 'success' : 'error',
-          combinedOutput || `Exited with code ${exitCode}`,
+          combinedOutput || `Kilépési kód: ${exitCode}`,
         );
       } catch (err) {
         updateActionState(
           'error',
-          err instanceof Error ? err.message : 'Failed to execute action.',
+          err instanceof Error ? err.message : 'A művelet végrehajtása sikertelen.',
         );
       }
     },
@@ -2758,7 +2758,9 @@ export default function App() {
         setNixInstalled(false);
         setPythonVersions([]);
         setNixPackages([]);
-        setShellLines(['Workspace terminal ready. Type "help" for available commands.']);
+        setShellLines([
+          'Munkaterület terminál készen áll. Írd be a „help” parancsot az elérhető parancsokhoz.',
+        ]);
         autoInstallRef.current = { signature: '', busy: false, queued: false };
         setShowFileDrawer(false);
         setShowCommandPalette(false);
@@ -2831,11 +2833,11 @@ export default function App() {
       const tplOption = APP_TEMPLATES.find((t) => t.id === payload.template);
       const entryFile = tplOption?.entryFile ?? 'README.md';
       const initialTabs: OpenTab[] = [
-        { id: 'tab-agent', pane: 'agent', title: 'Agent', timestamp: now },
+        { id: 'tab-agent', pane: 'agent', title: 'Ügynök', timestamp: now },
         ...(payload.template === 'web' ||
         payload.template === 'python-server' ||
         payload.template === 'node-server'
-          ? [{ id: 'tab-preview', pane: 'preview' as const, title: 'Preview', timestamp: now + 1 }]
+          ? [{ id: 'tab-preview', pane: 'preview' as const, title: 'Előnézet', timestamp: now + 1 }]
           : [
               {
                 id: `tab-file-${entryFile}`,
@@ -2909,8 +2911,8 @@ export default function App() {
     const navItems: PaletteItem[] = [
       {
         id: 'cmd-home-apps',
-        label: 'All Apps (Home)',
-        description: 'Return to the Apps home page to switch or create apps.',
+        label: 'Összes app (Főoldal)',
+        description: 'Visszatérés az Appok kezdőlapra alkalmazások váltásához vagy létrehozásához.',
         kind: 'action',
       },
     ];
@@ -2926,7 +2928,7 @@ export default function App() {
       .map((name) => ({
         id: `cmd-file-${name}`,
         label: name,
-        description: `${files[name]?.language ?? 'Text'} file`,
+        description: `${files[name]?.language ?? 'Szöveg'} fájl`,
         kind: 'file',
         pane: 'codeEditor',
         fileName: name,
@@ -2970,14 +2972,14 @@ export default function App() {
           return (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
               <p className="text-xs font-medium text-[var(--ide-text-primary)]">
-                File &quot;{fileTarget}&quot; no longer exists in the workspace.
+                A(z) &quot;{fileTarget}&quot; fájl már nem létezik a munkaterületben.
               </p>
               <button
                 type="button"
                 onClick={() => closeTab(`tab-file-${fileTarget}`)}
                 className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
               >
-                Close tab
+                Lap bezárása
               </button>
             </div>
           );
@@ -2989,13 +2991,13 @@ export default function App() {
         if (!targetFile) {
           return (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--ide-text-muted)]">
-              <p>No file selected. Choose or create a file in Files.</p>
+              <p>Nincs kijelölt fájl. Válassz vagy hozz létre egy fájlt a Fájlokban.</p>
               <button
                 type="button"
                 onClick={() => setShowFileDrawer(true)}
                 className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
               >
-                Open Files
+                Fájlok megnyitása
               </button>
             </div>
           );
@@ -3069,7 +3071,7 @@ export default function App() {
           <ShellPane
             lines={shellLines}
             onExecute={handleRunShellCommand}
-            onClear={() => setShellLines(['Workspace terminal cleared.'])}
+            onClear={() => setShellLines(['Munkaterület terminál törölve.'])}
             workspaceId={workspaceId}
             workspaceStatus={sandboxStatus}
             theme={settings.theme}
@@ -3130,7 +3132,7 @@ export default function App() {
             }}
             onPublish={async (payload) => {
               if (!workspaceId) {
-                throw new Error('Connect to a cloud workspace sandbox before publishing.');
+                throw new Error('Publikálás előtt csatlakozz egy felhős munkaterület-sandboxhoz.');
               }
               await flushPendingRemoteWrites(false);
               const secretsObj: Record<string, string> = {};
@@ -3245,12 +3247,12 @@ export default function App() {
                     .split(/\r?\n/)
                     .filter((l) => l.length > 0);
                   setShellLines((prev) =>
-                    [...prev, ...linesOut, `Exited with code ${res.exit_code}`].slice(-200),
+                    [...prev, ...linesOut, `Kilépési kód: ${res.exit_code}`].slice(-200),
                   );
                   void scanWorkspacePorts(workspaceId);
                 })
                 .catch((err: unknown) => {
-                  const msg = err instanceof Error ? err.message : 'Command failed.';
+                  const msg = err instanceof Error ? err.message : 'A parancs sikertelen.';
                   setShellLines((prev) => [...prev, msg].slice(-200));
                 });
             }}
@@ -3297,7 +3299,7 @@ export default function App() {
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--ide-bg-outer)] text-[var(--ide-text-primary)]">
       <a href="#main-workspace" className="skip-to-content">
-        Skip to workspace
+        Ugrás a munkaterületre
       </a>
 
       <header className="flex h-13 items-center justify-between gap-2 border-b border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 shrink-0">
@@ -3305,22 +3307,22 @@ export default function App() {
           <button
             type="button"
             onClick={handleGoHome}
-            aria-label="Back to Apps Home"
-            title="All Apps"
+            aria-label="Vissza az Appok főoldalra"
+            title="Összes app"
             className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
           >
             <SvgIcon d={ICONS.home} size={15} />
-            <span className="hidden md:inline">Apps</span>
+            <span className="hidden md:inline">Appok</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowFileDrawer((v) => !v)}
-            aria-label="Open workspace files"
+            aria-label="Munkaterület fájljainak megnyitása"
             className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
           >
             <SvgIcon d={ICONS.folder} size={16} />
-            <span className="hidden sm:inline">Files</span>
+            <span className="hidden sm:inline">Fájlok</span>
           </button>
 
           <button
@@ -3330,12 +3332,12 @@ export default function App() {
           >
             <AgentIcon size={20} />
             <span className="truncate text-sm font-semibold tracking-tight">
-              {activeApp?.name ?? 'Workspace IDE'}
+              {activeApp?.name ?? 'Munkaterület IDE'}
             </span>
           </button>
 
           <span className="hidden sm:inline text-xs text-[var(--ide-text-muted)] truncate tabular-nums">
-            · {Object.keys(files).length} files
+            · {Object.keys(files).length} fájl
           </span>
         </div>
 
@@ -3343,11 +3345,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowCommandPalette(true)}
-            aria-label="Open Command Palette"
+            aria-label="Parancspaletta megnyitása"
             className="flex h-9 items-center gap-2 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.search} size={14} />
-            <span className="hidden sm:inline">Search files &amp; tools</span>
+            <span className="hidden sm:inline">Keresés fájlokban és eszközökben</span>
             <kbd className="hidden md:inline rounded border border-[var(--ide-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ide-text-muted)]">
               {shortcutHint}
             </kbd>
@@ -3364,23 +3366,23 @@ export default function App() {
             }`}
           >
             <SvgIcon d={isRunningScript ? ICONS.stopSquare : ICONS.playSmall} size={12} />
-            <span>{isRunningScript ? 'Stop' : 'Run'}</span>
+            <span>{isRunningScript ? 'Leállítás' : 'Futtatás'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => openPane('developer')}
-            aria-label="Open sandbox settings"
+            aria-label="Sandbox beállítások megnyitása"
             className="hidden sm:flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.cube} size={15} />
             <span>
               {sandboxStatus === 'connecting'
-                ? 'Connecting...'
+                ? 'Csatlakozás...'
                 : sandboxStatus === 'ready'
                   ? 'Sandbox'
                   : sandboxStatus === 'unconfigured'
-                    ? 'No Sandbox'
+                    ? 'Nincs sandbox'
                     : 'Sandbox'}
             </span>
           </button>
@@ -3388,11 +3390,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setQuickActionDrawer('newTab')}
-            aria-label="Open workspace tools"
+            aria-label="Munkaterület eszközeinek megnyitása"
             className="hidden lg:flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.plus} size={15} />
-            <span>Tools</span>
+            <span>Eszközök</span>
           </button>
 
           <button
@@ -3403,7 +3405,7 @@ export default function App() {
                 theme: prev.theme === 'Dark' ? 'Light' : 'Dark',
               }))
             }
-            aria-label={`Switch to ${settings.theme === 'Dark' ? 'Light' : 'Dark'} theme`}
+            aria-label={`Váltás ${settings.theme === 'Dark' ? 'világos' : 'sötét'} témára`}
             className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
           >
             <SvgIcon d={settings.theme === 'Dark' ? ICONS.sun : ICONS.moon} size={16} />
@@ -3420,10 +3422,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setStorageWarning('')}
-            aria-label="Dismiss storage warning"
+            aria-label="Tárhely-figyelmeztetés bezárása"
             className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-amber-soft-strong)] cursor-pointer"
           >
-            Dismiss
+            Bezárás
           </button>
         </div>
       )}
@@ -3441,7 +3443,7 @@ export default function App() {
                 onClick={() => void connectWorkspace(undefined, true)}
                 className="rounded bg-[var(--ide-red-soft-strong)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
               >
-                New Sandbox
+                Új sandbox
               </button>
             )}
             <button
@@ -3449,7 +3451,7 @@ export default function App() {
               onClick={() => setWorkspaceError('')}
               className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
             >
-              Dismiss
+              Bezárás
             </button>
           </div>
         </div>
@@ -3463,6 +3465,7 @@ export default function App() {
         <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--ide-border)] bg-[var(--ide-bg-tertiary)] px-2 py-1.5 shrink-0">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
+            const displayTitle = tab.fileName ?? PANE_TITLES[tab.pane];
             return (
               <div
                 key={tab.id}
@@ -3488,12 +3491,12 @@ export default function App() {
                   ) : tab.pane === 'agent' ? (
                     <AgentIcon size={14} />
                   ) : null}
-                  <span>{tab.fileName ?? tab.title}</span>
+                  <span>{displayTitle}</span>
                 </button>
                 {tabs.length > 1 && (
                   <button
                     type="button"
-                    aria-label={`Close ${tab.title}`}
+                    aria-label={`${displayTitle} bezárása`}
                     onClick={() => closeTab(tab.id)}
                     className="flex h-5 w-5 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer"
                   >
@@ -3507,7 +3510,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setQuickActionDrawer('newTab')}
-            aria-label="Open new tool tab"
+            aria-label="Új eszközlap megnyitása"
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
           >
             <SvgIcon d={ICONS.plus} size={14} />
@@ -3562,7 +3565,7 @@ export default function App() {
       </main>
 
       <nav
-        aria-label="Mobile workspace navigation"
+        aria-label="Mobil munkaterület-navigáció"
         className="flex h-15 items-center justify-around border-t border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 shrink-0"
       >
         <button
@@ -3575,7 +3578,7 @@ export default function App() {
           }`}
         >
           <AgentIcon size={18} />
-          <span>Agent</span>
+          <span>Ügynök</span>
         </button>
 
         <button
@@ -3588,7 +3591,7 @@ export default function App() {
           }`}
         >
           <SvgIcon d={ICONS.codeAngleBrackets} size={18} />
-          <span>Code</span>
+          <span>Kód</span>
         </button>
 
         <button
@@ -3601,7 +3604,7 @@ export default function App() {
           }`}
         >
           <SvgIcon d={ICONS.monitor} size={18} />
-          <span>Preview</span>
+          <span>Előnézet</span>
         </button>
 
         <button
@@ -3614,17 +3617,17 @@ export default function App() {
           }`}
         >
           <SvgIcon d={ICONS.shell} size={18} />
-          <span>Shell</span>
+          <span>Terminál</span>
         </button>
 
         <button
           type="button"
           onClick={() => setShowAppSwitcher(true)}
-          aria-label="Open workspace tabs and tools"
+          aria-label="Munkaterület lapok és eszközök megnyitása"
           className="flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium text-[var(--ide-text-muted)] cursor-pointer"
         >
           <SvgIcon d={ICONS.appSwitcher} size={18} />
-          <span>Tabs ({tabs.length})</span>
+          <span>Lapok ({tabs.length})</span>
         </button>
       </nav>
       </>
@@ -3634,7 +3637,7 @@ export default function App() {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Workspace Files"
+          aria-label="Munkaterület fájljai"
           className="fixed inset-0 z-50 h-dvh w-screen bg-[var(--ide-bg-primary)]"
         >
           <FileTree

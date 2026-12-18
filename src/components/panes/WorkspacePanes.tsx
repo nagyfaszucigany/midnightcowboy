@@ -123,13 +123,13 @@ export function PreviewPane({
           <SvgIcon d={ICONS.monitor} size={16} className="text-[var(--ide-text-muted)] shrink-0" />
           <span className="truncate text-xs font-medium text-[var(--ide-text-secondary)] font-mono">
             {useLiveRemote
-              ? `Live · :${previewPort}`
-              : 'Preview · index.html'}
+              ? `Élő · :${previewPort}`
+              : 'Előnézet · index.html'}
           </span>
           {workspaceId && onChangePreviewMode && (
             <div
               role="group"
-              aria-label="Preview source mode"
+              aria-label="Előnézet forrásmód"
               className="flex items-center gap-0.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5"
             >
               <button
@@ -142,7 +142,7 @@ export function PreviewPane({
                     : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
                 }`}
               >
-                Live Port
+                Élő port
               </button>
               <button
                 type="button"
@@ -154,7 +154,7 @@ export function PreviewPane({
                     : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
                 }`}
               >
-                Static HTML
+                Statikus HTML
               </button>
             </div>
           )}
@@ -168,7 +168,7 @@ export function PreviewPane({
                 onClick={() => void handleCopyUrl()}
                 className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
               >
-                {copiedUrl ? 'Copied' : 'Copy URL'}
+                {copiedUrl ? 'Másolva' : 'URL másolása'}
               </button>
               <a
                 href={liveUrl}
@@ -176,17 +176,17 @@ export function PreviewPane({
                 rel="noopener noreferrer"
                 className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] whitespace-nowrap"
               >
-                Open
+                Megnyitás
               </a>
             </>
           )}
           <button
             type="button"
             onClick={onRefreshPreview}
-            aria-label="Reload preview"
+            aria-label="Előnézet újratöltése"
             className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
           >
-            Reload
+            Újratöltés
           </button>
           <button
             type="button"
@@ -210,7 +210,7 @@ export function PreviewPane({
             }`}
           >
             <SvgIcon d={isRunning ? ICONS.stopSquare : ICONS.playSmall} size={12} />
-            <span>{isRunning ? 'Stop' : 'Run'}</span>
+            <span>{isRunning ? 'Leállítás' : 'Futtatás'}</span>
           </button>
         </div>
       </div>
@@ -234,7 +234,7 @@ export function PreviewPane({
               type="submit"
               className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
             >
-              Connect
+              Csatlakozás
             </button>
             <div className="hidden sm:flex items-center gap-1 ml-1">
               {portSuggestions.map((p) => {
@@ -274,7 +274,7 @@ export function PreviewPane({
                 onClick={onScanPorts}
                 className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
               >
-                Scan ports
+                Portok keresése
               </button>
             )}
           </div>
@@ -288,17 +288,17 @@ export function PreviewPane({
               <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-green)]" />
             </div>
             <h3 className="text-sm font-semibold text-[var(--ide-text-primary)]">
-              Preview is running in another panel
+              Az előnézet egy másik panelben fut
             </h3>
             <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--ide-text-muted)]">
-              The active Preview tab is displaying the live frame so scripts and console output do not execute twice.
+              Az aktív Előnézet lap már megjeleníti az élő keretet, így a szkriptek és a konzol nem futnak le kétszer.
             </p>
           </div>
         ) : useLiveRemote ? (
           <div className="flex-1 min-h-0 bg-white">
             <iframe
               key={`${previewRevision}-${previewPort}-${proxyUrl ?? liveUrl ?? ''}`}
-              title="Live Sandbox App Preview"
+              title="Élő sandbox alkalmazás előnézet"
               src={proxyUrl || liveUrl || undefined}
               allow="clipboard-read; clipboard-write"
               className="h-full w-full border-0"
@@ -308,7 +308,7 @@ export function PreviewPane({
           <div className="flex-1 min-h-0 bg-white">
             <iframe
               key={previewRevision}
-              title="Live App Preview"
+              title="Élő alkalmazás előnézet"
               sandbox="allow-scripts allow-forms allow-modals allow-same-origin"
               srcDoc={bundledHtml}
               className="h-full w-full border-0"
@@ -321,12 +321,12 @@ export function PreviewPane({
             <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-text-muted)]" />
           </div>
           <h3 className="text-sm font-semibold text-[var(--ide-text-primary)]">
-            Preview is stopped
+            Az előnézet leállítva
           </h3>
           <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--ide-text-muted)]">
             {workspaceId && previewSourceMode === 'live'
-              ? `Press Run to attach the live preview to sandbox port ${previewPort} (with WebSocket HMR forwarding).`
-              : 'Press Run to bundle index.html, styles.css, and script.js into the live preview frame.'}
+              ? `Nyomd meg a Futtatás gombot az élő előnézet csatolásához a(z) ${previewPort} sandbox porthoz (WebSocket HMR továbbítással).`
+              : 'Nyomd meg a Futtatás gombot az index.html, styles.css és script.js élő előnézeti keretbe való csomagolásához.'}
           </p>
           <div className="mt-4 flex items-center gap-2">
             <button
@@ -335,14 +335,14 @@ export function PreviewPane({
               className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-4 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
             >
               <SvgIcon d={ICONS.playSmall} size={12} />
-              <span>Run preview</span>
+              <span>Előnézet futtatása</span>
             </button>
             <button
               type="button"
               onClick={() => onOpenEditor('index.html')}
               className="flex h-9 items-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
             >
-              Edit index.html
+              index.html szerkesztése
             </button>
           </div>
         </div>
@@ -417,7 +417,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
 
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
       setCopiedId(null);
-      const msg = `Unable to copy ${item.key}: clipboard access is unavailable.`;
+      const msg = `Nem sikerült másolni (${item.key}): a vágólap nem érhető el.`;
       setCopyError(msg);
       setCopyAnnouncement(msg);
       return;
@@ -426,7 +426,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
     try {
       await navigator.clipboard.writeText(item.value);
       setCopiedId(item.id);
-      setCopyAnnouncement(`Copied ${item.key} to clipboard.`);
+      setCopyAnnouncement(`${item.key} másolva a vágólapra.`);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedId(null);
         setCopyAnnouncement('');
@@ -434,7 +434,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
       }, 1500);
     } catch {
       setCopiedId(null);
-      const msg = `Unable to copy ${item.key}: clipboard permission denied.`;
+      const msg = `Nem sikerült másolni (${item.key}): a vágólap-hozzáférés megtagadva.`;
       setCopyError(msg);
       setCopyAnnouncement(msg);
     }
@@ -443,9 +443,9 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
   return (
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
       <div>
-        <h2 className="text-base font-semibold">Secrets &amp; Environment Configs</h2>
+        <h2 className="text-base font-semibold">Titkok és környezeti változók</h2>
         <p className="mt-1 text-xs leading-relaxed text-[var(--ide-text-muted)]">
-          Variables stored here are persisted locally for your workspace environment and shell.
+          Az itt tárolt változók helyben mentésre kerülnek a munkaterület környezetéhez és a terminálhoz.
         </p>
       </div>
 
@@ -456,11 +456,11 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold">
-            Add {isConfig ? 'Configuration Variable' : 'Secret'}
+            {isConfig ? 'Konfigurációs változó hozzáadása' : 'Titok hozzáadása'}
           </span>
           <div
             role="group"
-            aria-label="Variable type"
+            aria-label="Változó típusa"
             className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
           >
             <button
@@ -473,7 +473,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                   : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
               }`}
             >
-              Secret
+              Titok
             </button>
             <button
               type="button"
@@ -485,7 +485,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                   : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
               }`}
             >
-              Config
+              Konfig
             </button>
           </div>
         </div>
@@ -493,7 +493,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div>
             <label htmlFor="secret-key-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Variable Key
+              Változó kulcsa
             </label>
             <input
               ref={keyInputRef}
@@ -504,7 +504,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                 setKeyInput(e.target.value);
                 setError('');
               }}
-              placeholder="KEY_NAME"
+              placeholder="KULCS_NEVE"
               required
               aria-invalid={Boolean(error)}
               aria-describedby={error ? 'secret-form-error' : undefined}
@@ -513,7 +513,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
           </div>
           <div>
             <label htmlFor="secret-value-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Variable Value
+              Változó értéke
             </label>
             <input
               id="secret-value-input"
@@ -523,7 +523,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                 setValInput(e.target.value);
                 setError('');
               }}
-              placeholder={isConfig ? 'Value (can be empty)' : 'Secret value'}
+              placeholder={isConfig ? 'Érték (üres is lehet)' : 'Titkos érték'}
               className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
             />
           </div>
@@ -540,7 +540,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
           className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap"
         >
           <SvgIcon d={ICONS.plus} size={14} />
-          <span>Save {isConfig ? 'Config' : 'Secret'}</span>
+          <span>{isConfig ? 'Konfig mentése' : 'Titok mentése'}</span>
         </button>
       </form>
 
@@ -555,7 +555,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
 
       <div className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Stored Variables ({secrets.length})
+          Tárolt változók ({secrets.length})
         </h3>
         {secrets.map((item) => {
           const isRevealed = item.isConfig || !!revealedIds[item.id];
@@ -571,13 +571,13 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                     {item.key}
                   </span>
                   <span className="text-[11px] text-[var(--ide-text-muted)]">
-                    · {item.isConfig ? 'Config' : 'Secret'}
+                    · {item.isConfig ? 'Konfig' : 'Titok'}
                   </span>
                 </div>
                 <p className="mt-0.5 truncate font-mono text-xs text-[var(--ide-text-secondary)]">
                   {isRevealed ? (
                     item.value === '' ? (
-                      <span className="italic text-[var(--ide-text-muted)]">(empty)</span>
+                      <span className="italic text-[var(--ide-text-muted)]">(üres)</span>
                     ) : (
                       item.value
                     )
@@ -591,7 +591,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                 {!item.isConfig && (
                   <button
                     type="button"
-                    aria-label={isRevealed ? `Hide ${item.key}` : `Reveal ${item.key}`}
+                    aria-label={isRevealed ? `${item.key} elrejtése` : `${item.key} megjelenítése`}
                     aria-pressed={isRevealed}
                     onClick={() =>
                       setRevealedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
@@ -603,19 +603,19 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
                 )}
                 <button
                   type="button"
-                  aria-label={isCopied ? `Copied ${item.key}` : `Copy ${item.key}`}
+                  aria-label={isCopied ? `${item.key} másolva` : `${item.key} másolása`}
                   onClick={() => void handleCopy(item)}
                   className="flex h-8 items-center justify-center rounded-lg px-2 text-xs text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
                 >
                   {isCopied ? (
-                    <span className="text-[var(--ide-green)] font-medium">Copied</span>
+                    <span className="text-[var(--ide-green)] font-medium">Másolva</span>
                   ) : (
                     <SvgIcon d={ICONS.copy} size={14} />
                   )}
                 </button>
                 <button
                   type="button"
-                  aria-label={`Delete ${item.key}`}
+                  aria-label={`${item.key} törlése`}
                   onClick={() => onDeleteSecret(item.id)}
                   className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-red-soft)] hover:text-[var(--ide-red)] cursor-pointer"
                 >
@@ -627,7 +627,7 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
         })}
         {secrets.length === 0 && (
           <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
-            No secrets or configuration variables added yet.
+            Még nincsenek hozzáadott titkok vagy konfigurációs változók.
           </p>
         )}
       </div>
@@ -736,7 +736,7 @@ export function ShellPane({
                     : 'text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
                 }`}
               >
-                Terminal
+                Terminál
               </button>
               <button
                 type="button"
@@ -747,7 +747,7 @@ export function ShellPane({
                     : 'text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
                 }`}
               >
-                Console ({lines.length})
+                Konzol ({lines.length})
               </button>
             </div>
             {cloudTab === 'console' && (
@@ -757,11 +757,11 @@ export function ShellPane({
                   shouldStickToBottomRef.current = true;
                   onClear();
                 }}
-                aria-label="Clear console output"
+                aria-label="Konzol kimenet törlése"
                 className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
               >
                 <SvgIcon d={ICONS.trash} size={12} />
-                <span>Clear</span>
+                <span>Törlés</span>
               </button>
             )}
           </div>
@@ -806,7 +806,7 @@ export function ShellPane({
               onClick={onConnectWorkspace}
               className="h-7 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
             >
-              Connect Sandbox
+              Sandbox csatlakoztatása
             </button>
           )}
           <button
@@ -817,7 +817,7 @@ export function ShellPane({
             }}
             className="h-7 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
           >
-            Help
+            Súgó
           </button>
           <button
             type="button"
@@ -825,11 +825,11 @@ export function ShellPane({
               shouldStickToBottomRef.current = true;
               onClear();
             }}
-            aria-label="Clear terminal output"
+            aria-label="Terminál kimenet törlése"
             className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.trash} size={12} />
-            <span>Clear</span>
+            <span>Törlés</span>
           </button>
         </div>
       </div>
@@ -861,15 +861,15 @@ export function ShellPane({
             draftRef.current = val;
           }}
           onKeyDown={handleKeyDown}
-          placeholder="Type a command (ls, cat README.md, grep, run, help)..."
-          aria-label="Terminal command input"
+          placeholder="Írj be egy parancsot (ls, cat README.md, grep, run, help)..."
+          aria-label="Terminál parancs mező"
           className="borderless-focus flex-1 bg-transparent font-mono text-xs text-[var(--ide-terminal-fg)] placeholder:text-[var(--ide-text-muted)]"
         />
         <button
           type="submit"
           className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
         >
-          Run
+          Futtatás
         </button>
       </form>
     </div>
@@ -951,17 +951,17 @@ export function PublishingPane({
         portMapping: portConfig.trim() || '3000 -> 80',
       });
       if (res.ok && res.deployment) {
-        setPublishNotice(`Deployment is live at ${res.deployment.url}`);
+        setPublishNotice(`Az alkalmazás élőben elérhető: ${res.deployment.url}`);
         setExpandedLogsId(res.deployment.id);
       } else {
-        setPublishError(res.error || 'Deployment failed. Inspect logs below.');
+        setPublishError(res.error || 'A publikálás sikertelen. Ellenőrizd az alábbi naplókat.');
         if (res.deployment) {
           setExpandedLogsId(res.deployment.id);
         }
       }
     } catch (err) {
       setPublishError(
-        err instanceof Error ? err.message : 'Failed to publish deployment.',
+        err instanceof Error ? err.message : 'Nem sikerült publikálni az alkalmazást.',
       );
     } finally {
       setPublishing(false);
@@ -991,13 +991,30 @@ export function PublishingPane({
     return base;
   };
 
+  const accessLabels: Record<'Public' | 'Private', string> = {
+    Public: 'Nyilvános',
+    Private: 'Privát',
+  };
+
+  const deployTypeLabels: Record<'Autoscale' | 'Reserved VM' | 'Static', string> = {
+    Autoscale: 'Autoscale',
+    'Reserved VM': 'Dedikált VM',
+    Static: 'Statikus',
+  };
+
+  const statusLabels: Record<string, string> = {
+    Live: 'Élő',
+    Failed: 'Sikertelen',
+    Stopped: 'Leállítva',
+  };
+
   return (
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold">Publish Workspace App</h2>
+          <h2 className="text-base font-semibold">Alkalmazás publikálása</h2>
           <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
-            Build inside your cloud sandbox, inject Secrets into .env, and serve a live endpoint.
+            Buildelj a felhős sandboxban, töltsd be a Titkokat a .env fájlba, és indíts élő végpontot.
           </p>
         </div>
         {workspaceId && (
@@ -1006,7 +1023,7 @@ export function PublishingPane({
             onClick={() => void onRefreshDeployments()}
             className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
           >
-            Refresh Status
+            Állapot frissítése
           </button>
         )}
       </div>
@@ -1021,7 +1038,7 @@ export function PublishingPane({
             htmlFor="publish-domain"
             className="block text-xs font-medium text-[var(--ide-text-secondary)] mb-1"
           >
-            App Slug or Primary Domain
+            App azonosító vagy elsődleges domain
           </label>
           <input
             ref={domainInputRef}
@@ -1032,7 +1049,7 @@ export function PublishingPane({
               setDomain(e.target.value);
               setDomainError('');
             }}
-            placeholder="my-app"
+            placeholder="sajat-app"
             required
             aria-invalid={Boolean(domainError)}
             aria-describedby={domainError ? 'publish-domain-error' : undefined}
@@ -1048,10 +1065,10 @@ export function PublishingPane({
         <div className="flex items-center justify-between gap-3">
           <div>
             <p id="publish-access-label" className="text-xs font-medium">
-              App Access
+              Hozzáférés
             </p>
             <p className="text-[11px] text-[var(--ide-text-muted)]">
-              Private endpoints require a generated access token on /apps/.
+              A privát végpontok generált hozzáférési tokent igényelnek a /apps/ útvonalon.
             </p>
           </div>
           <div
@@ -1071,7 +1088,7 @@ export function PublishingPane({
                     : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
                 }`}
               >
-                {opt}
+                {accessLabels[opt]}
               </button>
             ))}
           </div>
@@ -1084,7 +1101,7 @@ export function PublishingPane({
           onClick={() => setShowAdvanced((v) => !v)}
           className="flex w-full items-center justify-between rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 py-2 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
         >
-          <span>Build &amp; runtime settings</span>
+          <span>Build és futtatási beállítások</span>
           <SvgIcon d={showAdvanced ? ICONS.chevronUp : ICONS.chevronDown} size={14} />
         </button>
 
@@ -1095,7 +1112,7 @@ export function PublishingPane({
           >
             <div>
               <span id="publish-deployment-type-label" className="block text-xs font-medium mb-1">
-                Deployment Type
+                Telepítés típusa
               </span>
               <div
                 role="group"
@@ -1114,7 +1131,7 @@ export function PublishingPane({
                         : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-secondary)]'
                     }`}
                   >
-                    {t}
+                    {deployTypeLabels[t]}
                   </button>
                 ))}
               </div>
@@ -1123,20 +1140,20 @@ export function PublishingPane({
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div>
                 <label htmlFor="publish-build-cmd" className="block text-xs font-medium mb-1">
-                  Build command (optional)
+                  Build parancs (opcionális)
                 </label>
                 <input
                   id="publish-build-cmd"
                   type="text"
                   value={buildCommand}
                   onChange={(e) => setBuildCommand(e.target.value)}
-                  placeholder="e.g. npm run build"
+                  placeholder="pl. npm run build"
                   className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                 />
               </div>
               <div>
                 <label htmlFor="publish-run-cmd" className="block text-xs font-medium mb-1">
-                  Run command
+                  Futtatási parancs
                 </label>
                 <input
                   id="publish-run-cmd"
@@ -1151,7 +1168,7 @@ export function PublishingPane({
 
             <div>
               <label htmlFor="publish-port-mapping" className="block text-xs font-medium mb-1">
-                Port mapping
+                Port-leképezés
               </label>
               <input
                 id="publish-port-mapping"
@@ -1164,9 +1181,9 @@ export function PublishingPane({
 
             <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5">
               <p className="text-[11px] font-medium text-[var(--ide-text-muted)]">
-                Synced workspace variables ({secrets.length}):{' '}
+                Szinkronizált munkaterület-változók ({secrets.length}):{' '}
                 <span className="font-mono text-[var(--ide-text-secondary)]">
-                  {secrets.map((s) => s.key).join(', ') || 'None'}
+                  {secrets.map((s) => s.key).join(', ') || 'Nincs'}
                 </span>
               </p>
             </div>
@@ -1179,7 +1196,7 @@ export function PublishingPane({
           className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[var(--ide-accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap disabled:opacity-60"
         >
           <SvgIcon d={ICONS.publish} size={15} />
-          <span>{publishing ? 'Building & launching...' : 'Publish live deployment'}</span>
+          <span>{publishing ? 'Buildelés és indítás...' : 'Publikálás indítása'}</span>
         </button>
 
         {publishNotice && (
@@ -1196,7 +1213,7 @@ export function PublishingPane({
 
       <div className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Deployments ({deployments.length})
+          Telepítések ({deployments.length})
         </h3>
         {deployments.map((d) => {
           const statusLabel = d.status ?? 'Live';
@@ -1226,14 +1243,14 @@ export function PublishingPane({
                         rel="noopener noreferrer"
                         className="rounded border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--ide-text-secondary)] hover:border-[var(--ide-accent)]"
                       >
-                        Direct E2B URL
+                        Közvetlen E2B URL
                       </a>
                     )}
                   </div>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    {d.deploymentType} · {d.access}
+                    {deployTypeLabels[d.deploymentType] ?? d.deploymentType} · {accessLabels[d.access] ?? d.access}
                     {d.portMapping ? ` · ${d.portMapping}` : ''} ·{' '}
-                    {new Date(d.publishedAt).toLocaleString()}
+                    {new Date(d.publishedAt).toLocaleString('hu-HU')}
                   </p>
                 </div>
 
@@ -1247,7 +1264,7 @@ export function PublishingPane({
                           : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
                     }`}
                   >
-                    {statusLabel}
+                    {statusLabels[statusLabel] ?? statusLabel}
                   </span>
                   {d.access === 'Private' && d.accessToken && (
                     <button
@@ -1260,7 +1277,7 @@ export function PublishingPane({
                       }}
                       className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-1 text-[11px] hover:border-[var(--ide-accent)] cursor-pointer"
                     >
-                      {copiedId === d.id ? 'Copied!' : 'Copy Token URL'}
+                      {copiedId === d.id ? 'Másolva!' : 'Token URL másolása'}
                     </button>
                   )}
                   <button
@@ -1268,7 +1285,7 @@ export function PublishingPane({
                     onClick={() => void handleToggleLogs(d.id)}
                     className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-1 text-[11px] hover:border-[var(--ide-accent)] cursor-pointer"
                   >
-                    {isExpanded ? 'Hide Logs' : 'Logs'}
+                    {isExpanded ? 'Naplók elrejtése' : 'Naplók'}
                   </button>
                   {statusLabel === 'Live' && workspaceId && (
                     <button
@@ -1276,7 +1293,7 @@ export function PublishingPane({
                       onClick={() => void onStopDeployment(d.id)}
                       className="rounded-md border border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] px-2 py-1 text-[11px] text-[var(--ide-red)] hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
                     >
-                      Stop
+                      Leállítás
                     </button>
                   )}
                 </div>
@@ -1286,17 +1303,17 @@ export function PublishingPane({
                 <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-2.5 font-mono text-[11px] text-[var(--ide-text-secondary)] whitespace-pre-wrap">
                   {[
                     logData?.buildLog || d.buildLog,
-                    logData?.runtimeLog ? `=== Live Runtime Log ===\n${logData.runtimeLog}` : '',
+                    logData?.runtimeLog ? `=== Élő futási napló ===\n${logData.runtimeLog}` : '',
                   ]
                     .filter(Boolean)
-                    .join('\n\n') || 'No deployment output captured.'}
+                    .join('\n\n') || 'Nem készült telepítési kimenet.'}
                 </pre>
               )}
             </div>
           );
         })}
         {deployments.length === 0 && (
-          <p className="text-xs text-[var(--ide-text-muted)]">No deployments published yet.</p>
+          <p className="text-xs text-[var(--ide-text-muted)]">Még nincs publikált telepítés.</p>
         )}
       </div>
     </div>
@@ -1337,12 +1354,12 @@ export function WorkflowsPane({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
-      setFormError({ field: 'name', message: 'Enter a workflow name.' });
+      setFormError({ field: 'name', message: 'Adj meg egy munkafolyamat-nevet.' });
       nameInputRef.current?.focus();
       return;
     }
     if (!command.trim()) {
-      setFormError({ field: 'command', message: 'Enter a shell command to run.' });
+      setFormError({ field: 'command', message: 'Adj meg egy futtatandó terminálparancsot.' });
       commandInputRef.current?.focus();
       return;
     }
@@ -1350,7 +1367,7 @@ export function WorkflowsPane({
     onCreateWorkflow(
       name.trim(),
       command.trim(),
-      description.trim() || `Runs "${command.trim()}"`,
+      description.trim() || `Futtatja: "${command.trim()}"`,
     );
     setName('');
     setCommand('');
@@ -1363,9 +1380,9 @@ export function WorkflowsPane({
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
       <div className="flex items-center justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold">Workflows</h2>
+          <h2 className="text-base font-semibold">Munkafolyamatok</h2>
           <p className="text-xs text-[var(--ide-text-muted)]">
-            Automate preview runs and shell tasks.
+            Automatizáld az előnézeti futtatásokat és terminálfeladatokat.
           </p>
         </div>
         <button
@@ -1379,7 +1396,7 @@ export function WorkflowsPane({
           className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap shrink-0"
         >
           <SvgIcon d={ICONS.plus} size={14} />
-          <span>New workflow</span>
+          <span>Új munkafolyamat</span>
         </button>
       </div>
 
@@ -1392,7 +1409,7 @@ export function WorkflowsPane({
         >
           <div>
             <label htmlFor="wf-name" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Workflow name
+              Munkafolyamat neve
             </label>
             <input
               ref={nameInputRef}
@@ -1403,7 +1420,7 @@ export function WorkflowsPane({
                 setName(e.target.value);
                 if (formError?.field === 'name') setFormError(null);
               }}
-              placeholder="Workflow name (e.g. Check HTML)"
+              placeholder="Munkafolyamat neve (pl. HTML ellenőrzés)"
               required
               aria-invalid={formError?.field === 'name'}
               aria-describedby={formError?.field === 'name' ? 'workflow-form-error' : undefined}
@@ -1412,7 +1429,7 @@ export function WorkflowsPane({
           </div>
           <div>
             <label htmlFor="wf-command" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Command
+              Parancs
             </label>
             <input
               ref={commandInputRef}
@@ -1423,7 +1440,7 @@ export function WorkflowsPane({
                 setCommand(e.target.value);
                 if (formError?.field === 'command') setFormError(null);
               }}
-              placeholder="Command (e.g. ls -l, grep TODO, run)"
+              placeholder="Parancs (pl. ls -l, grep TODO, run)"
               required
               aria-invalid={formError?.field === 'command'}
               aria-describedby={formError?.field === 'command' ? 'workflow-form-error' : undefined}
@@ -1432,14 +1449,14 @@ export function WorkflowsPane({
           </div>
           <div>
             <label htmlFor="wf-description" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Description (optional)
+              Leírás (opcionális)
             </label>
             <input
               id="wf-description"
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Short description (optional)"
+              placeholder="Rövid leírás (opcionális)"
               className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
             />
           </div>
@@ -1459,13 +1476,13 @@ export function WorkflowsPane({
               }}
               className="h-8 rounded-lg border border-[var(--ide-border)] px-3 text-xs cursor-pointer"
             >
-              Cancel
+              Mégse
             </button>
             <button
               type="submit"
               className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white cursor-pointer"
             >
-              Save workflow
+              Munkafolyamat mentése
             </button>
           </div>
         </form>
@@ -1477,8 +1494,8 @@ export function WorkflowsPane({
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search workflows..."
-          aria-label="Search workflows"
+          placeholder="Munkafolyamatok keresése..."
+          aria-label="Munkafolyamatok keresése"
           className="borderless-focus w-full bg-transparent text-xs"
         />
       </div>
@@ -1488,11 +1505,11 @@ export function WorkflowsPane({
           const status = wf.lastStatus ?? 'idle';
           const statusBadge =
             status === 'success'
-              ? { label: 'Success', cls: 'text-[var(--ide-green)] bg-[var(--ide-green-soft)]' }
+              ? { label: 'Sikeres', cls: 'text-[var(--ide-green)] bg-[var(--ide-green-soft)]' }
               : status === 'error'
-                ? { label: 'Error', cls: 'text-[var(--ide-red)] bg-[var(--ide-red-soft)]' }
+                ? { label: 'Hiba', cls: 'text-[var(--ide-red)] bg-[var(--ide-red-soft)]' }
                 : status === 'running'
-                  ? { label: 'Running', cls: 'text-[var(--ide-amber)] bg-[var(--ide-amber-soft)]' }
+                  ? { label: 'Fut', cls: 'text-[var(--ide-amber)] bg-[var(--ide-amber-soft)]' }
                   : null;
           return (
             <div
@@ -1519,7 +1536,7 @@ export function WorkflowsPane({
                   className="flex h-8 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <SvgIcon d={ICONS.playSmall} size={11} />
-                  <span>Run</span>
+                  <span>Futtatás</span>
                 </button>
               </div>
               <p className="text-xs text-[var(--ide-text-secondary)]">{wf.description}</p>
@@ -1533,11 +1550,11 @@ export function WorkflowsPane({
         })}
         {workflows.length === 0 ? (
           <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
-            No workflows yet. Create a workflow to automate commands.
+            Még nincsenek munkafolyamatok. Hozz létre egyet a parancsok automatizálásához.
           </p>
         ) : filtered.length === 0 ? (
           <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
-            No workflows match &quot;{search}&quot;.
+            Nincs &quot;{search}&quot; kifejezésre illeszkedő munkafolyamat.
           </p>
         ) : null}
       </div>
@@ -1551,28 +1568,33 @@ interface UserSettingsPaneProps {
   onUpdate: <K extends keyof UserSettingsState>(key: K, val: UserSettingsState[K]) => void;
 }
 
+const THEME_LABELS: Record<'Dark' | 'Light', string> = {
+  Dark: 'Sötét',
+  Light: 'Világos',
+};
+
 export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) {
   return (
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
       <div>
-        <h2 className="text-base font-semibold">Workspace &amp; Editor Settings</h2>
+        <h2 className="text-base font-semibold">Munkaterület és szerkesztő beállításai</h2>
         <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
-          Changes apply immediately and persist across reloads.
+          A módosítások azonnal érvénybe lépnek és megmaradnak újratöltés után is.
         </p>
       </div>
 
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Appearance &amp; Layout
+          Megjelenés és elrendezés
         </h3>
 
         <div className="flex items-center justify-between gap-3">
           <div>
             <p id="settings-theme-label" className="text-xs font-semibold">
-              Theme
+              Téma
             </p>
             <p className="text-[11px] text-[var(--ide-text-muted)]">
-              Switch workspace surface contrast.
+              Munkaterület felületi témájának váltása.
             </p>
           </div>
           <div
@@ -1593,7 +1615,7 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
                 }`}
               >
                 <SvgIcon d={t === 'Dark' ? ICONS.moon : ICONS.sun} size={13} />
-                <span>{t}</span>
+                <span>{THEME_LABELS[t]}</span>
               </button>
             ))}
           </div>
@@ -1603,12 +1625,12 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
 
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Code Editor
+          Kódszerkesztő
         </h3>
 
         <div className="flex items-center justify-between gap-3">
           <span id="settings-fontsize-label" className="text-xs font-semibold">
-            Font size
+            Betűméret
           </span>
           <div role="group" aria-labelledby="settings-fontsize-label" className="flex items-center gap-1">
             {[12, 13, 14, 16].map((sz) => (
@@ -1631,7 +1653,7 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
 
         <div className="flex items-center justify-between gap-3 border-t border-[var(--ide-border-subtle)] pt-3">
           <span id="settings-indent-label" className="text-xs font-semibold">
-            Indent size
+            Behúzás mérete
           </span>
           <div role="group" aria-labelledby="settings-indent-label" className="flex items-center gap-1">
             {[2, 4].map((spaces) => (
@@ -1646,62 +1668,62 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
                     : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
                 }`}
               >
-                {spaces} spaces
+                {spaces} szóköz
               </button>
             ))}
           </div>
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
-          <span className="text-xs font-semibold">Word wrap</span>
+          <span className="text-xs font-semibold">Sortörés</span>
           <Toggle
             isOn={settings.wordWrap}
             onToggle={() => onUpdate('wordWrap', !settings.wordWrap)}
-            ariaLabel="Word wrap"
+            ariaLabel="Sortörés"
           />
         </div>
       </div>
 
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Runtime &amp; Notifications
+          Futás és értesítések
         </h3>
 
         <div className="flex items-center justify-between">
           <div>
-            <p className="text-xs font-semibold">Automatic preview</p>
+            <p className="text-xs font-semibold">Automatikus előnézet</p>
             <p className="text-[11px] text-[var(--ide-text-muted)]">
-              Auto-refresh live preview when HTML, CSS, or JS changes.
+              Az élő előnézet automatikus frissítése HTML, CSS vagy JS módosításakor.
             </p>
           </div>
           <Toggle
             isOn={settings.autoPreview}
             onToggle={() => onUpdate('autoPreview', !settings.autoPreview)}
-            ariaLabel="Automatic preview"
+            ariaLabel="Automatikus előnézet"
           />
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
-          <span className="text-xs font-semibold">Agent audio notification</span>
+          <span className="text-xs font-semibold">Ügynök hangértesítés</span>
           <Toggle
             isOn={settings.agentAudio}
             onToggle={() => onUpdate('agentAudio', !settings.agentAudio)}
-            ariaLabel="Agent audio notification"
+            ariaLabel="Ügynök hangértesítés"
           />
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--ide-border-subtle)] pt-3">
-          <span className="text-xs font-semibold">Agent push notification</span>
+          <span className="text-xs font-semibold">Ügynök push értesítés</span>
           <Toggle
             isOn={settings.agentPush}
             onToggle={() => onUpdate('agentPush', !settings.agentPush)}
-            ariaLabel="Agent push notification"
+            ariaLabel="Ügynök push értesítés"
           />
         </div>
 
         <div className="border-t border-[var(--ide-border-subtle)] pt-3">
           <label htmlFor="settings-forward-ports" className="block text-xs font-semibold mb-1">
-            Forward opened ports
+            Megnyitott portok továbbítása
           </label>
           <input
             id="settings-forward-ports"
@@ -1720,11 +1742,11 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
 type DevSection = 'overview' | 'dependencies' | 'networking' | 'nix' | 'ssh';
 
 const DEV_TABS: { id: DevSection; label: string; icon: string }[] = [
-  { id: 'overview', label: 'Resources', icon: ICONS.cube },
-  { id: 'dependencies', label: 'Dependencies', icon: ICONS.plus },
-  { id: 'networking', label: 'Networking', icon: ICONS.networking },
-  { id: 'nix', label: 'System (Nix)', icon: ICONS.cube },
-  { id: 'ssh', label: 'SSH Keys', icon: ICONS.key },
+  { id: 'overview', label: 'Erőforrások', icon: ICONS.cube },
+  { id: 'dependencies', label: 'Függőségek', icon: ICONS.plus },
+  { id: 'networking', label: 'Hálózat', icon: ICONS.networking },
+  { id: 'nix', label: 'Rendszer (Nix)', icon: ICONS.cube },
+  { id: 'ssh', label: 'SSH kulcsok', icon: ICONS.key },
 ];
 
 interface DeveloperPaneProps {
@@ -1960,7 +1982,7 @@ export function DeveloperPane({
       const res = await onCompileTarget(compileFile.trim(), futharkBackend);
       setCompileResult(res);
     } catch (err) {
-      setCompileError(err instanceof Error ? err.message : 'Compilation failed.');
+      setCompileError(err instanceof Error ? err.message : 'A fordítás sikertelen.');
     } finally {
       setCompiling(false);
     }
@@ -1984,7 +2006,7 @@ export function DeveloperPane({
     setSshError('');
     setSshStatusMsg('');
     if (typeof window === 'undefined' || !window.crypto?.subtle) {
-      setSshError('Web Crypto API is unavailable in this environment.');
+      setSshError('A Web Crypto API nem érhető el ebben a környezetben.');
       return;
     }
 
@@ -2011,9 +2033,9 @@ export function DeveloperPane({
         createdAt: Date.now(),
       };
       onAddSshKey(record);
-      setSshStatusMsg(`Generated Ed25519 SSH key pair "${label}".`);
+      setSshStatusMsg(`Ed25519 SSH kulcspár létrehozva: "${label}".`);
     } catch {
-      setSshError('Ed25519 key generation is not supported in this browser.');
+      setSshError('Az Ed25519 kulcsgenerálás nem támogatott ebben a böngészőben.');
     } finally {
       setIsGenerating(false);
     }
@@ -2026,19 +2048,19 @@ export function DeveloperPane({
     }
     setSshError('');
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      setSshError('Clipboard access is unavailable.');
+      setSshError('A vágólap-hozzáférés nem érhető el.');
       return;
     }
     try {
       await navigator.clipboard.writeText(record.publicKey);
       setCopiedKeyId(record.id);
-      setSshStatusMsg(`Copied public key for ${record.label}.`);
+      setSshStatusMsg(`Nyilvános kulcs másolva: ${record.label}.`);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedKeyId(null);
         copyTimerRef.current = null;
       }, 1500);
     } catch {
-      setSshError('Unable to copy public key to clipboard.');
+      setSshError('Nem sikerült a nyilvános kulcs másolása a vágólapra.');
     }
   };
 
@@ -2053,21 +2075,21 @@ export function DeveloperPane({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    setSshStatusMsg(`Downloaded private key PEM for ${record.label}.`);
+    setSshStatusMsg(`Privát PEM kulcs letöltve: ${record.label}.`);
   };
 
   return (
     <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
       <div>
-        <h2 className="text-base font-semibold">Developer Tools &amp; Environment</h2>
+        <h2 className="text-base font-semibold">Fejlesztői eszközök és környezet</h2>
         <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
-          Manage your persistent E2B microVM (Python default), install extra languages &amp; packages, inspect open ports, and configure SSH keys.
+          Tartós E2B microVM kezelése (alapértelmezett Python), nyelvek és csomagok telepítése, nyitott portok figyelése és SSH-kulcsok kezelése.
         </p>
       </div>
 
       <div
         role="tablist"
-        aria-label="Developer sections"
+        aria-label="Fejlesztői szekciók"
         onKeyDown={handleTabKeyDown}
         className="grid grid-cols-2 gap-2 sm:grid-cols-5"
       >
@@ -2111,13 +2133,13 @@ export function DeveloperPane({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-2">
-                    <p className="text-xs font-semibold">Persistent Cloud Sandbox (E2B)</p>
+                    <p className="text-xs font-semibold">Tartós felhős sandbox (E2B)</p>
                     <span className="rounded bg-[var(--ide-green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-green)]">
-                      Python default
+                      Alapértelmezett Python
                     </span>
                   </div>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    Auto-pauses on idle and resumes your `/home/user/workspace` session across browser restarts.
+                    Üresjáratban automatikusan szünetel, és újraindítás után is visszaállítja a `/home/user/workspace` munkamenetet.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -2126,7 +2148,7 @@ export function DeveloperPane({
                     onClick={() => setSection('dependencies')}
                     className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    Languages &amp; Deps
+                    Nyelvek és csomagok
                   </button>
                   <span className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[11px] uppercase">
                     {workspaceStatus}
@@ -2136,7 +2158,7 @@ export function DeveloperPane({
 
               {e2bConfigured === false && (
                 <p className="rounded-lg border border-[var(--ide-amber-border)] bg-[var(--ide-amber-soft)] p-2.5 text-xs text-[var(--ide-amber)]">
-                  Set <code>E2B_API_KEY</code> in your environment to enable persistent microVM sandboxes, PTY shells, and live port previews.
+                  Állítsd be az <code>E2B_API_KEY</code> környezeti változót a tartós microVM sandboxok, PTY terminál és élő port-előnézet használatához.
                 </p>
               )}
 
@@ -2149,7 +2171,7 @@ export function DeveloperPane({
               {workspaceId && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] px-3 py-2">
                   <div className="min-w-0">
-                    <p className="text-[10px] uppercase text-[var(--ide-text-muted)]">Workspace ID</p>
+                    <p className="text-[10px] uppercase text-[var(--ide-text-muted)]">Munkaterület azonosító</p>
                     <p className="truncate font-mono text-xs text-[var(--ide-text-primary)]">
                       {workspaceId}
                     </p>
@@ -2164,7 +2186,7 @@ export function DeveloperPane({
                     onClick={() => void handleCopyWorkspaceId()}
                     className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    {copiedWsId ? 'Copied' : 'Copy ID'}
+                    {copiedWsId ? 'Másolva' : 'ID másolása'}
                   </button>
                 </div>
               )}
@@ -2176,7 +2198,7 @@ export function DeveloperPane({
                     onClick={() => onConnectWorkspace()}
                     className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
                   >
-                    {workspaceId ? 'Resume / Reconnect' : 'Start Sandbox'}
+                    {workspaceId ? 'Folytatás / Újracsatlakozás' : 'Sandbox indítása'}
                   </button>
                 )}
                 {onNewWorkspace && (
@@ -2185,7 +2207,7 @@ export function DeveloperPane({
                     onClick={onNewWorkspace}
                     className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    New Sandbox
+                    Új sandbox
                   </button>
                 )}
                 {workspaceId && onTerminateWorkspace && (
@@ -2194,7 +2216,7 @@ export function DeveloperPane({
                     onClick={onTerminateWorkspace}
                     className="h-8 rounded-lg border border-[var(--ide-red-border)] px-3 text-xs font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
                   >
-                    Terminate
+                    Leállítás
                   </button>
                 )}
               </div>
@@ -2215,15 +2237,15 @@ export function DeveloperPane({
                     type="text"
                     value={attachIdInput}
                     onChange={(e) => setAttachIdInput(e.target.value)}
-                    placeholder="Paste saved Workspace ID to resume session..."
-                    aria-label="Workspace ID to resume"
+                    placeholder="Illeszd be a mentett munkaterület-azonosítót a folytatáshoz..."
+                    aria-label="Folytatandó munkaterület azonosítója"
                     className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                   />
                   <button
                     type="submit"
                     className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
                   >
-                    Attach ID
+                    ID csatolása
                   </button>
                 </form>
               )}
@@ -2231,15 +2253,15 @@ export function DeveloperPane({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
-                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Workspace Files</p>
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Munkaterület fájljai</p>
                 <p className="mt-1 text-xl font-semibold tabular-nums">{metrics.fileCount}</p>
               </div>
               <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
-                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Total Lines</p>
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Összes sor</p>
                 <p className="mt-1 text-xl font-semibold tabular-nums">{metrics.totalLines}</p>
               </div>
               <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5">
-                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Source Size</p>
+                <p className="text-[11px] uppercase text-[var(--ide-text-muted)]">Forráskód mérete</p>
                 <p className="mt-1 text-xl font-semibold tabular-nums">
                   {metrics.formattedSize}
                 </p>
@@ -2252,9 +2274,9 @@ export function DeveloperPane({
                 className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3"
               >
                 <div>
-                  <p className="text-xs font-semibold">Zig &amp; Futhark Compiler Pipeline</p>
+                  <p className="text-xs font-semibold">Zig és Futhark fordító-futtató</p>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    Compile and run <code>.zig</code>, <code>build.zig</code>, or <code>.fut</code> targets directly in your sandbox.
+                    Fordíts és futtass <code>.zig</code>, <code>build.zig</code> vagy <code>.fut</code> fájlokat közvetlenül a sandboxban.
                   </p>
                 </div>
 
@@ -2263,8 +2285,8 @@ export function DeveloperPane({
                     type="text"
                     value={compileFile}
                     onChange={(e) => setCompileFile(e.target.value)}
-                    placeholder="main.zig or kernel.fut"
-                    aria-label="Target file to compile"
+                    placeholder="main.zig vagy kernel.fut"
+                    aria-label="Fordítandó célfájl"
                     className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                   />
                   <select
@@ -2281,7 +2303,7 @@ export function DeveloperPane({
                     disabled={compiling}
                     className="h-8 rounded-lg bg-[var(--ide-green)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
-                    {compiling ? 'Compiling...' : 'Compile & Run'}
+                    {compiling ? 'Fordítás...' : 'Fordítás és futtatás'}
                   </button>
                 </div>
 
@@ -2294,7 +2316,7 @@ export function DeveloperPane({
                 {compileResult && (
                   <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
                     <p className={compileResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
-                      Exit code: {compileResult.exit_code}
+                      Kilépési kód: {compileResult.exit_code}
                     </p>
                     {compileResult.stdout && (
                       <pre className="whitespace-pre-wrap text-[var(--ide-text-primary)]">{compileResult.stdout}</pre>
@@ -2315,13 +2337,13 @@ export function DeveloperPane({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-2">
-                    <p className="text-xs font-semibold">Languages &amp; Runtimes</p>
+                    <p className="text-xs font-semibold">Nyelvek és futtatókörnyezetek</p>
                     <span className="rounded-md border border-[var(--ide-green-border)] bg-[var(--ide-green-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--ide-green)]">
-                      Default: Python
+                      Alapértelmezett: Python
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--ide-text-muted)]">
-                    Every new project starts with Python ready. Add extra languages here, from Shell, or by asking Agent.
+                    Minden új projekt kész Python környezettel indul. További nyelveket itt, a Terminálból vagy az Ügynöktől kérve adhatsz hozzá.
                   </p>
                 </div>
 
@@ -2333,7 +2355,7 @@ export function DeveloperPane({
                       onClick={onRefreshRuntimes}
                       className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-50 cursor-pointer"
                     >
-                      {runtimesLoading ? 'Checking...' : 'Refresh'}
+                      {runtimesLoading ? 'Ellenőrzés...' : 'Frissítés'}
                     </button>
                   )}
                   <button
@@ -2341,7 +2363,7 @@ export function DeveloperPane({
                     onClick={() => onRunCommand('python3 --version')}
                     className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    Open Shell
+                    Terminál megnyitása
                   </button>
                   {onOpenAgent && (
                     <button
@@ -2349,7 +2371,7 @@ export function DeveloperPane({
                       onClick={onOpenAgent}
                       className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                     >
-                      Ask Agent
+                      Ügynök megkérdezése
                     </button>
                   )}
                 </div>
@@ -2358,7 +2380,7 @@ export function DeveloperPane({
               {!workspaceId ? (
                 <div className="rounded-lg border border-dashed border-[var(--ide-border)] p-4 text-center space-y-2">
                   <p className="text-xs text-[var(--ide-text-muted)]">
-                    Connect or start your E2B sandbox to detect and install languages or packages.
+                    Csatlakoztass vagy indíts egy E2B sandboxot a nyelvek és csomagok észleléséhez és telepítéséhez.
                   </p>
                   {onConnectWorkspace && e2bConfigured !== false && (
                     <button
@@ -2366,7 +2388,7 @@ export function DeveloperPane({
                       onClick={() => onConnectWorkspace()}
                       className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
                     >
-                      Start Sandbox
+                      Sandbox indítása
                     </button>
                   )}
                 </div>
@@ -2386,7 +2408,7 @@ export function DeveloperPane({
                             </span>
                             {rt.isDefault && (
                               <span className="rounded bg-[var(--ide-surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-accent)]">
-                                Default
+                                Alapértelmezett
                               </span>
                             )}
                             <span
@@ -2394,7 +2416,7 @@ export function DeveloperPane({
                                 rt.installed ? 'text-[var(--ide-green)]' : 'text-[var(--ide-text-muted)]'
                               }`}
                             >
-                              {rt.installed ? 'Installed' : 'Available'}
+                              {rt.installed ? 'Telepítve' : 'Elérhető'}
                             </span>
                           </div>
                           <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--ide-text-secondary)]">
@@ -2412,7 +2434,7 @@ export function DeveloperPane({
                               try {
                                 const res = await onInstallRuntime(rt.id);
                                 setRuntimeActionLog({
-                                  title: `Install ${rt.label}`,
+                                  title: `${rt.label} telepítése`,
                                   stdout: res.stdout,
                                   stderr: res.stderr,
                                   exit_code: res.exit_code,
@@ -2421,7 +2443,7 @@ export function DeveloperPane({
                                 setRuntimeActionError(
                                   err instanceof Error
                                     ? err.message
-                                    : `Failed to install ${rt.label}.`,
+                                    : `Nem sikerült telepíteni: ${rt.label}.`,
                                 );
                               } finally {
                                 setInstallingRuntimeId(null);
@@ -2433,7 +2455,7 @@ export function DeveloperPane({
                                 : 'bg-[var(--ide-accent)] text-white hover:opacity-90'
                             }`}
                           >
-                            {isBusy ? 'Installing...' : rt.installed ? 'Reinstall' : 'Install'}
+                            {isBusy ? 'Telepítés...' : rt.installed ? 'Újratelepítés' : 'Telepítés'}
                           </button>
                         )}
                       </div>
@@ -2441,7 +2463,7 @@ export function DeveloperPane({
                   })}
                   {runtimes.length === 0 && (
                     <p className="col-span-full text-xs text-[var(--ide-text-muted)]">
-                      {runtimesLoading ? 'Detecting installed runtimes...' : 'Click Refresh to inspect sandbox runtimes.'}
+                      {runtimesLoading ? 'Telepített futtatókörnyezetek keresése...' : 'Kattints a Frissítésre a sandbox környezetek lekérdezéséhez.'}
                     </p>
                   )}
                 </div>
@@ -2457,14 +2479,14 @@ export function DeveloperPane({
                 <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className={runtimeActionLog.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
-                      {runtimeActionLog.title} · exit {runtimeActionLog.exit_code}
+                      {runtimeActionLog.title} · kilépés: {runtimeActionLog.exit_code}
                     </span>
                     <button
                       type="button"
                       onClick={() => setRuntimeActionLog(null)}
                       className="text-[10px] text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
                     >
-                      Hide
+                      Elrejtés
                     </button>
                   </div>
                   {runtimeActionLog.stdout && (
@@ -2486,7 +2508,7 @@ export function DeveloperPane({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-xs font-semibold">Any Python Version (uv)</p>
+                      <p className="text-xs font-semibold">Tetszőleges Python verzió (uv)</p>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           uvInstalled
@@ -2494,18 +2516,18 @@ export function DeveloperPane({
                             : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
                         }`}
                       >
-                        {uvInstalled ? 'uv ready' : 'auto-installs uv'}
+                        {uvInstalled ? 'uv kész' : 'uv automatikus telepítése'}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
-                      Install and switch to any Python release (e.g. 3.13, 3.12, 3.11, 3.10, 3.9, pypy3.10) immediately.
+                      Telepíts és válts azonnal bármilyen Python verzióra (pl. 3.13, 3.12, 3.11, 3.10, 3.9, pypy3.10).
                     </p>
                   </div>
                 </div>
 
                 {pythonVersions.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--ide-text-muted)]">Installed:</span>
+                    <span className="text-[11px] text-[var(--ide-text-muted)]">Telepítve:</span>
                     {pythonVersions.map((ver) => (
                       <span
                         key={ver}
@@ -2533,7 +2555,7 @@ export function DeveloperPane({
                           setPyVerError(
                             err instanceof Error
                               ? err.message
-                              : `Failed to install Python ${ver}.`,
+                              : `Nem sikerült telepíteni: Python ${ver}.`,
                           );
                         } finally {
                           setInstallingPythonVer(null);
@@ -2541,7 +2563,7 @@ export function DeveloperPane({
                       }}
                       className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-[11px] hover:border-[var(--ide-accent)] disabled:opacity-50 cursor-pointer"
                     >
-                      {installingPythonVer === ver ? `Installing ${ver}...` : `Python ${ver}`}
+                      {installingPythonVer === ver ? `${ver} telepítése...` : `Python ${ver}`}
                     </button>
                   ))}
                 </div>
@@ -2551,7 +2573,7 @@ export function DeveloperPane({
                     e.preventDefault();
                     const trimmed = pyVersionInput.trim();
                     if (!trimmed) {
-                      setPyVerError('Enter a Python version (e.g. 3.12 or 3.13.1).');
+                      setPyVerError('Adj meg egy Python verziót (pl. 3.12 vagy 3.13.1).');
                       return;
                     }
                     setInstallingPythonVer(trimmed);
@@ -2564,7 +2586,7 @@ export function DeveloperPane({
                       setPyVerError(
                         err instanceof Error
                           ? err.message
-                          : 'Failed to install Python version.',
+                          : 'Nem sikerült telepíteni a Python verziót.',
                       );
                     } finally {
                       setInstallingPythonVer(null);
@@ -2579,8 +2601,8 @@ export function DeveloperPane({
                       setPyVersionInput(e.target.value);
                       setPyVerError('');
                     }}
-                    placeholder="Custom version: 3.13, 3.12.7, 3.8, pypy3.10..."
-                    aria-label="Custom Python version"
+                    placeholder="Egyéni verzió: 3.13, 3.12.7, 3.8, pypy3.10..."
+                    aria-label="Egyéni Python verzió"
                     className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                   />
                   <button
@@ -2588,7 +2610,7 @@ export function DeveloperPane({
                     disabled={Boolean(installingPythonVer)}
                     className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
-                    {installingPythonVer ? 'Installing...' : 'Install & Activate'}
+                    {installingPythonVer ? 'Telepítés...' : 'Telepítés és aktiválás'}
                   </button>
                 </form>
 
@@ -2601,7 +2623,7 @@ export function DeveloperPane({
                 {pyVerResult && (
                   <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
                     <p className={pyVerResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
-                      Exit code: {pyVerResult.exit_code}
+                      Kilépési kód: {pyVerResult.exit_code}
                     </p>
                     {pyVerResult.stdout && (
                       <pre className="max-h-36 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
@@ -2624,7 +2646,7 @@ export function DeveloperPane({
                   e.preventDefault();
                   const pkgs = splitPackageList(pkgInput);
                   if (pkgs.length === 0) {
-                    setPkgError('Enter one or more package names.');
+                    setPkgError('Adj meg legalább egy csomagnevet.');
                     return;
                   }
                   setInstallingPackages(true);
@@ -2637,7 +2659,7 @@ export function DeveloperPane({
                     }
                   } catch (err) {
                     setPkgError(
-                      err instanceof Error ? err.message : 'Package installation failed.',
+                      err instanceof Error ? err.message : 'A csomagok telepítése sikertelen.',
                     );
                   } finally {
                     setInstallingPackages(false);
@@ -2646,9 +2668,9 @@ export function DeveloperPane({
                 className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3"
               >
                 <div>
-                  <p className="text-xs font-semibold">Package Installer</p>
+                  <p className="text-xs font-semibold">Csomagtelepítő</p>
                   <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
-                    Install any packages using pip, uv (fast Python), npm, cargo, go, or nix (Nixpkgs).
+                    Telepíts csomagokat a pip, uv (gyors Python), npm, cargo, go vagy nix (Nixpkgs) segítségével.
                   </p>
                 </div>
 
@@ -2656,11 +2678,11 @@ export function DeveloperPane({
                   <select
                     value={pkgManager}
                     onChange={(e) => setPkgManager(e.target.value as PackageManagerId)}
-                    aria-label="Package manager"
+                    aria-label="Csomagkezelő"
                     className="h-9 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium"
                   >
                     <option value="pip">pip (Python)</option>
-                    <option value="uv">uv (Python fast)</option>
+                    <option value="uv">uv (gyors Python)</option>
                     <option value="nix">nix (Nixpkgs)</option>
                     <option value="npm">npm (Node.js)</option>
                     <option value="cargo">cargo (Rust)</option>
@@ -2684,7 +2706,7 @@ export function DeveloperPane({
                               ? 'serde tokio'
                               : 'github.com/gin-gonic/gin'
                     }
-                    aria-label="Package names"
+                    aria-label="Csomagnevek"
                     className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                   />
                   <button
@@ -2692,7 +2714,7 @@ export function DeveloperPane({
                     disabled={installingPackages}
                     className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
-                    {installingPackages ? 'Installing...' : 'Install Packages'}
+                    {installingPackages ? 'Telepítés...' : 'Csomagok telepítése'}
                   </button>
                 </div>
 
@@ -2705,7 +2727,7 @@ export function DeveloperPane({
                 {pkgResult && (
                   <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
                     <p className={pkgResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
-                      Exit code: {pkgResult.exit_code}
+                      Kilépési kód: {pkgResult.exit_code}
                     </p>
                     {pkgResult.stdout && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
@@ -2727,7 +2749,7 @@ export function DeveloperPane({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-xs font-semibold">Any Nix Language &amp; Nixpkgs Package</p>
+                      <p className="text-xs font-semibold">Tetszőleges Nix nyelv és Nixpkgs csomag</p>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           nixInstalled
@@ -2735,18 +2757,18 @@ export function DeveloperPane({
                             : 'bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)]'
                         }`}
                       >
-                        {nixInstalled ? 'Nix active' : 'Auto-installs Nix'}
+                        {nixInstalled ? 'Nix aktív' : 'Nix automatikus telepítése'}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
-                      Install any language or tool from 100,000+ Nixpkgs packages immediately (e.g. ruby, bun, deno, elixir, ghc, jdk21, php, ffmpeg, postgresql).
+                      Telepíts azonnal bármilyen nyelvet vagy eszközt több mint 100 000 Nixpkgs csomagból (pl. ruby, bun, deno, elixir, ghc, jdk21, php, ffmpeg, postgresql).
                     </p>
                   </div>
                 </div>
 
                 {nixPackages.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--ide-text-muted)]">Nix profile:</span>
+                    <span className="text-[11px] text-[var(--ide-text-muted)]">Nix profil:</span>
                     {nixPackages.map((pkg) => (
                       <span
                         key={pkg}
@@ -2772,7 +2794,7 @@ export function DeveloperPane({
                           setNixInstallResult(res);
                         } catch (err) {
                           setNixInstallError(
-                            err instanceof Error ? err.message : `Failed to install ${attr}.`,
+                            err instanceof Error ? err.message : `Nem sikerült telepíteni: ${attr}.`,
                           );
                         } finally {
                           setInstallingNix(false);
@@ -2790,7 +2812,7 @@ export function DeveloperPane({
                     e.preventDefault();
                     const pkgs = splitPackageList(nixPkgInput);
                     if (pkgs.length === 0) {
-                      setNixInstallError('Enter one or more Nixpkgs package names.');
+                      setNixInstallError('Adj meg legalább egy Nixpkgs csomagnevet.');
                       return;
                     }
                     setInstallingNix(true);
@@ -2801,7 +2823,7 @@ export function DeveloperPane({
                       if (res.exit_code === 0) setNixPkgInput('');
                     } catch (err) {
                       setNixInstallError(
-                        err instanceof Error ? err.message : 'Nix install failed.',
+                        err instanceof Error ? err.message : 'A Nix telepítés sikertelen.',
                       );
                     } finally {
                       setInstallingNix(false);
@@ -2816,8 +2838,8 @@ export function DeveloperPane({
                       setNixPkgInput(e.target.value);
                       setNixInstallError('');
                     }}
-                    placeholder="Any nixpkgs attr: ruby jdk21 elixir sqlite ffmpeg..."
-                    aria-label="Nixpkgs package names"
+                    placeholder="Bármely nixpkgs csomag: ruby jdk21 elixir sqlite ffmpeg..."
+                    aria-label="Nixpkgs csomagnevek"
                     className="h-9 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
                   />
                   <button
@@ -2825,7 +2847,7 @@ export function DeveloperPane({
                     disabled={installingNix}
                     className="h-9 rounded-lg bg-[var(--ide-accent)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
-                    {installingNix ? 'Installing via Nix...' : 'Install via Nix'}
+                    {installingNix ? 'Telepítés Nix-szel...' : 'Telepítés Nix-szel'}
                   </button>
                 </form>
 
@@ -2841,11 +2863,11 @@ export function DeveloperPane({
                         const res = await onSearchNixPackages(q);
                         setNixSearchResults(res.results);
                         if (res.results.length === 0) {
-                          setNixSearchError(`No Nixpkgs matches found for "${q}".`);
+                          setNixSearchError(`Nincs Nixpkgs találat a következőre: "${q}".`);
                         }
                       } catch (err) {
                         setNixSearchError(
-                          err instanceof Error ? err.message : 'Nixpkgs search failed.',
+                          err instanceof Error ? err.message : 'A Nixpkgs keresés sikertelen.',
                         );
                       } finally {
                         setSearchingNix(false);
@@ -2860,8 +2882,8 @@ export function DeveloperPane({
                         setNixSearchQuery(e.target.value);
                         setNixSearchError('');
                       }}
-                      placeholder="Search Nixpkgs catalog (e.g. haskell, erlang, redis, neovim)..."
-                      aria-label="Search Nixpkgs catalog"
+                      placeholder="Keresés a Nixpkgs katalógusban (pl. haskell, erlang, redis, neovim)..."
+                      aria-label="Keresés a Nixpkgs katalógusban"
                       className="h-8 flex-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
                     />
                     <button
@@ -2869,7 +2891,7 @@ export function DeveloperPane({
                       disabled={searchingNix}
                       className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      {searchingNix ? 'Searching...' : 'Search Nixpkgs'}
+                      {searchingNix ? 'Keresés...' : 'Nixpkgs keresése'}
                     </button>
                   </form>
                 )}
@@ -2917,7 +2939,7 @@ export function DeveloperPane({
                               setNixInstallError(
                                 err instanceof Error
                                   ? err.message
-                                  : `Failed to install ${item.attr}.`,
+                                  : `Nem sikerült telepíteni: ${item.attr}.`,
                               );
                             } finally {
                               setInstallingNix(false);
@@ -2925,7 +2947,7 @@ export function DeveloperPane({
                           }}
                           className="h-7 shrink-0 rounded bg-[var(--ide-accent)] px-2.5 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
                         >
-                          Install
+                          Telepítés
                         </button>
                       </div>
                     ))}
@@ -2941,7 +2963,7 @@ export function DeveloperPane({
                 {nixInstallResult && (
                   <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
                     <p className={nixInstallResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
-                      Nix install · exit code: {nixInstallResult.exit_code}
+                      Nix telepítés · kilépési kód: {nixInstallResult.exit_code}
                     </p>
                     {nixInstallResult.stdout && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
@@ -2963,19 +2985,19 @@ export function DeveloperPane({
         {section === 'networking' && (
           <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold">Active Sandbox Ports</p>
+              <p className="text-xs font-semibold">Aktív sandbox portok</p>
               {onScanPorts && workspaceId && (
                 <button
                   type="button"
                   onClick={onScanPorts}
                   className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
-                  Scan open ports
+                  Nyitott portok keresése
                 </button>
               )}
             </div>
             <p className="font-mono text-xs text-[var(--ide-text-secondary)]">
-              Active preview port: {previewPort} (Mode: {forwardPorts})
+              Aktív előnézeti port: {previewPort} (Mód: {forwardPorts})
             </p>
             {openPorts.length > 0 ? (
               <div className="flex flex-wrap gap-2">
@@ -2990,13 +3012,13 @@ export function DeveloperPane({
                         : 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] hover:border-[var(--ide-accent)]'
                     }`}
                   >
-                    Open :{port} in Preview
+                    :{port} megnyitása az Előnézetben
                   </button>
                 ))}
               </div>
             ) : (
               <p className="text-xs text-[var(--ide-text-muted)]">
-                No listening TCP ports detected yet. Start a dev server (e.g. Vite on 5173 or Next.js on 3000) in Shell.
+                Még nincs észlelt figyelő TCP port. Indíts egy fejlesztői szervert (pl. Vite az 5173-as vagy Next.js a 3000-es porton) a Terminálban.
               </p>
             )}
             <button
@@ -3004,7 +3026,7 @@ export function DeveloperPane({
               onClick={() => onRunCommand('env')}
               className="mt-2 h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium cursor-pointer"
             >
-              Open Shell
+              Terminál megnyitása
             </button>
           </div>
         )}
@@ -3013,13 +3035,13 @@ export function DeveloperPane({
           <div className="space-y-4">
             <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold">Packager &amp; Runtime Files</p>
+                <p className="text-xs font-semibold">Csomagkezelő és futtatási fájlok</p>
                 <button
                   type="button"
                   onClick={() => setSection('dependencies')}
                   className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
-                  Open Dependencies &amp; Nixpkgs
+                  Függőségek és Nixpkgs megnyitása
                 </button>
               </div>
               {nixFiles.length > 0 ? (
@@ -3037,16 +3059,16 @@ export function DeveloperPane({
                 </div>
               ) : (
                 <p className="text-xs text-[var(--ide-text-muted)]">
-                  No Nix or container configuration files (flake.nix, replit.nix, Dockerfile) found.
+                  Nem található Nix vagy konténer konfigurációs fájl (flake.nix, replit.nix, Dockerfile).
                 </p>
               )}
             </div>
 
             {workspaceId && onInstallNixPackages && (
               <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
-                <p className="text-xs font-semibold">Quick Nixpkgs Install</p>
+                <p className="text-xs font-semibold">Gyors Nixpkgs telepítés</p>
                 <p className="text-[11px] text-[var(--ide-text-muted)]">
-                  Install any Nix language or package directly into your sandbox profile, or switch to Dependencies to search the full Nixpkgs catalog.
+                  Telepíts bármilyen Nix nyelvet vagy csomagot közvetlenül a sandbox profilodba, vagy válts a Függőségek fülre a teljes Nixpkgs katalógus kereséséhez.
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {NIX_LANGUAGE_PRESETS.slice(0, 10).map((attr) => (
@@ -3062,7 +3084,7 @@ export function DeveloperPane({
                           setNixInstallResult(res);
                         } catch (err) {
                           setNixInstallError(
-                            err instanceof Error ? err.message : `Failed to install ${attr}.`,
+                            err instanceof Error ? err.message : `Nem sikerült telepíteni: ${attr}.`,
                           );
                         } finally {
                           setInstallingNix(false);
@@ -3082,16 +3104,16 @@ export function DeveloperPane({
         {section === 'ssh' && (
           <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
             <div>
-              <p className="text-xs font-semibold">SSH Keys (Ed25519)</p>
+              <p className="text-xs font-semibold">SSH kulcsok (Ed25519)</p>
               <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
-                Generate cryptographic Ed25519 key pairs via Web Crypto and export your private key PEM.
+                Generálj kriptográfiai Ed25519 kulcspárokat Web Crypto használatával és töltsd le a privát PEM kulcsot.
               </p>
             </div>
 
             <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
               <div className="flex-1">
                 <label htmlFor="dev-ssh-label" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-                  Key label
+                  Kulcs megnevezése
                 </label>
                 <input
                   id="dev-ssh-label"
@@ -3108,7 +3130,7 @@ export function DeveloperPane({
                 onClick={() => void handleGenerateKey()}
                 className="h-9 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] disabled:opacity-60 cursor-pointer whitespace-nowrap"
               >
-                {isGenerating ? 'Generating...' : 'Generate key'}
+                {isGenerating ? 'Generálás...' : 'Kulcs generálása'}
               </button>
             </div>
 
@@ -3134,7 +3156,7 @@ export function DeveloperPane({
                         {k.label}
                       </span>
                       <span className="text-[11px] text-[var(--ide-text-muted)]">
-                        {new Date(k.createdAt).toLocaleDateString()}
+                        {new Date(k.createdAt).toLocaleDateString('hu-HU')}
                       </span>
                     </div>
                     <p className="truncate font-mono text-[11px] text-[var(--ide-text-secondary)]">
@@ -3144,25 +3166,25 @@ export function DeveloperPane({
                       <button
                         type="button"
                         onClick={() => void handleCopyPublicKey(k)}
-                        aria-label={isCopied ? `Copied public key ${k.label}` : `Copy public key ${k.label}`}
+                        aria-label={isCopied ? `Nyilvános kulcs másolva: ${k.label}` : `Nyilvános kulcs másolása: ${k.label}`}
                         className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                       >
-                        {isCopied ? 'Copied' : 'Copy public key'}
+                        {isCopied ? 'Másolva' : 'Nyilvános kulcs másolása'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDownloadPrivateKey(k)}
                         className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                       >
-                        Download private PEM
+                        Privát PEM letöltése
                       </button>
                       <button
                         type="button"
-                        aria-label={`Delete SSH key ${k.label}`}
+                        aria-label={`SSH kulcs törlése: ${k.label}`}
                         onClick={() => onDeleteSshKey(k.id)}
                         className="h-7 rounded-md border border-[var(--ide-border)] px-2.5 text-[11px] font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
                       >
-                        Delete
+                        Törlés
                       </button>
                     </div>
                   </div>
@@ -3171,7 +3193,7 @@ export function DeveloperPane({
 
               {sshKeys.length === 0 && (
                 <p className="rounded-lg border border-dashed border-[var(--ide-border)] p-3 text-center text-xs text-[var(--ide-text-muted)]">
-                  No SSH keys generated yet. Click Generate key to create a real Ed25519 key pair.
+                  Még nincsenek generált SSH kulcsok. Kattints a Kulcs generálása gombra egy Ed25519 kulcspár létrehozásához.
                 </p>
               )}
             </div>
@@ -3201,13 +3223,13 @@ export function ReadmePane({ readmeContent, onEditReadme }: ReadmePaneProps) {
           onClick={onEditReadme}
           className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
         >
-          {readmeContent === null ? 'Create README.md' : 'Edit in Code Editor'}
+          {readmeContent === null ? 'README.md létrehozása' : 'Szerkesztés kódszerkesztőben'}
         </button>
       </div>
 
       {readmeContent === null ? (
         <div className="rounded-xl border border-dashed border-[var(--ide-border)] p-6 text-center text-xs text-[var(--ide-text-muted)]">
-          No README.md file in this workspace yet.
+          Még nincs README.md fájl ebben a munkaterületben.
         </div>
       ) : (
       <article className="space-y-3 text-xs leading-relaxed text-[var(--ide-text-secondary)]">

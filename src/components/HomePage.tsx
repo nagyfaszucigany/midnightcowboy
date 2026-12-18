@@ -23,18 +23,30 @@ type TemplateFilter = 'all' | 'web' | 'python' | 'node' | 'blank';
 
 function formatRelativeTime(ts: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return 'just now';
+  if (diffSec < 60) return 'épp most';
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60) return `${mins} p. ezelőtt`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
+  if (hrs < 24) return `${hrs} ó. ezelőtt`;
   const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d ago`;
-  return new Date(ts).toLocaleDateString();
+  if (days < 30) return `${days} n. ezelőtt`;
+  return new Date(ts).toLocaleDateString('hu-HU');
 }
 
 function getTemplateLabel(template: AppTemplateId): string {
-  return APP_TEMPLATES.find((t) => t.id === template)?.label ?? 'Workspace';
+  return APP_TEMPLATES.find((t) => t.id === template)?.label ?? 'Munkaterület';
+}
+
+function localizeLegacyAppName(name: string): string {
+  if (name === 'Current Workspace' || name === 'Workspace Starter') return 'Jelenlegi munkaterület';
+  return name;
+}
+
+function localizeLegacyAppDescription(desc: string): string {
+  if (desc === 'Your active workspace project.' || desc === 'Active workspace project.') {
+    return 'Az aktív munkaterület-projekted.';
+  }
+  return desc;
 }
 
 function matchesFilter(app: WorkspaceAppRecord, filter: TemplateFilter): boolean {
@@ -103,7 +115,7 @@ export function HomePage({
     e.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setFormError('Enter a name for your new app.');
+      setFormError('Adj meg egy nevet az új alkalmazásnak.');
       nameInputRef.current?.focus();
       return;
     }
@@ -119,7 +131,7 @@ export function HomePage({
 
   const startRename = (app: WorkspaceAppRecord) => {
     setRenamingId(app.id);
-    setRenameValue(app.name);
+    setRenameValue(localizeLegacyAppName(app.name));
     setConfirmDeleteId(null);
   };
 
@@ -145,7 +157,7 @@ export function HomePage({
         </button>
 
         <nav
-          aria-label="Home sections"
+          aria-label="Főoldal szekciók"
           className="hidden md:flex items-center gap-6 text-sm font-medium text-[var(--ide-text-secondary)]"
         >
           <button
@@ -155,21 +167,21 @@ export function HomePage({
             }}
             className="hover:text-[var(--ide-text-primary)] hover:underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Current App
+            Jelenlegi app
           </button>
           <button
             type="button"
             onClick={focusCreateForm}
             className="hover:text-[var(--ide-text-primary)] hover:underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Create App
+            Új app létrehozása
           </button>
           <button
             type="button"
             onClick={() => appsSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
             className="hover:text-[var(--ide-text-primary)] hover:underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            All Apps
+            Összes app
           </button>
         </nav>
 
@@ -177,7 +189,7 @@ export function HomePage({
           <button
             type="button"
             onClick={onToggleTheme}
-            aria-label={`Switch to ${theme === 'Dark' ? 'Light' : 'Dark'} theme`}
+            aria-label={`Váltás ${theme === 'Dark' ? 'világos' : 'sötét'} témára`}
             className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
           >
             <SvgIcon d={theme === 'Dark' ? ICONS.sun : ICONS.moon} size={16} />
@@ -188,7 +200,7 @@ export function HomePage({
             className="flex h-10 items-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer"
           >
             <SvgIcon d={ICONS.plus} size={14} />
-            <span>New App</span>
+            <span>Új app</span>
           </button>
         </div>
       </header>
@@ -198,10 +210,10 @@ export function HomePage({
           <section className="space-y-6">
             <div className="space-y-2">
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--ide-text-primary)] [text-wrap:balance]">
-                Build, run, and manage your workspace apps
+                Alkalmazások készítése, futtatása és kezelése
               </h1>
               <p className="max-w-2xl text-sm text-[var(--ide-text-secondary)]">
-                Open your active workspace right where you left off, switch between existing projects, or spin up a fresh app from a starter template.
+                Lépj vissza az aktív munkaterületre pontosan ott, ahol abbahagytad, válts a projektjeid között, vagy indíts új alkalmazást sablonból.
               </p>
             </div>
 
@@ -210,27 +222,25 @@ export function HomePage({
                 <article className="flex flex-col justify-between gap-6 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-6 lg:col-span-5">
                   <div className="space-y-4">
                     <div className="flex items-center justify-between gap-3 text-xs text-[var(--ide-text-muted)]">
-                      <span>Current Workspace</span>
+                      <span>Jelenlegi munkaterület</span>
                       <span className="tabular-nums">
-                        Updated {formatRelativeTime(activeApp.updatedAt)}
+                        Frissítve: {formatRelativeTime(activeApp.updatedAt)}
                       </span>
                     </div>
 
                     <div className="space-y-1.5">
                       <h2 className="text-xl font-semibold tracking-tight text-[var(--ide-text-primary)] break-words">
-                        {activeApp.name}
+                        {localizeLegacyAppName(activeApp.name)}
                       </h2>
                       <p className="text-sm leading-relaxed text-[var(--ide-text-secondary)] line-clamp-3">
-                        {activeApp.description || 'Active workspace project.'}
+                        {localizeLegacyAppDescription(activeApp.description) || 'Az aktív munkaterület-projekted.'}
                       </p>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ide-text-muted)] tabular-nums">
                       <span>{getTemplateLabel(activeApp.template)}</span>
                       <span aria-hidden="true">·</span>
-                      <span>
-                        {activeApp.fileCount} {activeApp.fileCount === 1 ? 'file' : 'files'}
-                      </span>
+                      <span>{activeApp.fileCount} fájl</span>
                       {activeApp.languages.length > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -240,10 +250,10 @@ export function HomePage({
                       <span aria-hidden="true">·</span>
                       <span>
                         {activeApp.cloudWorkspaceId
-                          ? 'Cloud sandbox linked'
+                          ? 'Felhős sandbox csatlakoztatva'
                           : e2bConfigured
-                            ? 'Cloud sandbox ready'
-                            : 'Browser workspace'}
+                            ? 'Felhős sandbox kész'
+                            : 'Böngészős munkaterület'}
                       </span>
                     </div>
                   </div>
@@ -254,7 +264,7 @@ export function HomePage({
                       onClick={() => onOpenApp(activeApp.id)}
                       className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--ide-accent)] px-4 text-sm font-semibold text-white hover:bg-[var(--ide-accent-hover)] whitespace-nowrap cursor-pointer"
                     >
-                      <span>Open Current App</span>
+                      <span>Jelenlegi app megnyitása</span>
                       <SvgIcon d={ICONS.chevronRight} size={15} />
                     </button>
                   </div>
@@ -275,10 +285,10 @@ export function HomePage({
                         id="create-app-heading"
                         className="text-base font-semibold tracking-tight text-[var(--ide-text-primary)]"
                       >
-                        Create New App
+                        Új alkalmazás létrehozása
                       </h2>
                       <span className="text-xs text-[var(--ide-text-muted)]">
-                        {e2bConfigured ? 'E2B sandbox enabled' : 'Local + Agent ready'}
+                        {e2bConfigured ? 'E2B sandbox engedélyezve' : 'Helyi + Ügynök kész'}
                       </span>
                     </div>
 
@@ -288,7 +298,7 @@ export function HomePage({
                           htmlFor="new-app-name"
                           className="block text-xs font-medium text-[var(--ide-text-secondary)]"
                         >
-                          App name
+                          Alkalmazás neve
                         </label>
                         <input
                           ref={nameInputRef}
@@ -299,7 +309,7 @@ export function HomePage({
                             setName(e.target.value);
                             if (formError) setFormError('');
                           }}
-                          placeholder="e.g. Analytics Dashboard"
+                          placeholder="pl. Analitikai vezérlőpult"
                           maxLength={60}
                           className="h-10 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-sm text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
                         />
@@ -310,14 +320,14 @@ export function HomePage({
                           htmlFor="new-app-desc"
                           className="block text-xs font-medium text-[var(--ide-text-secondary)]"
                         >
-                          Description (optional)
+                          Leírás (opcionális)
                         </label>
                         <input
                           id="new-app-desc"
                           type="text"
                           value={description}
                           onChange={(e) => setDescription(e.target.value)}
-                          placeholder="Short summary of what this app does"
+                          placeholder="Rövid összefoglaló az alkalmazás céljáról"
                           maxLength={140}
                           className="h-10 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-sm text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
                         />
@@ -326,7 +336,7 @@ export function HomePage({
 
                     <div className="space-y-1.5">
                       <span className="block text-xs font-medium text-[var(--ide-text-secondary)]">
-                        Starter template
+                        Kezdő sablon
                       </span>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
                         {APP_TEMPLATES.map((tpl) => {
@@ -371,7 +381,7 @@ export function HomePage({
                       className="flex h-10 items-center gap-2 rounded-lg bg-[var(--ide-text-primary)] px-4 text-xs font-semibold text-[var(--ide-bg-primary)] hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <SvgIcon d={ICONS.plus} size={14} />
-                      <span>Create &amp; Open</span>
+                      <span>Létrehozás és megnyitás</span>
                     </button>
                   </div>
                 </form>
@@ -386,7 +396,7 @@ export function HomePage({
                   id="apps-list-heading"
                   className="text-lg font-semibold tracking-tight text-[var(--ide-text-primary)]"
                 >
-                  Your Apps
+                  Alkalmazásaid
                 </h2>
                 <span className="font-mono text-xs text-[var(--ide-text-muted)] tabular-nums">
                   {apps.length}
@@ -404,24 +414,24 @@ export function HomePage({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter apps..."
-                    aria-label="Filter apps"
+                    placeholder="Appok szűrése..."
+                    aria-label="Appok szűrése"
                     className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] pl-8 pr-3 text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
                   />
                 </div>
 
                 <div
                   role="group"
-                  aria-label="Filter apps by runtime"
+                  aria-label="Appok szűrése környezet szerint"
                   className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5"
                 >
                   {(
                     [
-                      ['all', 'All'],
+                      ['all', 'Mind'],
                       ['web', 'Web'],
                       ['python', 'Python'],
                       ['node', 'Node'],
-                      ['blank', 'Blank'],
+                      ['blank', 'Üres'],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -444,10 +454,10 @@ export function HomePage({
             {sortedApps.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-6 py-12 text-center">
                 <p className="text-sm font-medium text-[var(--ide-text-primary)]">
-                  No apps match your current filter.
+                  Nincs a szűrésnek megfelelő alkalmazás.
                 </p>
                 <p className="text-xs text-[var(--ide-text-muted)]">
-                  Clear the search filter or create a new app above.
+                  Töröld a keresési szűrőt, vagy hozz létre egy új alkalmazást fent.
                 </p>
                 <button
                   type="button"
@@ -457,7 +467,7 @@ export function HomePage({
                   }}
                   className="h-9 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-4 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                 >
-                  Reset filter
+                  Szűrő visszaállítása
                 </button>
               </div>
             ) : (
@@ -496,25 +506,25 @@ export function HomePage({
                                     setRenamingId(null);
                                   }
                                 }}
-                                aria-label="New app name"
+                                aria-label="Új alkalmazásnév"
                                 className="h-8 min-w-0 flex-1 rounded-md border border-[var(--ide-accent)] bg-[var(--ide-bg-primary)] px-2 text-sm font-semibold text-[var(--ide-text-primary)]"
                               />
                               <button
                                 type="submit"
                                 className="h-8 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-semibold text-white cursor-pointer"
                               >
-                                Save
+                                Mentés
                               </button>
                             </form>
                           ) : (
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
                                 <h3 className="truncate text-base font-semibold text-[var(--ide-text-primary)]">
-                                  {app.name}
+                                  {localizeLegacyAppName(app.name)}
                                 </h3>
                                 {isCurrent && (
                                   <span className="text-[11px] font-semibold text-[var(--ide-accent)] whitespace-nowrap shrink-0">
-                                    Active
+                                    Aktív
                                   </span>
                                 )}
                               </div>
@@ -523,15 +533,13 @@ export function HomePage({
                         </div>
 
                         <p className="line-clamp-2 text-xs leading-relaxed text-[var(--ide-text-secondary)]">
-                          {app.description || 'Workspace project.'}
+                          {localizeLegacyAppDescription(app.description) || 'Munkaterület-projekt.'}
                         </p>
 
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--ide-text-muted)] tabular-nums">
                           <span>{getTemplateLabel(app.template)}</span>
                           <span aria-hidden="true">·</span>
-                          <span>
-                            {app.fileCount} {app.fileCount === 1 ? 'file' : 'files'}
-                          </span>
+                          <span>{app.fileCount} fájl</span>
                           {app.languages.length > 0 && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -547,7 +555,7 @@ export function HomePage({
                         {isConfirmingDelete ? (
                           <div className="flex w-full items-center justify-between gap-2">
                             <span className="text-xs font-medium text-[var(--ide-red)]">
-                              Delete this app?
+                              Törlöd ezt az appot?
                             </span>
                             <div className="flex items-center gap-1.5">
                               <button
@@ -555,7 +563,7 @@ export function HomePage({
                                 onClick={() => setConfirmDeleteId(null)}
                                 className="h-8 rounded-md border border-[var(--ide-border)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                               >
-                                Cancel
+                                Mégse
                               </button>
                               <button
                                 type="button"
@@ -565,7 +573,7 @@ export function HomePage({
                                 }}
                                 className="h-8 rounded-md bg-[var(--ide-red)] px-2.5 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
                               >
-                                Delete
+                                Törlés
                               </button>
                             </div>
                           </div>
@@ -580,14 +588,14 @@ export function HomePage({
                                   : 'border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)]'
                               }`}
                             >
-                              <span>{isCurrent ? 'Continue' : 'Open'}</span>
+                              <span>{isCurrent ? 'Folytatás' : 'Megnyitás'}</span>
                               <SvgIcon d={ICONS.chevronRight} size={13} />
                             </button>
 
                             <button
                               type="button"
                               onClick={() => startRename(app)}
-                              aria-label={`Rename ${app.name}`}
+                              aria-label={`${localizeLegacyAppName(app.name)} átnevezése`}
                               className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
                             >
                               <SvgIcon d={ICONS.pencil} size={14} />
@@ -600,7 +608,7 @@ export function HomePage({
                                   setRenamingId(null);
                                   setConfirmDeleteId(app.id);
                                 }}
-                                aria-label={`Delete ${app.name}`}
+                                aria-label={`${localizeLegacyAppName(app.name)} törlése`}
                                 className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer shrink-0"
                               >
                                 <SvgIcon d={ICONS.trash} size={14} />

@@ -127,7 +127,7 @@ export function PtyTerminal({
         document.execCommand('copy');
         document.body.removeChild(helper);
       }
-      setCopiedNotice('Copied');
+      setCopiedNotice('Másolva');
       window.setTimeout(() => setCopiedNotice(''), 1200);
     } catch {
       setCopiedNotice('');
@@ -425,20 +425,20 @@ export function PtyTerminal({
         <button
           type="button"
           onClick={() => void handleCopySelection()}
-          aria-label="Copy terminal selection"
+          aria-label="Kijelölés másolása a terminálból"
           className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
         >
           <SvgIcon d={ICONS.clipboard} size={13} />
-          <span>Copy</span>
+          <span>Másolás</span>
         </button>
         <button
           type="button"
           onClick={() => void pasteFromClipboard()}
-          aria-label="Paste into terminal"
+          aria-label="Beillesztés a terminálba"
           className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
         >
           <SvgIcon d={ICONS.clipboard} size={13} />
-          <span>Paste</span>
+          <span>Beillesztés</span>
         </button>
       </div>
     </div>
