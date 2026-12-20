@@ -1,3 +1,12 @@
+import type {
+  GitBranchesResponse,
+  GitCommitEntry,
+  GitStashEntry,
+  GitStatusResponse,
+  PersistedEditorState,
+  PersistedPackageManifest,
+} from '../types/workspace';
+
 export interface WorkspaceConfigResponse {
   configured: boolean;
   template: string;
@@ -13,6 +22,8 @@ export interface WorkspaceSessionResponse {
   template_id?: string;
   restored?: boolean;
   default_runtime?: string;
+  editor_state?: PersistedEditorState;
+  packages?: PersistedPackageManifest;
 }
 
 export interface WorkspaceFileEntry {
@@ -137,6 +148,8 @@ export async function fetchWorkspaceConfig(): Promise<WorkspaceConfigResponse> {
 export async function createOrConnectWorkspace(params?: {
   workspace_id?: string;
   template?: string;
+  app_id?: string;
+  label?: string;
 }): Promise<WorkspaceSessionResponse> {
   const res = await fetch('/api/workspaces', {
     method: 'POST',
@@ -144,6 +157,132 @@ export async function createOrConnectWorkspace(params?: {
     body: JSON.stringify(params ?? {}),
   });
   return parseJsonResponse<WorkspaceSessionResponse>(res);
+}
+
+export interface PersistedSessionSummary {
+  workspace_id: string;
+  sandbox_id: string;
+  template_id: string;
+  status: string;
+  app_id: string | null;
+  label: string | null;
+  created_at: number;
+  last_opened_at: number;
+  has_editor_state: boolean;
+  package_counts: {
+    pip: number;
+    uv: number;
+    npm: number;
+    cargo: number;
+    go: number;
+    nix: number;
+    pythonVersions: number;
+    runtimes: number;
+    updatedAt: number;
+  } | null;
+}
+
+export async function fetchWorkspaceSessions(): Promise<{
+  sessions: PersistedSessionSummary[];
+}> {
+  const res = await fetch('/api/workspaces/sessions');
+  return parseJsonResponse(res);
+}
+
+export async function findWorkspaceSessionByApp(appId: string): Promise<{
+  found: boolean;
+  session: {
+    workspace_id: string;
+    sandbox_id: string;
+    template_id: string;
+    status: string;
+    app_id: string | null;
+    label: string | null;
+    created_at: number;
+    last_opened_at: number;
+    editor_state: PersistedEditorState | null;
+    packages: PersistedPackageManifest | null;
+  } | null;
+}> {
+  const res = await fetch(
+    `/api/workspaces/by-app/${encodeURIComponent(appId)}`,
+  );
+  return parseJsonResponse(res);
+}
+
+export async function fetchWorkspaceEditorState(workspaceId: string): Promise<{
+  workspace_id: string;
+  app_id: string | null;
+  label: string | null;
+  last_opened_at: number;
+  editor_state: PersistedEditorState | null;
+  packages: PersistedPackageManifest | null;
+}> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/state`,
+  );
+  return parseJsonResponse(res);
+}
+
+export async function saveWorkspaceEditorState(
+  workspaceId: string,
+  payload: {
+    app_id?: string;
+    label?: string;
+    editor_state?: PersistedEditorState;
+  },
+  opts?: { keepalive?: boolean },
+): Promise<{ ok: boolean; editor_state: PersistedEditorState | null }> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/state`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: opts?.keepalive,
+    },
+  );
+  return parseJsonResponse(res);
+}
+
+export async function getPackageSnapshot(workspaceId: string): Promise<{
+  manifest: PersistedPackageManifest;
+  totalCount: number;
+}> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/packages/snapshot`,
+  );
+  return parseJsonResponse(res);
+}
+
+export async function createPackageSnapshot(workspaceId: string): Promise<{
+  manifest: PersistedPackageManifest;
+  totalCount: number;
+}> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/packages/snapshot`,
+    { method: 'POST' },
+  );
+  return parseJsonResponse(res);
+}
+
+export async function restorePackageSnapshot(
+  workspaceId: string,
+  manifest?: PersistedPackageManifest,
+): Promise<{
+  restored: Record<string, number>;
+  errors: string[];
+  manifest: PersistedPackageManifest;
+}> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/packages/restore`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(manifest ? { manifest } : {}),
+    },
+  );
+  return parseJsonResponse(res);
 }
 
 export async function fetchWorkspaceStatus(
@@ -547,4 +686,268 @@ export function buildWorkspaceWsUrl(
 ): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/ws/workspaces/${encodeURIComponent(workspaceId)}/${channel}`;
+}
+
+function gitBase(workspaceId: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/git`;
+}
+
+export async function fetchGitStatus(
+  workspaceId: string,
+): Promise<GitStatusResponse> {
+  const res = await fetch(`${gitBase(workspaceId)}/status`);
+  return parseJsonResponse(res);
+}
+
+export async function gitInit(
+  workspaceId: string,
+  defaultBranch = 'main',
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultBranch }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitClone(
+  workspaceId: string,
+  params: { url: string; branch?: string; token?: string },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/clone`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitSaveConfig(
+  workspaceId: string,
+  params: { userName?: string; userEmail?: string },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitStage(
+  workspaceId: string,
+  params: { paths?: string[]; all?: boolean },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/stage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitUnstage(
+  workspaceId: string,
+  params: { paths?: string[]; all?: boolean },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/unstage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitDiscard(
+  workspaceId: string,
+  params: { paths: string[]; untracked?: boolean },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/discard`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitCommit(
+  workspaceId: string,
+  params: { message: string; amend?: boolean },
+): Promise<{ ok: boolean; output: string; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/commit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function fetchGitDiff(
+  workspaceId: string,
+  params: { path?: string; staged?: boolean; commit?: string },
+): Promise<{ diff: string; truncated: boolean }> {
+  const qs = new URLSearchParams();
+  if (params.path) qs.set('path', params.path);
+  if (params.staged) qs.set('staged', 'true');
+  if (params.commit) qs.set('commit', params.commit);
+  const res = await fetch(`${gitBase(workspaceId)}/diff?${qs.toString()}`);
+  return parseJsonResponse(res);
+}
+
+export async function fetchGitLog(
+  workspaceId: string,
+  limit = 40,
+): Promise<{ commits: GitCommitEntry[] }> {
+  const res = await fetch(`${gitBase(workspaceId)}/log?limit=${limit}`);
+  return parseJsonResponse(res);
+}
+
+export async function fetchGitBranches(
+  workspaceId: string,
+): Promise<GitBranchesResponse> {
+  const res = await fetch(`${gitBase(workspaceId)}/branches`);
+  return parseJsonResponse(res);
+}
+
+export async function gitCreateBranch(
+  workspaceId: string,
+  name: string,
+  checkout = true,
+): Promise<{
+  ok: boolean;
+  status: GitStatusResponse;
+  branches: GitBranchesResponse;
+}> {
+  const res = await fetch(`${gitBase(workspaceId)}/branches`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, checkout }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitDeleteBranch(
+  workspaceId: string,
+  name: string,
+  force = false,
+): Promise<{
+  ok: boolean;
+  status: GitStatusResponse;
+  branches: GitBranchesResponse;
+}> {
+  const qs = new URLSearchParams({ name, force: force ? 'true' : 'false' });
+  const res = await fetch(`${gitBase(workspaceId)}/branches?${qs.toString()}`, {
+    method: 'DELETE',
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitCheckout(
+  workspaceId: string,
+  target: string,
+): Promise<{
+  ok: boolean;
+  status: GitStatusResponse;
+  branches: GitBranchesResponse;
+}> {
+  const res = await fetch(`${gitBase(workspaceId)}/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitMerge(
+  workspaceId: string,
+  branch: string,
+): Promise<{ ok: boolean; output: string; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/merge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ branch }),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitManageRemote(
+  workspaceId: string,
+  params: { action: 'add' | 'set-url' | 'remove'; name: string; url?: string },
+): Promise<{ ok: boolean; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/remote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitFetch(
+  workspaceId: string,
+  params?: { prune?: boolean; token?: string },
+): Promise<{
+  ok: boolean;
+  output: string;
+  status: GitStatusResponse;
+  branches: GitBranchesResponse;
+}> {
+  const res = await fetch(`${gitBase(workspaceId)}/fetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params ?? {}),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitPull(
+  workspaceId: string,
+  params?: { remote?: string; branch?: string; token?: string },
+): Promise<{ ok: boolean; output: string; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/pull`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params ?? {}),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function gitPush(
+  workspaceId: string,
+  params?: {
+    remote?: string;
+    branch?: string;
+    setUpstream?: boolean;
+    token?: string;
+  },
+): Promise<{ ok: boolean; output: string; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params ?? {}),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function fetchGitStashes(
+  workspaceId: string,
+): Promise<{ stashes: GitStashEntry[] }> {
+  const res = await fetch(`${gitBase(workspaceId)}/stash`);
+  return parseJsonResponse(res);
+}
+
+export async function gitStashAction(
+  workspaceId: string,
+  params: {
+    action: 'push' | 'pop' | 'apply' | 'drop';
+    message?: string;
+    index?: number;
+  },
+): Promise<{ ok: boolean; output: string; status: GitStatusResponse }> {
+  const res = await fetch(`${gitBase(workspaceId)}/stash`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonResponse(res);
 }

@@ -25,6 +25,44 @@ import type {
   WorkflowItem,
   WorkspaceFile,
 } from '../../types/workspace';
+import {
+  CopyIcon,
+  ExternalLinkIcon,
+  PictureInPicture2Icon,
+  PlayIcon,
+  RefreshCwIcon,
+  SquareIcon,
+} from 'lucide-react';
+import {
+  EnvironmentVariable,
+  EnvironmentVariableCopyButton,
+  EnvironmentVariableGroup,
+  EnvironmentVariableName,
+  EnvironmentVariableValue,
+  EnvironmentVariables,
+  EnvironmentVariablesContent,
+  EnvironmentVariablesHeader,
+  EnvironmentVariablesTitle,
+  EnvironmentVariablesToggle,
+} from '@/components/ai-elements/environment-variables';
+import {
+  Terminal,
+  TerminalActions,
+  TerminalClearButton,
+  TerminalContent,
+  TerminalCopyButton,
+  TerminalHeader,
+  TerminalTitle,
+} from '@/components/ai-elements/terminal';
+import {
+  WebPreview,
+  WebPreviewBody,
+  WebPreviewConsole,
+  WebPreviewNavigation,
+  WebPreviewNavigationButton,
+  WebPreviewUrl,
+} from '@/components/ai-elements/web-preview';
+import { Badge } from '@/components/ui/badge';
 import { ICONS, NixFlakeIcon, SvgIcon } from '../Icons';
 import { PtyTerminal } from '../PtyTerminal';
 import { Toggle } from '../Toggle';
@@ -49,7 +87,16 @@ interface PreviewPaneProps {
   onRefreshPreview: () => void;
   onTogglePip: () => void;
   onOpenEditor: (fileName: string) => void;
+  onOpenShell?: () => void;
 }
+
+interface PreviewConsoleEntry {
+  level: 'log' | 'warn' | 'error';
+  message: string;
+  timestamp: Date;
+}
+
+const MAX_PREVIEW_CONSOLE_LOGS = 150;
 
 export function PreviewPane({
   files,
@@ -70,13 +117,40 @@ export function PreviewPane({
   onRefreshPreview,
   onTogglePip,
   onOpenEditor,
+  onOpenShell,
 }: PreviewPaneProps) {
   const [portInput, setPortInput] = useState(String(previewPort));
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [consoleLogs, setConsoleLogs] = useState<PreviewConsoleEntry[]>([]);
+  const [forceLoadPort, setForceLoadPort] = useState<number | null>(null);
 
   useEffect(() => {
     setPortInput(String(previewPort));
   }, [previewPort]);
+
+  useEffect(() => {
+    setConsoleLogs([]);
+  }, [previewRevision, isRunning, previewSourceMode, previewPort]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | { source?: string; level?: string; text?: string }
+        | null
+        | undefined;
+      if (!data || data.source !== 'workspace-preview') return;
+      const rawLevel = data.level;
+      const level: 'log' | 'warn' | 'error' =
+        rawLevel === 'error' ? 'error' : rawLevel === 'warn' ? 'warn' : 'log';
+      const message = typeof data.text === 'string' ? data.text : String(data.text ?? '');
+      setConsoleLogs((prev) =>
+        [...prev, { level, message, timestamp: new Date() }].slice(-MAX_PREVIEW_CONSOLE_LOGS),
+      );
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [isRunning]);
 
   const useLiveRemote = Boolean(
     workspaceId && previewSourceMode === 'live' && (proxyUrl || liveUrl),
@@ -94,6 +168,10 @@ export function PreviewPane({
     const merged = new Set<number>([...openPorts, 3000, 5173, 8000]);
     return Array.from(merged).sort((a, b) => a - b);
   }, [openPorts]);
+
+  const displayUrl = useLiveRemote
+    ? proxyUrl || liveUrl || `http://localhost:${previewPort}`
+    : 'preview://index.html';
 
   const handlePortSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,103 +195,114 @@ export function PreviewPane({
   };
 
   return (
-    <div className="flex h-full w-full flex-col bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ide-border)] px-3 py-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <SvgIcon d={ICONS.monitor} size={16} className="text-[var(--ide-text-muted)] shrink-0" />
-          <span className="truncate text-xs font-medium text-[var(--ide-text-secondary)] font-mono">
-            {useLiveRemote
-              ? `Élő · :${previewPort}`
-              : 'Előnézet · index.html'}
-          </span>
-          {workspaceId && onChangePreviewMode && (
-            <div
-              role="group"
-              aria-label="Előnézet forrásmód"
-              className="flex items-center gap-0.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5"
+    <WebPreview
+      defaultUrl={displayUrl}
+      className="h-full w-full rounded-none border-0 bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]"
+    >
+      <WebPreviewNavigation className="flex-wrap gap-1.5 border-b border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 py-2 shrink-0">
+        {workspaceId && onChangePreviewMode && (
+          <div
+            role="group"
+            aria-label="Előnézet forrásmód"
+            className="flex items-center gap-0.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              aria-pressed={previewSourceMode === 'live'}
+              onClick={() => onChangePreviewMode('live')}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                previewSourceMode === 'live'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
             >
-              <button
-                type="button"
-                aria-pressed={previewSourceMode === 'live'}
-                onClick={() => onChangePreviewMode('live')}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                  previewSourceMode === 'live'
-                    ? 'bg-[var(--ide-accent)] text-white'
-                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
-                }`}
-              >
-                Élő port
-              </button>
-              <button
-                type="button"
-                aria-pressed={previewSourceMode === 'static'}
-                onClick={() => onChangePreviewMode('static')}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                  previewSourceMode === 'static'
-                    ? 'bg-[var(--ide-accent)] text-white'
-                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
-                }`}
-              >
-                Statikus HTML
-              </button>
-            </div>
-          )}
-        </div>
+              Élő port
+            </button>
+            <button
+              type="button"
+              aria-pressed={previewSourceMode === 'static'}
+              onClick={() => onChangePreviewMode('static')}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                previewSourceMode === 'static'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
+            >
+              Statikus HTML
+            </button>
+          </div>
+        )}
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <WebPreviewUrl
+          readOnly
+          value={useLiveRemote ? liveUrl || displayUrl : 'Előnézet · index.html'}
+          aria-label="Előnézeti cím"
+          className="h-8 min-w-[120px] flex-1 border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] font-mono text-xs text-[var(--ide-text-secondary)]"
+        />
+
+        <div className="flex items-center gap-1 shrink-0">
+          <WebPreviewNavigationButton
+            tooltip="Előnézet újratöltése"
+            aria-label="Előnézet újratöltése"
+            onClick={onRefreshPreview}
+          >
+            <RefreshCwIcon className="size-3.5" />
+          </WebPreviewNavigationButton>
+
           {useLiveRemote && liveUrl && (
             <>
-              <button
-                type="button"
+              <WebPreviewNavigationButton
+                tooltip={copiedUrl ? 'Másolva!' : 'URL másolása'}
+                aria-label="URL másolása"
                 onClick={() => void handleCopyUrl()}
-                className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
               >
-                {copiedUrl ? 'Másolva' : 'URL másolása'}
-              </button>
+                <CopyIcon className={`size-3.5 ${copiedUrl ? 'text-[var(--ide-green)]' : ''}`} />
+              </WebPreviewNavigationButton>
               <a
                 href={liveUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] whitespace-nowrap"
+                title="Megnyitás új lapon"
+                aria-label="Megnyitás új lapon"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
               >
-                Megnyitás
+                <ExternalLinkIcon className="size-3.5" />
               </a>
             </>
           )}
-          <button
-            type="button"
-            onClick={onRefreshPreview}
-            aria-label="Előnézet újratöltése"
-            className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
-          >
-            Újratöltés
-          </button>
-          <button
-            type="button"
-            onClick={onTogglePip}
+
+          <WebPreviewNavigationButton
+            tooltip={pipActive ? 'PiP bezárása' : 'Lebegő előnézet (PiP)'}
+            aria-label="Lebegő előnézet (PiP)"
             aria-pressed={pipActive}
-            className={`flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
+            onClick={onTogglePip}
+            className={
               pipActive
-                ? 'border-[var(--ide-accent)] bg-[var(--ide-surface-active)] text-[var(--ide-accent)]'
-                : 'border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)]'
-            }`}
+                ? 'h-8 w-8 p-0 bg-[var(--ide-surface-active)] text-[var(--ide-accent)]'
+                : 'h-8 w-8 p-0 hover:text-foreground'
+            }
           >
-            PiP
-          </button>
+            <PictureInPicture2Icon className="size-3.5" />
+          </WebPreviewNavigationButton>
+
           <button
             type="button"
             onClick={onToggleRun}
-            className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
+            className={`ml-0.5 flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
               isRunning
                 ? 'bg-[var(--ide-red)] hover:opacity-90'
                 : 'bg-[var(--ide-green)] hover:opacity-90'
             }`}
           >
-            <SvgIcon d={isRunning ? ICONS.stopSquare : ICONS.playSmall} size={12} />
+            {isRunning ? (
+              <SquareIcon className="size-3 fill-current" />
+            ) : (
+              <PlayIcon className="size-3 fill-current" />
+            )}
             <span>{isRunning ? 'Leállítás' : 'Futtatás'}</span>
           </button>
         </div>
-      </div>
+      </WebPreviewNavigation>
 
       {workspaceId && previewSourceMode === 'live' && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ide-border-subtle)] bg-[var(--ide-bg-secondary)] px-3 py-1.5 shrink-0">
@@ -263,11 +352,6 @@ export function PreviewPane({
           </form>
 
           <div className="flex items-center gap-2 min-w-0">
-            {liveUrl && (
-              <span className="hidden md:inline truncate max-w-xs font-mono text-[11px] text-[var(--ide-text-muted)]">
-                {liveUrl}
-              </span>
-            )}
             {onScanPorts && (
               <button
                 type="button"
@@ -295,25 +379,62 @@ export function PreviewPane({
             </p>
           </div>
         ) : useLiveRemote ? (
-          <div className="flex-1 min-h-0 bg-white">
-            <iframe
+          openPorts.length === 0 && forceLoadPort !== previewPort ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
+                <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-text-muted)]" />
+              </div>
+              <h3 className="text-sm font-semibold text-[var(--ide-text-primary)]">
+                Nem fut webszerver a(z) {previewPort} porton
+              </h3>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-[var(--ide-text-muted)]">
+                Ha konzolos/Python szkriptet futtatsz, a kimenetet a Konzol fülön látod. Ha webszervert indítottál, várj pár másodpercet vagy keresd újra a portokat.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {onScanPorts && (
+                  <button
+                    type="button"
+                    onClick={onScanPorts}
+                    className="flex h-8 items-center rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
+                  >
+                    Portok keresése
+                  </button>
+                )}
+                {onOpenShell && (
+                  <button
+                    type="button"
+                    onClick={onOpenShell}
+                    className="flex h-8 items-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+                  >
+                    Konzol megnyitása
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setForceLoadPort(previewPort)}
+                  className="flex h-8 items-center rounded-lg border border-[var(--ide-border)] bg-transparent px-3 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+                >
+                  Betöltés mégis
+                </button>
+              </div>
+            </div>
+          ) : (
+            <WebPreviewBody
               key={`${previewRevision}-${previewPort}-${proxyUrl ?? liveUrl ?? ''}`}
               title="Élő sandbox alkalmazás előnézet"
               src={proxyUrl || liveUrl || undefined}
               allow="clipboard-read; clipboard-write"
-              className="h-full w-full border-0"
+              className="border-0 bg-white"
             />
-          </div>
+          )
         ) : (
-          <div className="flex-1 min-h-0 bg-white">
-            <iframe
-              key={previewRevision}
-              title="Élő alkalmazás előnézet"
-              sandbox="allow-scripts allow-forms allow-modals allow-same-origin"
-              srcDoc={bundledHtml}
-              className="h-full w-full border-0"
-            />
-          </div>
+          <WebPreviewBody
+            key={previewRevision}
+            title="Élő alkalmazás előnézet"
+            sandbox="allow-scripts allow-forms allow-modals allow-same-origin"
+            srcDoc={bundledHtml}
+            className="border-0 bg-white"
+          />
         )
       ) : (
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -334,7 +455,7 @@ export function PreviewPane({
               onClick={onToggleRun}
               className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-4 text-xs font-semibold text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
             >
-              <SvgIcon d={ICONS.playSmall} size={12} />
+              <PlayIcon className="size-3 fill-current" />
               <span>Előnézet futtatása</span>
             </button>
             <button
@@ -347,7 +468,14 @@ export function PreviewPane({
           </div>
         </div>
       )}
-    </div>
+
+      <WebPreviewConsole
+        title="Konzol"
+        emptyMessage="Nincs konzolkimenet"
+        logs={consoleLogs}
+        className="border-t border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-primary)] shrink-0"
+      />
+    </WebPreview>
   );
 }
 
@@ -363,28 +491,12 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
   const [valInput, setValInput] = useState('');
   const [isConfig, setIsConfig] = useState(false);
   const [error, setError] = useState('');
-  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showAllValues, setShowAllValues] = useState(false);
   const [copyAnnouncement, setCopyAnnouncement] = useState('');
   const [copyError, setCopyError] = useState('');
 
   const keyInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    const activeIds = new Set(secrets.map((s) => s.id));
-    setRevealedIds((prev) => {
-      const prevKeys = Object.keys(prev);
-      if (prevKeys.every((id) => activeIds.has(id))) return prev;
-      const next: Record<string, boolean> = {};
-      for (const id of prevKeys) {
-        if (activeIds.has(id) && prev[id]) {
-          next[id] = true;
-        }
-      }
-      return next;
-    });
-  }, [secrets]);
 
   useEffect(() => {
     return () => {
@@ -393,6 +505,21 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
       }
     };
   }, []);
+
+  const announceCopy = (message: string, isError = false) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopyError(isError ? message : '');
+    setCopyAnnouncement(message);
+    if (!isError) {
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyAnnouncement('');
+        copyTimerRef.current = null;
+      }, 1500);
+    }
+  };
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -406,38 +533,6 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
     setKeyInput('');
     setValInput('');
     setError('');
-  };
-
-  const handleCopy = async (item: SecretEntry) => {
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    setCopyError('');
-
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      setCopiedId(null);
-      const msg = `Nem sikerült másolni (${item.key}): a vágólap nem érhető el.`;
-      setCopyError(msg);
-      setCopyAnnouncement(msg);
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(item.value);
-      setCopiedId(item.id);
-      setCopyAnnouncement(`${item.key} másolva a vágólapra.`);
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedId(null);
-        setCopyAnnouncement('');
-        copyTimerRef.current = null;
-      }, 1500);
-    } catch {
-      setCopiedId(null);
-      const msg = `Nem sikerült másolni (${item.key}): a vágólap-hozzáférés megtagadva.`;
-      setCopyError(msg);
-      setCopyAnnouncement(msg);
-    }
   };
 
   return (
@@ -553,84 +648,80 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
         </p>
       )}
 
-      <div className="space-y-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
-          Tárolt változók ({secrets.length})
-        </h3>
-        {secrets.map((item) => {
-          const isRevealed = item.isConfig || !!revealedIds[item.id];
-          const isCopied = copiedId === item.id;
-          return (
-            <div
-              key={item.id}
-              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-2.5"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="truncate font-mono text-xs font-semibold text-[var(--ide-text-primary)]">
-                    {item.key}
-                  </span>
-                  <span className="text-[11px] text-[var(--ide-text-muted)]">
-                    · {item.isConfig ? 'Konfig' : 'Titok'}
-                  </span>
-                </div>
-                <p className="mt-0.5 truncate font-mono text-xs text-[var(--ide-text-secondary)]">
-                  {isRevealed ? (
-                    item.value === '' ? (
+      {secrets.length > 0 ? (
+        <EnvironmentVariables
+          showValues={showAllValues}
+          onShowValuesChange={setShowAllValues}
+          className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]"
+        >
+          <EnvironmentVariablesHeader className="border-[var(--ide-border)] px-3.5 py-2.5">
+            <EnvironmentVariablesTitle className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+              Tárolt változók ({secrets.length})
+            </EnvironmentVariablesTitle>
+            <EnvironmentVariablesToggle aria-label="Titkos értékek megjelenítése vagy elrejtése" />
+          </EnvironmentVariablesHeader>
+          <EnvironmentVariablesContent className="divide-[var(--ide-border-subtle)]">
+            {secrets.map((item) => (
+              <EnvironmentVariable
+                key={item.id}
+                name={item.key}
+                value={item.value}
+                className="flex-wrap gap-2 px-3.5 py-2.5"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <EnvironmentVariableGroup className="min-w-0">
+                    <EnvironmentVariableName className="truncate text-xs font-semibold text-[var(--ide-text-primary)]" />
+                    <Badge
+                      variant="secondary"
+                      className="shrink-0 px-1.5 py-0 text-[10px] font-medium"
+                    >
+                      {item.isConfig ? 'Konfig' : 'Titok'}
+                    </Badge>
+                  </EnvironmentVariableGroup>
+                  <EnvironmentVariableValue className="block truncate text-xs text-[var(--ide-text-secondary)]">
+                    {item.isConfig ? (
+                      item.value === '' ? (
+                        <span className="italic text-[var(--ide-text-muted)]">(üres)</span>
+                      ) : (
+                        item.value
+                      )
+                    ) : item.value === '' ? (
                       <span className="italic text-[var(--ide-text-muted)]">(üres)</span>
-                    ) : (
-                      item.value
-                    )
-                  ) : (
-                    '••••••••••••••••'
-                  )}
-                </p>
-              </div>
+                    ) : undefined}
+                  </EnvironmentVariableValue>
+                </div>
 
-              <div className="flex items-center gap-1 shrink-0">
-                {!item.isConfig && (
+                <EnvironmentVariableGroup className="shrink-0 gap-1">
+                  <EnvironmentVariableCopyButton
+                    aria-label={`${item.key} másolása`}
+                    title={`${item.key} másolása`}
+                    className="size-8 cursor-pointer text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
+                    onCopy={() => announceCopy(`${item.key} másolva a vágólapra.`)}
+                    onError={() =>
+                      announceCopy(
+                        `Nem sikerült másolni (${item.key}): a vágólap nem érhető el.`,
+                        true,
+                      )
+                    }
+                  />
                   <button
                     type="button"
-                    aria-label={isRevealed ? `${item.key} elrejtése` : `${item.key} megjelenítése`}
-                    aria-pressed={isRevealed}
-                    onClick={() =>
-                      setRevealedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-                    }
-                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                    aria-label={`${item.key} törlése`}
+                    onClick={() => onDeleteSecret(item.id)}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-red-soft)] hover:text-[var(--ide-red)] cursor-pointer"
                   >
-                    <SvgIcon d={isRevealed ? ICONS.eyeOff : ICONS.eye} size={15} />
+                    <SvgIcon d={ICONS.trash} size={14} />
                   </button>
-                )}
-                <button
-                  type="button"
-                  aria-label={isCopied ? `${item.key} másolva` : `${item.key} másolása`}
-                  onClick={() => void handleCopy(item)}
-                  className="flex h-8 items-center justify-center rounded-lg px-2 text-xs text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
-                >
-                  {isCopied ? (
-                    <span className="text-[var(--ide-green)] font-medium">Másolva</span>
-                  ) : (
-                    <SvgIcon d={ICONS.copy} size={14} />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`${item.key} törlése`}
-                  onClick={() => onDeleteSecret(item.id)}
-                  className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-red-soft)] hover:text-[var(--ide-red)] cursor-pointer"
-                >
-                  <SvgIcon d={ICONS.trash} size={14} />
-                </button>
-              </div>
-            </div>
-          );
-        })}
-        {secrets.length === 0 && (
-          <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
-            Még nincsenek hozzáadott titkok vagy konfigurációs változók.
-          </p>
-        )}
-      </div>
+                </EnvironmentVariableGroup>
+              </EnvironmentVariable>
+            ))}
+          </EnvironmentVariablesContent>
+        </EnvironmentVariables>
+      ) : (
+        <p className="rounded-xl border border-dashed border-[var(--ide-border)] p-4 text-center text-xs text-[var(--ide-text-muted)]">
+          Még nincsenek hozzáadott titkok vagy konfigurációs változók.
+        </p>
+      )}
     </div>
   );
 }
@@ -644,6 +735,8 @@ interface ShellPaneProps {
   workspaceStatus?: string;
   theme?: 'Dark' | 'Light';
   ptyReconnectNonce?: number;
+  preferredCloudTab?: 'terminal' | 'console';
+  cloudTabNonce?: number;
   onConnectWorkspace?: () => void;
 }
 
@@ -654,34 +747,28 @@ export function ShellPane({
   workspaceId = null,
   theme = 'Dark',
   ptyReconnectNonce = 0,
+  preferredCloudTab,
+  cloudTabNonce = 0,
   onConnectWorkspace,
 }: ShellPaneProps) {
   const [command, setCommand] = useState('');
   const [history, setHistory] = useState<string[]>([]);
   const [histCursor, setHistCursor] = useState(-1);
-  const [cloudTab, setCloudTab] = useState<'terminal' | 'console'>('terminal');
-
-  const draftRef = useRef<string>('');
-  const outputRef = useRef<HTMLDivElement>(null);
-  const shouldStickToBottomRef = useRef<boolean>(true);
+  const [cloudTab, setCloudTab] = useState<'terminal' | 'console'>(preferredCloudTab ?? 'terminal');
 
   useEffect(() => {
-    const el = outputRef.current;
-    if (!el || !shouldStickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [lines]);
+    if (cloudTabNonce > 0 && preferredCloudTab) {
+      setCloudTab(preferredCloudTab);
+    }
+  }, [cloudTabNonce, preferredCloudTab]);
 
-  const handleOutputScroll = () => {
-    const el = outputRef.current;
-    if (!el) return;
-    shouldStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-  };
+  const draftRef = useRef<string>('');
+  const terminalOutput = useMemo(() => lines.join('\n'), [lines]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = command.trim();
     if (!trimmed) return;
-    shouldStickToBottomRef.current = true;
     setHistory((prev) => (prev[0] === trimmed ? prev : [trimmed, ...prev].slice(0, 50)));
     setHistCursor(-1);
     draftRef.current = '';
@@ -750,20 +837,6 @@ export function ShellPane({
                 Konzol ({lines.length})
               </button>
             </div>
-            {cloudTab === 'console' && (
-              <button
-                type="button"
-                onClick={() => {
-                  shouldStickToBottomRef.current = true;
-                  onClear();
-                }}
-                aria-label="Konzol kimenet törlése"
-                className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
-              >
-                <SvgIcon d={ICONS.trash} size={12} />
-                <span>Törlés</span>
-              </button>
-            )}
           </div>
         </div>
 
@@ -775,17 +848,28 @@ export function ShellPane({
           />
         </div>
         {cloudTab === 'console' && (
-          <div
-            ref={outputRef}
-            onScroll={handleOutputScroll}
-            className="flex-1 overflow-y-auto p-3 font-mono text-xs leading-relaxed space-y-1"
+          <Terminal
+            output={terminalOutput}
+            onClear={onClear}
+            className="flex-1 min-h-0 rounded-none border-0 bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]"
           >
-            {lines.map((line, i) => (
-              <div key={i} className="whitespace-pre-wrap break-all">
-                {line}
-              </div>
-            ))}
-          </div>
+            <TerminalHeader className="border-[var(--ide-border)] px-3 py-1.5">
+              <TerminalTitle className="font-mono text-xs text-[var(--ide-text-secondary)]">
+                Konzol kimenet ({lines.length})
+              </TerminalTitle>
+              <TerminalActions>
+                <TerminalCopyButton
+                  aria-label="Konzol kimenet másolása"
+                  className="text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
+                />
+                <TerminalClearButton
+                  aria-label="Konzol kimenet törlése"
+                  className="text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
+                />
+              </TerminalActions>
+            </TerminalHeader>
+            <TerminalContent className="flex-1 max-h-none p-3 font-mono text-xs leading-relaxed" />
+          </Terminal>
         )}
       </div>
     );
@@ -793,58 +877,45 @@ export function ShellPane({
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--ide-border)] px-3 py-2 shrink-0">
-        <div className="flex items-center gap-2">
-          <SvgIcon d={ICONS.shell} size={14} className="text-[var(--ide-terminal-green)]" />
-          <span className="font-mono text-xs font-semibold">workspace:~$</span>
-        </div>
+      <Terminal
+        output={terminalOutput}
+        onClear={onClear}
+        className="flex-1 min-h-0 rounded-none border-0 bg-[var(--ide-terminal-bg)] text-[var(--ide-terminal-fg)]"
+      >
+        <TerminalHeader className="flex-wrap gap-2 border-[var(--ide-border)] px-3 py-2 shrink-0">
+          <TerminalTitle className="font-mono text-xs font-semibold text-[var(--ide-terminal-fg)]">
+            <span className="text-[var(--ide-terminal-green)]">workspace:~$</span>
+          </TerminalTitle>
 
-        <div className="flex items-center gap-1.5">
-          {onConnectWorkspace && (
+          <TerminalActions className="flex-wrap gap-1.5">
+            {onConnectWorkspace && (
+              <button
+                type="button"
+                onClick={onConnectWorkspace}
+                className="h-7 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
+              >
+                Sandbox csatlakoztatása
+              </button>
+            )}
             <button
               type="button"
-              onClick={onConnectWorkspace}
-              className="h-7 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
+              onClick={() => onExecute('help')}
+              className="h-7 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
             >
-              Sandbox csatlakoztatása
+              Súgó
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              shouldStickToBottomRef.current = true;
-              onExecute('help');
-            }}
-            className="h-7 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
-          >
-            Súgó
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              shouldStickToBottomRef.current = true;
-              onClear();
-            }}
-            aria-label="Terminál kimenet törlése"
-            className="flex h-7 items-center gap-1 rounded-md border border-[var(--ide-border)] px-2 text-xs text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
-          >
-            <SvgIcon d={ICONS.trash} size={12} />
-            <span>Törlés</span>
-          </button>
-        </div>
-      </div>
-
-      <div
-        ref={outputRef}
-        onScroll={handleOutputScroll}
-        className="flex-1 overflow-y-auto p-3 font-mono text-xs leading-relaxed space-y-1"
-      >
-        {lines.map((line, i) => (
-          <div key={i} className="whitespace-pre-wrap break-all">
-            {line}
-          </div>
-        ))}
-      </div>
+            <TerminalCopyButton
+              aria-label="Terminál kimenet másolása"
+              className="text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
+            />
+            <TerminalClearButton
+              aria-label="Terminál kimenet törlése"
+              className="text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]"
+            />
+          </TerminalActions>
+        </TerminalHeader>
+        <TerminalContent className="flex-1 max-h-none p-3 font-mono text-xs leading-relaxed" />
+      </Terminal>
 
       <form
         onSubmit={handleSubmit}
@@ -1300,14 +1371,26 @@ export function PublishingPane({
               </div>
 
               {isExpanded && (
-                <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-2.5 font-mono text-[11px] text-[var(--ide-text-secondary)] whitespace-pre-wrap">
-                  {[
-                    logData?.buildLog || d.buildLog,
-                    logData?.runtimeLog ? `=== Élő futási napló ===\n${logData.runtimeLog}` : '',
-                  ]
-                    .filter(Boolean)
-                    .join('\n\n') || 'Nem készült telepítési kimenet.'}
-                </pre>
+                <Terminal
+                  autoScroll={false}
+                  output={
+                    [
+                      logData?.buildLog || d.buildLog,
+                      logData?.runtimeLog ? `=== Élő futási napló ===\n${logData.runtimeLog}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n\n') || 'Nem készült telepítési kimenet.'
+                  }
+                  className="border-[var(--ide-border)]"
+                >
+                  <TerminalHeader className="px-3 py-1.5">
+                    <TerminalTitle className="text-xs">Telepítési napló</TerminalTitle>
+                    <TerminalActions>
+                      <TerminalCopyButton aria-label="Napló másolása" />
+                    </TerminalActions>
+                  </TerminalHeader>
+                  <TerminalContent className="max-h-56 p-2.5 text-[11px]" />
+                </Terminal>
               )}
             </div>
           );
@@ -1786,7 +1869,24 @@ interface DeveloperPaneProps {
   onOpenAgent?: () => void;
   onConnectWorkspace?: (existingId?: string) => void;
   onNewWorkspace?: () => void;
+  onPauseWorkspace?: () => Promise<void> | void;
   onTerminateWorkspace?: () => void;
+  savedPackageManifest?: {
+    pip: string[];
+    uv: string[];
+    npm: string[];
+    cargo: string[];
+    go: string[];
+    nix: string[];
+    pythonVersions: string[];
+    runtimes: string[];
+    updatedAt: number;
+  } | null;
+  onSnapshotPackages?: () => Promise<{ totalCount: number }>;
+  onRestorePackages?: () => Promise<{
+    restored: Record<string, number>;
+    errors: string[];
+  }>;
   onSelectPreviewPort?: (port: number) => void;
   onScanPorts?: () => void;
   onCompileTarget?: (
@@ -1862,7 +1962,11 @@ export function DeveloperPane({
   onOpenAgent,
   onConnectWorkspace,
   onNewWorkspace,
+  onPauseWorkspace,
   onTerminateWorkspace,
+  savedPackageManifest = null,
+  onSnapshotPackages,
+  onRestorePackages,
   onSelectPreviewPort,
   onScanPorts,
   onCompileTarget,
@@ -1925,6 +2029,8 @@ export function DeveloperPane({
     exit_code: number;
   } | null>(null);
   const [compileError, setCompileError] = useState('');
+  const [pkgSnapBusy, setPkgSnapBusy] = useState<'save' | 'restore' | 'pause' | null>(null);
+  const [pkgSnapMsg, setPkgSnapMsg] = useState('');
 
   const copyTimerRef = useRef<number | null>(null);
   const refreshRuntimesRef = useRef(onRefreshRuntimes);
@@ -2210,6 +2316,33 @@ export function DeveloperPane({
                     Új sandbox
                   </button>
                 )}
+                {workspaceId && onPauseWorkspace && (
+                  <button
+                    type="button"
+                    disabled={pkgSnapBusy !== null}
+                    onClick={() => {
+                      setPkgSnapBusy('pause');
+                      setPkgSnapMsg('');
+                      Promise.resolve(onPauseWorkspace())
+                        .then(() =>
+                          setPkgSnapMsg(
+                            'Munkaterület elmentve és szüneteltetve. Visszatéréskor pontosan innen folytatódik minden csomaggal.',
+                          ),
+                        )
+                        .catch((err: unknown) =>
+                          setPkgSnapMsg(
+                            err instanceof Error
+                              ? err.message
+                              : 'Nem sikerült szüneteltetni a munkaterületet.',
+                          ),
+                        )
+                        .finally(() => setPkgSnapBusy(null));
+                    }}
+                    className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer disabled:opacity-50"
+                  >
+                    {pkgSnapBusy === 'pause' ? 'Mentés...' : 'Mentés és szüneteltetés'}
+                  </button>
+                )}
                 {workspaceId && onTerminateWorkspace && (
                   <button
                     type="button"
@@ -2220,6 +2353,101 @@ export function DeveloperPane({
                   </button>
                 )}
               </div>
+
+              {workspaceId && (onSnapshotPackages || onRestorePackages) && (
+                <div className="space-y-2 border-t border-[var(--ide-border-subtle)] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-[var(--ide-text-primary)]">
+                      Telepített csomagok mentése
+                    </div>
+                    {savedPackageManifest && (
+                      <span className="text-[11px] font-mono text-[var(--ide-text-muted)]">
+                        {savedPackageManifest.pip.length +
+                          savedPackageManifest.uv.length +
+                          savedPackageManifest.npm.length +
+                          savedPackageManifest.cargo.length +
+                          savedPackageManifest.go.length +
+                          savedPackageManifest.nix.length +
+                          savedPackageManifest.pythonVersions.length}{' '}
+                        csomag ·{' '}
+                        {new Date(savedPackageManifest.updatedAt).toLocaleString('hu-HU')}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[var(--ide-text-muted)]">
+                    Minden telepített pip, uv, npm, cargo, go és Nix csomag automatikusan feljegyzésre kerül, így nem kell őket újra shellből telepíteni.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {onSnapshotPackages && (
+                      <button
+                        type="button"
+                        disabled={pkgSnapBusy !== null}
+                        onClick={() => {
+                          setPkgSnapBusy('save');
+                          setPkgSnapMsg('');
+                          void onSnapshotPackages()
+                            .then((res) =>
+                              setPkgSnapMsg(
+                                `Csomaglista elmentve (${res.totalCount} csomag rögzítve).`,
+                              ),
+                            )
+                            .catch((err: unknown) =>
+                              setPkgSnapMsg(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'A csomaglista mentése sikertelen.',
+                              ),
+                            )
+                            .finally(() => setPkgSnapBusy(null));
+                        }}
+                        className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer disabled:opacity-50"
+                      >
+                        {pkgSnapBusy === 'save' ? 'Szkennelés...' : 'Csomaglista mentése'}
+                      </button>
+                    )}
+                    {onRestorePackages && (
+                      <button
+                        type="button"
+                        disabled={pkgSnapBusy !== null}
+                        onClick={() => {
+                          setPkgSnapBusy('restore');
+                          setPkgSnapMsg('');
+                          void onRestorePackages()
+                            .then((res) => {
+                              const count = Object.values(res.restored).reduce(
+                                (sum, n) => sum + n,
+                                0,
+                              );
+                              setPkgSnapMsg(
+                                res.errors.length > 0
+                                  ? `Visszaállítva (${count} csomag), néhány figyelmeztetéssel: ${res.errors[0]}`
+                                  : `Csomagok visszaállítva (${count} elem).`,
+                              );
+                            })
+                            .catch((err: unknown) =>
+                              setPkgSnapMsg(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'A visszaállítás sikertelen.',
+                              ),
+                            )
+                            .finally(() => setPkgSnapBusy(null));
+                        }}
+                        className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer disabled:opacity-50"
+                      >
+                        {pkgSnapBusy === 'restore'
+                          ? 'Visszaállítás...'
+                          : 'Csomaglista visszaállítása'}
+                      </button>
+                    )}
+                  </div>
+                  {pkgSnapMsg && (
+                    <div className="text-[11px] text-[var(--ide-text-secondary)]">
+                      {pkgSnapMsg}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {onConnectWorkspace && (
                 <form

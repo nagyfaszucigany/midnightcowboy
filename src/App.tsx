@@ -13,6 +13,7 @@ import {
 import { AgentPane } from './components/panes/AgentPane';
 import { CodeEditorPane } from './components/panes/CodeEditorPane';
 import { DatabasePane } from './components/panes/DatabaseAuthPanes';
+import { GitPane } from './components/panes/GitPane';
 import {
   DeveloperPane,
   PreviewPane,
@@ -39,6 +40,7 @@ import {
   buildWorkspaceWsUrl,
   compileRemoteTarget,
   createOrConnectWorkspace,
+  createPackageSnapshot,
   deleteRemoteFile,
   fetchDeploymentLogsRemote,
   fetchOpenWorkspacePorts,
@@ -52,9 +54,12 @@ import {
   installWorkspacePackages,
   installWorkspaceRuntime,
   listRemoteFiles,
+  pauseWorkspaceSession,
   publishWorkspaceDeployment,
   readRemoteFile,
+  restorePackageSnapshot,
   runWorkspaceCommandRemote,
+  saveWorkspaceEditorState,
   searchNixPackagesRemote,
   stopWorkspaceDeploymentRemote,
   terminateWorkspaceSession,
@@ -70,6 +75,7 @@ import {
   getLanguageForFile,
   getOwnFile,
   hasOwnFile,
+  isLikelyWebProject,
   isPreviewAssetFile,
   parseAgentFileEdits,
   prioritizeWorkspaceFilesForAgent,
@@ -88,6 +94,8 @@ import type {
   ChatSession,
   DeploymentRecord,
   OpenTab,
+  PersistedEditorState,
+  PersistedPackageManifest,
   PaneType,
   QuickActionId,
   SecretEntry,
@@ -117,6 +125,11 @@ const STORAGE_KEYS = {
   previewPort: 'workspace_ide_preview_port_v1',
   previewMode: 'workspace_ide_preview_mode_v1',
 };
+
+const NON_HTTP_PREVIEW_PORTS = new Set<number>([
+  22, 25, 53, 111, 137, 138, 139, 445, 587, 993, 995, 3306, 5432, 6379, 27017,
+  49982, 49983,
+]);
 
 type AppScopedField =
   | 'files'
@@ -554,7 +567,12 @@ function loadAppSnapshot(appId: string): AppSnapshotData {
   try {
     const rawPort = window.localStorage.getItem(getAppStorageKey(appId, 'previewPort'));
     const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : 3000;
-    if (Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+    if (
+      Number.isFinite(parsedPort) &&
+      parsedPort > 0 &&
+      parsedPort <= 65535 &&
+      !NON_HTTP_PREVIEW_PORTS.has(parsedPort)
+    ) {
       previewPort = parsedPort;
     }
   } catch {
@@ -717,6 +735,7 @@ const TOOL_NAV_ITEMS: { pane: PaneType; label: string; icon: string }[] = [
   { pane: 'agent', label: 'Ügynök', icon: ICONS.aiSparkle },
   { pane: 'preview', label: 'Előnézet', icon: ICONS.monitor },
   { pane: 'shell', label: 'Terminál', icon: ICONS.shell },
+  { pane: 'git', label: 'Git', icon: ICONS.git },
   { pane: 'database', label: 'Adatbázis', icon: ICONS.database },
   { pane: 'secrets', label: 'Titkok', icon: ICONS.lock },
   { pane: 'workflows', label: 'Munkafolyamatok', icon: ICONS.bolt },
@@ -803,16 +822,41 @@ export default function App() {
     'checking' | 'unconfigured' | 'connecting' | 'ready' | 'error'
   >('checking');
   const [isRunningScript, setIsRunningScript] = useState<boolean>(false);
-  const autoInstallRef = useRef<{ signature: string; busy: boolean; queued: boolean }>({
+  const autoInstallRef = useRef<{
+    signature: string;
+    attemptedSignature: string;
+    busy: boolean;
+    queued: boolean;
+    inFlight: Promise<void> | null;
+  }>({
     signature: '',
+    attemptedSignature: '',
     busy: false,
     queued: false,
+    inFlight: null,
   });
+  const [autoInstallBanner, setAutoInstallBanner] = useState<{
+    status: 'idle' | 'installing' | 'done' | 'error';
+    message: string;
+  }>({ status: 'idle', message: '' });
+  const autoInstallClearTimerRef = useRef<number | null>(null);
+  const [shellTabRequest, setShellTabRequest] = useState<{
+    tab: 'terminal' | 'console';
+    nonce: number;
+  }>({ tab: 'terminal', nonce: 0 });
   const connectWorkspaceRef = useRef<
     ((targetId?: string, forceNew?: boolean, silent?: boolean) => Promise<boolean>) | null
   >(null);
   const runSocketRef = useRef<WebSocket | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string>('');
+  const [savedPackageManifest, setSavedPackageManifest] =
+    useState<PersistedPackageManifest | null>(null);
+  const editorViewStateRef = useRef<{
+    cursorByFile: Record<string, { start: number; end: number }>;
+    scrollByFile: Record<string, number>;
+  }>({ cursorByFile: {}, scrollByFile: {} });
+  const appsRef = useRef<WorkspaceAppRecord[]>(apps);
+  appsRef.current = apps;
   const [previewPort, setPreviewPort] = useState<number>(() => initialSnapshot.previewPort);
   const [previewSourceMode, setPreviewSourceMode] = useState<'live' | 'static'>(
     () => initialSnapshot.previewSourceMode,
@@ -1045,15 +1089,20 @@ export default function App() {
     async (wsId: string) => {
       try {
         const res = await fetchOpenWorkspacePorts(wsId);
-        setOpenPorts(res.ports);
+        const webPorts = res.ports.filter((p) => !NON_HTTP_PREVIEW_PORTS.has(p));
+        setOpenPorts(webPorts);
         if (
           settings.forwardPorts === 'automatic' &&
-          res.ports.length > 0 &&
-          !res.ports.includes(previewPort)
+          webPorts.length > 0 &&
+          (!webPorts.includes(previewPort) || NON_HTTP_PREVIEW_PORTS.has(previewPort))
         ) {
           const preferred =
-            res.ports.find((p) => p === 5173 || p === 3000 || p === 8000) ?? res.ports[0]!;
+            webPorts.find(
+              (p) => p === 5173 || p === 3000 || p === 8000 || p === 8080 || p === 4173 || p === 5000,
+            ) ?? webPorts[0]!;
           setPreviewPort(preferred);
+        } else if (NON_HTTP_PREVIEW_PORTS.has(previewPort)) {
+          setPreviewPort(3000);
         }
       } catch {
       }
@@ -1106,14 +1155,19 @@ export default function App() {
       }
       if (!silent) setWorkspaceError('');
       try {
+        const currentApp = activeAppIdRef.current;
+        const appLabel = appsRef.current.find((a) => a.id === currentApp)?.name;
         const session = await createOrConnectWorkspace(
-          forceNew ? undefined : targetId ? { workspace_id: targetId } : undefined,
+          forceNew
+            ? { app_id: currentApp, label: appLabel }
+            : targetId
+              ? { workspace_id: targetId, app_id: currentApp, label: appLabel }
+              : { app_id: currentApp, label: appLabel },
         );
         setWorkspaceId(session.workspace_id);
         setSandboxId(session.sandbox_id ?? null);
         setSandboxStatus('ready');
         setPtyReconnectNonce((n) => n + 1);
-        const currentApp = activeAppIdRef.current;
         try {
           window.localStorage.setItem(
             getAppStorageKey(currentApp, 'cloudWorkspaceId'),
@@ -1128,6 +1182,45 @@ export default function App() {
               : a,
           ),
         );
+
+        if (session.packages) {
+          setSavedPackageManifest(session.packages);
+        }
+        if (session.restored && session.editor_state) {
+          const st = session.editor_state;
+          if (st.cursorByFile) {
+            editorViewStateRef.current.cursorByFile = { ...st.cursorByFile };
+          }
+          if (st.scrollByFile) {
+            editorViewStateRef.current.scrollByFile = { ...st.scrollByFile };
+          }
+          if (Array.isArray(st.tabs) && st.tabs.length > 0) {
+            const restoredTabs: OpenTab[] = st.tabs
+              .filter((t) => Boolean(t.id))
+              .map((t) => ({
+                id: t.id,
+                pane: t.type as PaneType,
+                title: t.title || t.fileName || PANE_TITLES[t.type as PaneType] || t.type,
+                fileName: t.fileName,
+                timestamp: Date.now(),
+              }));
+            if (restoredTabs.length > 0) {
+              setTabs(restoredTabs);
+              if (st.activeTabId && restoredTabs.some((t) => t.id === st.activeTabId)) {
+                setActiveTabId(st.activeTabId);
+              }
+            }
+          }
+          if (st.activeFileName) {
+            setActiveFileName(st.activeFileName);
+          }
+          if (st.previewPort && !NON_HTTP_PREVIEW_PORTS.has(st.previewPort)) {
+            setPreviewPort(st.previewPort);
+          }
+          if (st.previewSourceMode === 'live' || st.previewSourceMode === 'static') {
+            setPreviewSourceMode(st.previewSourceMode);
+          }
+        }
 
         await syncRemoteWorkspaceFiles(session.workspace_id);
         if (Object.keys(filesRef.current).length === 0) {
@@ -1166,6 +1259,69 @@ export default function App() {
     ],
   );
   connectWorkspaceRef.current = connectWorkspace;
+
+  const buildPersistedEditorState = useCallback((): PersistedEditorState => {
+    return {
+      tabs: tabs.map((t) => ({
+        id: t.id,
+        type: t.pane,
+        fileName: t.fileName,
+        title: t.title,
+      })),
+      activeTabId,
+      activeFileName,
+      previewPort,
+      previewSourceMode,
+      cursorByFile: editorViewStateRef.current.cursorByFile,
+      scrollByFile: editorViewStateRef.current.scrollByFile,
+      updatedAt: Date.now(),
+    };
+  }, [tabs, activeTabId, activeFileName, previewPort, previewSourceMode]);
+
+  const buildPersistedEditorStateRef = useRef(buildPersistedEditorState);
+  buildPersistedEditorStateRef.current = buildPersistedEditorState;
+
+  useEffect(() => {
+    if (!workspaceId || sandboxStatus !== 'ready') return;
+    const timer = window.setTimeout(() => {
+      const currentApp = activeAppIdRef.current;
+      const appLabel = appsRef.current.find((a) => a.id === currentApp)?.name;
+      void saveWorkspaceEditorState(workspaceId, {
+        app_id: currentApp,
+        label: appLabel,
+        editor_state: buildPersistedEditorStateRef.current(),
+      }).catch(() => undefined);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    workspaceId,
+    sandboxStatus,
+    tabs,
+    activeTabId,
+    activeFileName,
+    previewPort,
+    previewSourceMode,
+  ]);
+
+  useEffect(() => {
+    const flushState = () => {
+      const wsId = workspaceIdRef.current;
+      if (!wsId) return;
+      const currentApp = activeAppIdRef.current;
+      const appLabel = appsRef.current.find((a) => a.id === currentApp)?.name;
+      void saveWorkspaceEditorState(
+        wsId,
+        {
+          app_id: currentApp,
+          label: appLabel,
+          editor_state: buildPersistedEditorStateRef.current(),
+        },
+        { keepalive: true },
+      ).catch(() => undefined);
+    };
+    window.addEventListener('pagehide', flushState);
+    return () => window.removeEventListener('pagehide', flushState);
+  }, []);
 
   const handleTerminateWorkspace = useCallback(async () => {
     if (!workspaceId) return;
@@ -1411,8 +1567,7 @@ export default function App() {
     if (
       !workspaceId ||
       sandboxStatus !== 'ready' ||
-      !isRunning ||
-      (activeTab?.pane !== 'preview' && !pipActive)
+      (!isRunning && !isRunningScript && activeTab?.pane !== 'preview' && !pipActive)
     ) {
       return;
     }
@@ -1420,7 +1575,170 @@ export default function App() {
       void scanWorkspacePorts(workspaceId);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [activeTab?.pane, isRunning, pipActive, sandboxStatus, scanWorkspacePorts, workspaceId]);
+  }, [activeTab?.pane, isRunning, isRunningScript, pipActive, sandboxStatus, scanWorkspacePorts, workspaceId]);
+
+  const pythonImportsInfo = useMemo(() => {
+    const pyFiles: Record<string, WorkspaceFile> = {};
+    let hasPython = false;
+    for (const [name, file] of Object.entries(files)) {
+      if (name.endsWith('.py')) {
+        pyFiles[name] = file;
+        hasPython = true;
+      }
+    }
+    if (!hasPython) {
+      return { packages: [] as string[], directories: [] as string[], signature: '' };
+    }
+    const scan = scanWorkspacePythonImports(pyFiles);
+    const sortedPkgs = [...scan.packages].sort((a, b) => a.localeCompare(b));
+    const sortedDirs = [...scan.directories].sort((a, b) => a.localeCompare(b));
+    return {
+      packages: sortedPkgs,
+      directories: sortedDirs,
+      signature:
+        sortedPkgs.length > 0 || sortedDirs.length > 0
+          ? `${sortedPkgs.join(',')}||${sortedDirs.join(',')}`
+          : '',
+    };
+  }, [files]);
+
+  const runBackgroundPythonAutoInstall = useCallback(
+    async (wsId: string, forceRetry = false): Promise<void> => {
+      const currentFiles = filesRef.current;
+      const pyFiles: Record<string, WorkspaceFile> = {};
+      let hasPython = false;
+      for (const [name, file] of Object.entries(currentFiles)) {
+        if (name.endsWith('.py')) {
+          pyFiles[name] = file;
+          hasPython = true;
+        }
+      }
+      if (!hasPython) return;
+
+      const scan = scanWorkspacePythonImports(pyFiles);
+      const sortedPkgs = [...scan.packages].sort((a, b) => a.localeCompare(b));
+      const sortedDirs = [...scan.directories].sort((a, b) => a.localeCompare(b));
+      const signature =
+        sortedPkgs.length > 0 || sortedDirs.length > 0
+          ? `${sortedPkgs.join(',')}||${sortedDirs.join(',')}`
+          : '';
+      if (!signature) return;
+      if (autoInstallRef.current.signature === signature) return;
+      if (!forceRetry && autoInstallRef.current.attemptedSignature === signature) return;
+      if (autoInstallRef.current.busy) {
+        autoInstallRef.current.queued = true;
+        if (forceRetry && autoInstallRef.current.inFlight) {
+          await autoInstallRef.current.inFlight;
+          if (autoInstallRef.current.signature === signature) return;
+        } else {
+          return;
+        }
+      }
+
+      if (autoInstallClearTimerRef.current !== null) {
+        window.clearTimeout(autoInstallClearTimerRef.current);
+        autoInstallClearTimerRef.current = null;
+      }
+
+      autoInstallRef.current.busy = true;
+      autoInstallRef.current.attemptedSignature = signature;
+
+      const previewLabel = sortedPkgs.slice(0, 5).join(', ');
+      const extraCount = sortedPkgs.length > 5 ? ` +${sortedPkgs.length - 5}` : '';
+      if (sortedPkgs.length > 0) {
+        setAutoInstallBanner({
+          status: 'installing',
+          message: `Python csomagok automatikus ellenőrzése / telepítése: ${previewLabel}${extraCount}`,
+        });
+      }
+
+      const task = (async () => {
+        try {
+          const res = await autoInstallWorkspaceImports(wsId, currentFiles);
+          if (res.installedPackages.length > 0) {
+            const installedList = res.installedPackages.join(', ');
+            setShellLines((prev) =>
+              [...prev, `Automatikusan telepített Python csomagok: ${installedList}`].slice(-200),
+            );
+            setAutoInstallBanner({
+              status: 'done',
+              message: `Automatikusan telepítve: ${installedList}`,
+            });
+            autoInstallClearTimerRef.current = window.setTimeout(() => {
+              setAutoInstallBanner({ status: 'idle', message: '' });
+              autoInstallClearTimerRef.current = null;
+            }, 4500);
+            void createPackageSnapshot(wsId)
+              .then((snap) => setSavedPackageManifest(snap.manifest))
+              .catch(() => undefined);
+          } else if (res.failedPackages.length === 0) {
+            setAutoInstallBanner({ status: 'idle', message: '' });
+          }
+
+          if (res.failedPackages.length > 0) {
+            const failedList = res.failedPackages.join(', ');
+            setShellLines((prev) =>
+              [...prev, `Sikertelen automatikus Python csomagtelepítés: ${failedList}`].slice(-200),
+            );
+            setAutoInstallBanner({
+              status: 'error',
+              message: `Nem sikerült telepíteni: ${failedList}`,
+            });
+            autoInstallClearTimerRef.current = window.setTimeout(() => {
+              setAutoInstallBanner({ status: 'idle', message: '' });
+              autoInstallClearTimerRef.current = null;
+            }, 6000);
+          } else {
+            autoInstallRef.current.signature = signature;
+          }
+        } catch {
+          setAutoInstallBanner({
+            status: 'error',
+            message: 'A háttérben futó Python csomagtelepítés megszakadt.',
+          });
+          autoInstallClearTimerRef.current = window.setTimeout(() => {
+            setAutoInstallBanner({ status: 'idle', message: '' });
+            autoInstallClearTimerRef.current = null;
+          }, 5000);
+        } finally {
+          autoInstallRef.current.busy = false;
+          autoInstallRef.current.inFlight = null;
+          if (autoInstallRef.current.queued) {
+            autoInstallRef.current.queued = false;
+            void runBackgroundPythonAutoInstall(wsId, false);
+          }
+        }
+      })();
+      autoInstallRef.current.inFlight = task;
+      await task;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!workspaceId || sandboxStatus !== 'ready') return;
+    if (!pythonImportsInfo.signature) return;
+    if (pythonImportsInfo.signature === autoInstallRef.current.signature) return;
+    if (pythonImportsInfo.signature === autoInstallRef.current.attemptedSignature) return;
+
+    const timer = window.setTimeout(() => {
+      void runBackgroundPythonAutoInstall(workspaceId, false);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    workspaceId,
+    sandboxStatus,
+    pythonImportsInfo.signature,
+    runBackgroundPythonAutoInstall,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (autoInstallClearTimerRef.current !== null) {
+        window.clearTimeout(autoInstallClearTimerRef.current);
+      }
+    };
+  }, []);
 
   const fallbackChatRef = useRef<ChatSession | null>(null);
   if (!fallbackChatRef.current) {
@@ -1560,6 +1878,21 @@ export default function App() {
           typeof msg.data === 'string'
         ) {
           appendRunOutput(msg.data);
+          const urlMatch = msg.data.match(
+            /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})/i,
+          );
+          if (urlMatch && urlMatch[1]) {
+            const detectedPort = Number.parseInt(urlMatch[1], 10);
+            if (
+              Number.isFinite(detectedPort) &&
+              detectedPort > 0 &&
+              detectedPort <= 65535 &&
+              !NON_HTTP_PREVIEW_PORTS.has(detectedPort)
+            ) {
+              setPreviewPort(detectedPort);
+              void scanWorkspacePorts(wsId);
+            }
+          }
         }
         if (typeof msg.cursor === 'number' && Number.isFinite(msg.cursor)) {
           session.receivedChars = msg.cursor;
@@ -1588,12 +1921,7 @@ export default function App() {
           void syncRemoteWorkspaceFiles(wsId).catch(() => undefined);
           void scanWorkspacePorts(wsId);
           if (!session.stopping) {
-            const looksLikeWebApp =
-              hasOwnFile(filesRef.current, 'index.html') ||
-              executedCommand.includes('http.server') ||
-              executedCommand.includes('npm run') ||
-              executedCommand.includes('npm start');
-            if (looksLikeWebApp) {
+            if (isLikelyWebProject(filesRef.current, executedCommand)) {
               openPane('preview');
               void refreshPreviewInfo(wsId, previewPortRef.current);
             }
@@ -1626,11 +1954,25 @@ export default function App() {
     };
   }, [appendRunOutput, openPane, refreshPreviewInfo, scanWorkspacePorts, syncRemoteWorkspaceFiles]);
 
+  const openShellTab = useCallback(
+    (tab: 'terminal' | 'console') => {
+      setShellTabRequest((prev) => ({ tab, nonce: prev.nonce + 1 }));
+      openPane('shell');
+    },
+    [openPane],
+  );
+
   const handleStartRun = useCallback(async (): Promise<void> => {
     if (!workspaceId) {
-      setIsRunning(true);
-      setCommittedPreviewFiles(files);
-      setPreviewRevision((r) => r + 1);
+      const localRunCommand = detectProjectRunCommand(files);
+      if (isLikelyWebProject(files, localRunCommand)) {
+        setIsRunning(true);
+        setCommittedPreviewFiles(files);
+        setPreviewRevision((r) => r + 1);
+        openPane('preview');
+      } else {
+        openShellTab('console');
+      }
       return;
     }
     setWorkspaceError('');
@@ -1641,9 +1983,6 @@ export default function App() {
         return;
       }
     }
-    setIsRunning(true);
-    setCommittedPreviewFiles(filesRef.current);
-    setPreviewRevision((r) => r + 1);
     await flushPendingRemoteWrites(false);
     if (Object.keys(filesRef.current).length === 0) {
       await ensureDefaultMainPy(workspaceId);
@@ -1651,21 +1990,17 @@ export default function App() {
 
     const currentFiles = filesRef.current;
     const runCommand = detectProjectRunCommand(currentFiles);
+    const isWeb = isLikelyWebProject(currentFiles, runCommand);
+
+    if (isWeb) {
+      setIsRunning(true);
+      setCommittedPreviewFiles(currentFiles);
+      setPreviewRevision((r) => r + 1);
+    }
+
     const hasPythonFiles = Object.keys(currentFiles).some((name) => name.endsWith('.py'));
     if (hasPythonFiles) {
-      const scan = scanWorkspacePythonImports(currentFiles);
-      const signature = scan.packages.join(',');
-      if (signature && autoInstallRef.current.signature !== signature && !autoInstallRef.current.busy) {
-        autoInstallRef.current.busy = true;
-        try {
-          await autoInstallWorkspaceImports(workspaceId, currentFiles);
-          autoInstallRef.current.signature = signature;
-        } catch {
-          setWorkspaceError('Az automatikus csomagtelepítés sikertelen. Folytatás futtatással.');
-        } finally {
-          autoInstallRef.current.busy = false;
-        }
-      }
+      await runBackgroundPythonAutoInstall(workspaceId, true);
     }
 
     await syncRemoteWorkspaceFiles(workspaceId).catch(() => undefined);
@@ -1681,7 +2016,11 @@ export default function App() {
           openRunSocket(workspaceId);
         }
         setIsRunningScript(true);
-        openPane('preview');
+        if (isWeb) {
+          openPane('preview');
+        } else {
+          openShellTab('console');
+        }
         return;
       }
       if (existing.retryTimer !== null) window.clearTimeout(existing.retryTimer);
@@ -1702,10 +2041,26 @@ export default function App() {
     setIsRunningScript(true);
     setShellLines((prev) => [...prev, `$ ${runCommand}`].slice(-200));
     openRunSocket(workspaceId);
-    void refreshPreviewInfo(workspaceId, previewPortRef.current);
     void scanWorkspacePorts(workspaceId);
-    openPane('preview');
-  }, [ensureDefaultMainPy, flushPendingRemoteWrites, openPane, openRunSocket, refreshPreviewInfo, scanWorkspacePorts, syncRemoteWorkspaceFiles, workspaceId]);
+    if (isWeb) {
+      void refreshPreviewInfo(workspaceId, previewPortRef.current);
+      openPane('preview');
+    } else {
+      openShellTab('console');
+    }
+  }, [
+    ensureDefaultMainPy,
+    files,
+    flushPendingRemoteWrites,
+    openPane,
+    openRunSocket,
+    openShellTab,
+    refreshPreviewInfo,
+    runBackgroundPythonAutoInstall,
+    scanWorkspacePorts,
+    syncRemoteWorkspaceFiles,
+    workspaceId,
+  ]);
 
   const handleStopRun = useCallback(async (): Promise<void> => {
     const session = runSessionRef.current;
@@ -2761,7 +3116,14 @@ export default function App() {
         setShellLines([
           'Munkaterület terminál készen áll. Írd be a „help” parancsot az elérhető parancsokhoz.',
         ]);
-        autoInstallRef.current = { signature: '', busy: false, queued: false };
+        autoInstallRef.current = {
+          signature: '',
+          attemptedSignature: '',
+          busy: false,
+          queued: false,
+          inFlight: null,
+        };
+        setAutoInstallBanner({ status: 'idle', message: '' });
         setShowFileDrawer(false);
         setShowCommandPalette(false);
         setShowAppSwitcher(false);
@@ -2774,7 +3136,7 @@ export default function App() {
             if (snap.cloudWorkspaceId) {
               void connectWorkspaceRef.current?.(snap.cloudWorkspaceId, false, false);
             } else {
-              void connectWorkspaceRef.current?.(undefined, true, false);
+              void connectWorkspaceRef.current?.(undefined, false, false);
             }
           } else {
             setSandboxStatus(e2bConfiguredRef.current === false ? 'unconfigured' : 'checking');
@@ -2792,7 +3154,7 @@ export default function App() {
         if (targetCloudId) {
           void connectWorkspaceRef.current?.(targetCloudId, false, false);
         } else {
-          void connectWorkspaceRef.current?.(undefined, true, false);
+          void connectWorkspaceRef.current?.(undefined, false, false);
         }
       }
 
@@ -3018,6 +3380,14 @@ export default function App() {
             }
             onCloseTab={() => closeTab(`tab-file-${targetFile.name}`)}
             onBack={onBackMobile}
+            initialViewState={{
+              cursor: editorViewStateRef.current.cursorByFile[targetFile.name],
+              scrollTop: editorViewStateRef.current.scrollByFile[targetFile.name],
+            }}
+            onViewStateChange={(fName, st) => {
+              editorViewStateRef.current.cursorByFile[fName] = st.cursor;
+              editorViewStateRef.current.scrollByFile[fName] = st.scrollTop;
+            }}
           />
         );
       }
@@ -3063,6 +3433,7 @@ export default function App() {
             }}
             onTogglePip={() => setPipActive((v) => !v)}
             onOpenEditor={openFile}
+            onOpenShell={() => openShellTab('console')}
           />
         );
 
@@ -3076,6 +3447,8 @@ export default function App() {
             workspaceStatus={sandboxStatus}
             theme={settings.theme}
             ptyReconnectNonce={ptyReconnectNonce}
+            preferredCloudTab={shellTabRequest.tab}
+            cloudTabNonce={shellTabRequest.nonce}
             onConnectWorkspace={() => void connectWorkspace(workspaceId ?? undefined)}
           />
         );
@@ -3168,6 +3541,20 @@ export default function App() {
           />
         );
 
+      case 'git':
+        return (
+          <GitPane
+            workspaceId={workspaceId}
+            onConnectWorkspace={() => void connectWorkspace(workspaceId ?? undefined)}
+            onFilesChanged={() => {
+              if (workspaceId) {
+                void syncRemoteWorkspaceFiles(workspaceId);
+              }
+            }}
+            onOpenFile={openFile}
+          />
+        );
+
       case 'developer':
         return (
           <DeveloperPane
@@ -3198,7 +3585,44 @@ export default function App() {
               void connectWorkspace(existingId ?? workspaceId ?? undefined)
             }
             onNewWorkspace={() => void connectWorkspace(undefined, true)}
+            onPauseWorkspace={
+              workspaceId
+                ? async () => {
+                    await flushPendingRemoteWrites(false);
+                    await saveWorkspaceEditorState(workspaceId, {
+                      app_id: activeAppIdRef.current,
+                      label: appsRef.current.find((a) => a.id === activeAppIdRef.current)?.name,
+                      editor_state: buildPersistedEditorStateRef.current(),
+                    }).catch(() => undefined);
+                    await createPackageSnapshot(workspaceId)
+                      .then((res) => setSavedPackageManifest(res.manifest))
+                      .catch(() => undefined);
+                    await pauseWorkspaceSession(workspaceId);
+                    setSandboxStatus('checking');
+                  }
+                : undefined
+            }
             onTerminateWorkspace={() => void handleTerminateWorkspace()}
+            savedPackageManifest={savedPackageManifest}
+            onSnapshotPackages={
+              workspaceId
+                ? async () => {
+                    const res = await createPackageSnapshot(workspaceId);
+                    setSavedPackageManifest(res.manifest);
+                    return { totalCount: res.totalCount };
+                  }
+                : undefined
+            }
+            onRestorePackages={
+              workspaceId
+                ? async () => {
+                    const res = await restorePackageSnapshot(workspaceId);
+                    setSavedPackageManifest(res.manifest);
+                    await refreshRuntimes(workspaceId);
+                    return { restored: res.restored, errors: res.errors };
+                  }
+                : undefined
+            }
             onSelectPreviewPort={(port) => {
               setPreviewPort(port);
               setPreviewSourceMode('live');
@@ -3427,6 +3851,31 @@ export default function App() {
           >
             Bezárás
           </button>
+        </div>
+      )}
+
+      {autoInstallBanner.status !== 'idle' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs shrink-0 ${
+            autoInstallBanner.status === 'error'
+              ? 'border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] text-[var(--ide-red)]'
+              : autoInstallBanner.status === 'done'
+                ? 'border-[var(--ide-green-border)] bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                : 'border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)]'
+          }`}
+        >
+          <span>{autoInstallBanner.message}</span>
+          {autoInstallBanner.status !== 'installing' && (
+            <button
+              type="button"
+              onClick={() => setAutoInstallBanner({ status: 'idle', message: '' })}
+              className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+            >
+              Bezárás
+            </button>
+          )}
         </div>
       )}
 

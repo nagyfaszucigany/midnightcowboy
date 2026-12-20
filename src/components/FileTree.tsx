@@ -8,6 +8,14 @@ import {
   useRef,
   useState,
 } from 'react';
+import {
+  FileTree as AiFileTree,
+  FileTreeActions,
+  FileTreeFile,
+  FileTreeFolder,
+  FileTreeIcon,
+  FileTreeName,
+} from '@/components/ai-elements/file-tree';
 import { useDismissOnOutsideClick } from '../lib/useOutsideClick';
 import { hasOwnFile } from '../lib/workspaceLogic';
 import type { WorkspaceFile } from '../types/workspace';
@@ -34,6 +42,15 @@ interface MenuState {
   left: number;
 }
 
+interface TreeFolderNode {
+  name: string;
+  path: string;
+  folders: TreeFolderNode[];
+  files: { file: WorkspaceFile; baseName: string }[];
+}
+
+const PACKAGER_FOLDER_PATH = '__packager__';
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -46,27 +63,94 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-interface FileRowProps {
+function getParentFolderPaths(fileName: string): string[] {
+  const parts = fileName.split('/').filter(Boolean);
+  const parents: string[] = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    parents.push(parts.slice(0, i + 1).join('/'));
+  }
+  return parents;
+}
+
+function buildFolderTree(fileList: WorkspaceFile[], prefix = ''): TreeFolderNode {
+  interface MutableNode {
+    name: string;
+    path: string;
+    folders: Map<string, MutableNode>;
+    files: { file: WorkspaceFile; baseName: string }[];
+  }
+
+  const root: MutableNode = {
+    name: '',
+    path: prefix,
+    folders: new Map(),
+    files: [],
+  };
+
+  for (const file of fileList) {
+    const parts = file.name.split('/').filter(Boolean);
+    if (parts.length === 0) continue;
+
+    let current = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const segment = parts[i]!;
+      const relPath = parts.slice(0, i + 1).join('/');
+      const fullPath = prefix ? `${prefix}/${relPath}` : relPath;
+      let next = current.folders.get(segment);
+      if (!next) {
+        next = {
+          name: segment,
+          path: fullPath,
+          folders: new Map(),
+          files: [],
+        };
+        current.folders.set(segment, next);
+      }
+      current = next;
+    }
+    current.files.push({ file, baseName: parts[parts.length - 1]! });
+  }
+
+  const finalize = (node: MutableNode): TreeFolderNode => ({
+    name: node.name,
+    path: node.path,
+    folders: Array.from(node.folders.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(finalize),
+    files: [...node.files].sort((a, b) => a.baseName.localeCompare(b.baseName)),
+  });
+
+  return finalize(root);
+}
+
+function collectFolderPaths(node: TreeFolderNode, out: Set<string>): void {
+  for (const folder of node.folders) {
+    out.add(folder.path);
+    collectFolderPaths(folder, out);
+  }
+}
+
+interface TreeFileItemProps {
   file: WorkspaceFile;
+  displayName: string;
   isActive: boolean;
   isMenuOpen: boolean;
   compact: boolean;
-  onSelectFile: (fileName: string) => void;
   onToggleMenu: (fileName: string, buttonEl: HTMLButtonElement) => void;
   registerRowRef: (fileName: string, el: HTMLDivElement | null) => void;
   registerMenuBtnRef: (fileName: string, el: HTMLButtonElement | null) => void;
 }
 
-const FileRow = memo(function FileRow({
+const TreeFileItem = memo(function TreeFileItem({
   file,
+  displayName,
   isActive,
   isMenuOpen,
   compact,
-  onSelectFile,
   onToggleMenu,
   registerRowRef,
   registerMenuBtnRef,
-}: FileRowProps) {
+}: TreeFileItemProps) {
   const rowRef = useCallback(
     (el: HTMLDivElement | null) => {
       registerRowRef(file.name, el);
@@ -81,30 +165,28 @@ const FileRow = memo(function FileRow({
     [file.name, registerMenuBtnRef],
   );
 
-  const rowPadding = compact ? 'h-9 px-2.5' : 'h-11 px-3';
-
   return (
-    <div
+    <FileTreeFile
       ref={rowRef}
-      className={`group relative flex items-center justify-between rounded-lg transition-colors ${rowPadding} ${
+      path={file.name}
+      name={displayName}
+      aria-current={isActive ? 'page' : undefined}
+      className={`group rounded-lg px-2 transition-colors ${
+        compact ? 'h-9' : 'h-10'
+      } ${
         isActive
-          ? 'bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
-          : 'hover:bg-[var(--ide-surface-hover)] text-[var(--ide-text-secondary)]'
+          ? 'bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-active)]'
+          : 'text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]'
       }`}
     >
-      <button
-        type="button"
-        aria-current={isActive ? 'page' : undefined}
-        onClick={() => onSelectFile(file.name)}
-        className="flex min-w-0 flex-1 items-center gap-2.5 text-left h-full cursor-pointer"
-      >
-        <span className="shrink-0 flex items-center justify-center w-5 h-5">
-          <FileTypeGlyph fileName={file.name} size={compact ? 16 : 18} />
-        </span>
-        <span className="truncate text-[13px] font-medium">{file.name}</span>
-      </button>
-
-      <div className="relative flex items-center shrink-0">
+      <span className="size-3.5 shrink-0" />
+      <FileTreeIcon className="flex h-5 w-5 items-center justify-center">
+        <FileTypeGlyph fileName={file.name} size={compact ? 16 : 18} />
+      </FileTreeIcon>
+      <FileTreeName className="flex-1 text-[13px] font-medium font-sans">
+        {displayName}
+      </FileTreeName>
+      <FileTreeActions>
         <button
           ref={menuBtnRef}
           type="button"
@@ -115,14 +197,70 @@ const FileRow = memo(function FileRow({
             e.stopPropagation();
             onToggleMenu(file.name, e.currentTarget);
           }}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
         >
           <SvgIcon d={ICONS.moreVert} size={15} />
         </button>
-      </div>
-    </div>
+      </FileTreeActions>
+    </FileTreeFile>
   );
 });
+
+interface TreeBranchProps {
+  node: TreeFolderNode;
+  activeFileName: string;
+  openMenuFileName: string | null;
+  compact: boolean;
+  onToggleMenu: (fileName: string, buttonEl: HTMLButtonElement) => void;
+  registerRowRef: (fileName: string, el: HTMLDivElement | null) => void;
+  registerMenuBtnRef: (fileName: string, el: HTMLButtonElement | null) => void;
+}
+
+function TreeBranch({
+  node,
+  activeFileName,
+  openMenuFileName,
+  compact,
+  onToggleMenu,
+  registerRowRef,
+  registerMenuBtnRef,
+}: TreeBranchProps) {
+  return (
+    <>
+      {node.folders.map((folder) => (
+        <FileTreeFolder
+          key={folder.path}
+          path={folder.path}
+          name={folder.name}
+          className="font-sans text-[13px] text-[var(--ide-text-secondary)]"
+        >
+          <TreeBranch
+            node={folder}
+            activeFileName={activeFileName}
+            openMenuFileName={openMenuFileName}
+            compact={compact}
+            onToggleMenu={onToggleMenu}
+            registerRowRef={registerRowRef}
+            registerMenuBtnRef={registerMenuBtnRef}
+          />
+        </FileTreeFolder>
+      ))}
+      {node.files.map(({ file, baseName }) => (
+        <TreeFileItem
+          key={file.name}
+          file={file}
+          displayName={baseName}
+          isActive={activeFileName === file.name}
+          isMenuOpen={openMenuFileName === file.name}
+          compact={compact}
+          onToggleMenu={onToggleMenu}
+          registerRowRef={registerRowRef}
+          registerMenuBtnRef={registerMenuBtnRef}
+        />
+      ))}
+    </>
+  );
+}
 
 export function FileTree({
   files,
@@ -138,7 +276,6 @@ export function FileTree({
   revealNonce = 0,
 }: FileTreeProps) {
   const createErrorId = useId();
-  const packagerSectionId = useId();
 
   const isFullyControlled =
     externalQuery !== undefined && onSearchQueryChange !== undefined;
@@ -148,7 +285,15 @@ export function FileTree({
   const [newFileName, setNewFileName] = useState('');
   const [createError, setCreateError] = useState('');
   const [openMenu, setOpenMenu] = useState<MenuState | null>(null);
-  const [packagerExpanded, setPackagerExpanded] = useState(true);
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => {
+    const initial = new Set<string>([PACKAGER_FOLDER_PATH]);
+    for (const key of Object.keys(files)) {
+      for (const parent of getParentFolderPaths(key)) {
+        initial.add(parent);
+      }
+    }
+    return initial;
+  });
 
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const menuBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -158,6 +303,7 @@ export function FileTree({
   const lastRevealNonceRef = useRef<number>(revealNonce);
   const pendingRevealFileRef = useRef<string | null>(null);
   const restoreFocusFileRef = useRef<string | null>(null);
+  const knownFolderPathsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!isFullyControlled && externalQuery !== undefined) {
@@ -234,7 +380,7 @@ export function FileTree({
   const totalFileCount = preparedFiles.length;
   const normalizedQuery = query.trim().toLowerCase();
 
-  const { rootFiles, packagerFiles, visibleFileNames } = useMemo(() => {
+  const { rootTree, packagerTree, visibleFileNames, allFolderPaths } = useMemo(() => {
     const root: WorkspaceFile[] = [];
     const packager: WorkspaceFile[] = [];
     const names = new Set<string>();
@@ -259,11 +405,32 @@ export function FileTree({
       }
     }
 
-    return { rootFiles: root, packagerFiles: packager, visibleFileNames: names };
+    const rTree = buildFolderTree(root);
+    const pTree = buildFolderTree(packager, PACKAGER_FOLDER_PATH);
+    const folderSet = new Set<string>();
+    collectFolderPaths(rTree, folderSet);
+    if (packager.length > 0) {
+      folderSet.add(PACKAGER_FOLDER_PATH);
+      collectFolderPaths(pTree, folderSet);
+    }
+
+    return {
+      rootTree: rTree,
+      packagerTree: pTree,
+      visibleFileNames: names,
+      allFolderPaths: folderSet,
+    };
   }, [preparedFiles, normalizedQuery]);
 
-  const isPackagerOpen =
-    packagerExpanded || (normalizedQuery.length > 0 && packagerFiles.length > 0);
+  // Keep track of all valid folder paths so clicking a folder toggles expansion cleanly
+  knownFolderPathsRef.current = allFolderPaths;
+
+  const effectiveExpandedPaths = useMemo(() => {
+    if (normalizedQuery.length > 0) {
+      return allFolderPaths;
+    }
+    return expandedPaths;
+  }, [allFolderPaths, expandedPaths, normalizedQuery]);
 
   useEffect(() => {
     if (openMenu && (!hasOwnFile(files, openMenu.fileName) || !visibleFileNames.has(openMenu.fileName))) {
@@ -329,9 +496,17 @@ export function FileTree({
     }
 
     const targetFile = files[activeFileName]!;
-    if (targetFile.category === 'packager') {
-      setPackagerExpanded(true);
-    }
+    setExpandedPaths((prev) => {
+      const next = new Set(prev);
+      const prefix = targetFile.category === 'packager' ? `${PACKAGER_FOLDER_PATH}/` : '';
+      if (targetFile.category === 'packager') {
+        next.add(PACKAGER_FOLDER_PATH);
+      }
+      for (const parent of getParentFolderPaths(activeFileName)) {
+        next.add(`${prefix}${parent}`);
+      }
+      return next;
+    });
     if (!visibleFileNames.has(activeFileName) && query.trim() !== '') {
       setQuery('');
     }
@@ -353,7 +528,26 @@ export function FileTree({
       });
     });
     return () => cancelAnimationFrame(raf);
-  }, [visibleFileNames, isPackagerOpen, activeFileName]);
+  }, [visibleFileNames, expandedPaths, activeFileName]);
+
+  const handleTreeSelect = useCallback(
+    (selectedPath: string) => {
+      if (knownFolderPathsRef.current.has(selectedPath)) {
+        setExpandedPaths((prev) => {
+          const next = new Set(prev);
+          if (next.has(selectedPath)) {
+            next.delete(selectedPath);
+          } else {
+            next.add(selectedPath);
+          }
+          return next;
+        });
+        return;
+      }
+      onSelectFile(selectedPath);
+    },
+    [onSelectFile],
+  );
 
   const handleToggleMenu = useCallback((fileName: string, buttonEl: HTMLButtonElement) => {
     const rect = buttonEl.getBoundingClientRect();
@@ -374,6 +568,14 @@ export function FileTree({
     if (!res.ok) {
       setCreateError(res.error ?? 'Nem sikerült létrehozni a fájlt.');
       return;
+    }
+    const createdParents = getParentFolderPaths(newFileName.trim());
+    if (createdParents.length > 0) {
+      setExpandedPaths((prev) => {
+        const next = new Set(prev);
+        for (const p of createdParents) next.add(p);
+        return next;
+      });
     }
     setNewFileName('');
     setCreateError('');
@@ -401,6 +603,9 @@ export function FileTree({
     openMenu && hasOwnFile(files, openMenu.fileName) && visibleFileNames.has(openMenu.fileName)
       ? openMenu
       : null;
+
+  const hasPackagerFiles =
+    packagerTree.files.length > 0 || packagerTree.folders.length > 0;
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)] select-none">
@@ -509,59 +714,46 @@ export function FileTree({
 
       <div
         onScroll={() => closeMenu(false)}
-        className="flex-1 overflow-y-auto px-2 pb-4 space-y-0.5"
+        className="flex-1 overflow-y-auto px-1 pb-4"
       >
-        {rootFiles.map((file) => (
-          <FileRow
-            key={file.name}
-            file={file}
-            isActive={activeFileName === file.name}
-            isMenuOpen={activeMenuTarget?.fileName === file.name}
-            compact={compact}
-            onSelectFile={onSelectFile}
-            onToggleMenu={handleToggleMenu}
-            registerRowRef={registerRowRef}
-            registerMenuBtnRef={registerMenuBtnRef}
-          />
-        ))}
-
-        {packagerFiles.length > 0 && (
-          <div className="pt-2 mt-2 border-t border-[var(--ide-border-subtle)]">
-            <button
-              type="button"
-              aria-expanded={isPackagerOpen}
-              aria-controls={packagerSectionId}
-              onClick={() => setPackagerExpanded((v) => !v)}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
-            >
-              <SvgIcon
-                d={isPackagerOpen ? ICONS.chevronDown : ICONS.chevronRight}
-                size={14}
-              />
-              <span>Csomagkezelő fájlok</span>
-              <span className="tabular-nums">({packagerFiles.length})</span>
-            </button>
-            {isPackagerOpen && (
-              <div id={packagerSectionId} className="mt-0.5 space-y-0.5">
-                {packagerFiles.map((file) => (
-                  <FileRow
-                    key={file.name}
-                    file={file}
-                    isActive={activeFileName === file.name}
-                    isMenuOpen={activeMenuTarget?.fileName === file.name}
+        {visibleFileNames.size > 0 ? (
+          <AiFileTree
+            expanded={effectiveExpandedPaths}
+            onExpandedChange={setExpandedPaths}
+            selectedPath={activeFileName}
+            onSelect={handleTreeSelect}
+            className="rounded-none border-0 bg-transparent font-sans text-[13px]"
+          >
+            <TreeBranch
+              node={rootTree}
+              activeFileName={activeFileName}
+              openMenuFileName={activeMenuTarget?.fileName ?? null}
+              compact={compact}
+              onToggleMenu={handleToggleMenu}
+              registerRowRef={registerRowRef}
+              registerMenuBtnRef={registerMenuBtnRef}
+            />
+            {hasPackagerFiles && (
+              <div className="mt-2 border-t border-[var(--ide-border-subtle)] pt-2">
+                <FileTreeFolder
+                  path={PACKAGER_FOLDER_PATH}
+                  name={`Csomagkezelő fájlok (${packagerTree.files.length + packagerTree.folders.length})`}
+                  className="font-sans text-xs text-[var(--ide-text-muted)]"
+                >
+                  <TreeBranch
+                    node={packagerTree}
+                    activeFileName={activeFileName}
+                    openMenuFileName={activeMenuTarget?.fileName ?? null}
                     compact={compact}
-                    onSelectFile={onSelectFile}
                     onToggleMenu={handleToggleMenu}
                     registerRowRef={registerRowRef}
                     registerMenuBtnRef={registerMenuBtnRef}
                   />
-                ))}
+                </FileTreeFolder>
               </div>
             )}
-          </div>
-        )}
-
-        {visibleFileNames.size === 0 && (
+          </AiFileTree>
+        ) : (
           <div className="py-10 px-4 text-center text-xs text-[var(--ide-text-muted)]">
             {totalFileCount === 0 && !normalizedQuery
               ? 'Még nincsenek fájlok ebben a munkaterületben. Kattints az Új fájl gombra a létrehozáshoz.'

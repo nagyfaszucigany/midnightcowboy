@@ -23,6 +23,14 @@ interface CodeEditorPaneProps {
   onToggleWrap: () => void;
   onCloseTab: () => void;
   onBack?: () => void;
+  initialViewState?: {
+    cursor?: { start: number; end: number };
+    scrollTop?: number;
+  };
+  onViewStateChange?: (
+    fileName: string,
+    state: { cursor: { start: number; end: number }; scrollTop: number },
+  ) => void;
 }
 
 type EolKind = 'lf' | 'crlf' | 'cr';
@@ -549,7 +557,13 @@ export function CodeEditorPane({
   onToggleWrap,
   onCloseTab,
   onBack,
+  initialViewState,
+  onViewStateChange,
 }: CodeEditorPaneProps) {
+  const initialViewStateRef = useRef(initialViewState);
+  initialViewStateRef.current = initialViewState;
+  const onViewStateChangeRef = useRef(onViewStateChange);
+  onViewStateChangeRef.current = onViewStateChange;
   const safeFontSize = Number.isFinite(settings.fontSize)
     ? Math.min(32, Math.max(10, Math.round(settings.fontSize)))
     : 14;
@@ -654,12 +668,26 @@ export function CodeEditorPane({
       copyTimerRef.current = null;
     }
     copyNonceRef.current += 1;
+    const saved = initialViewStateRef.current;
+    const targetScroll = saved?.scrollTop ?? 0;
     if (textareaRef.current) {
-      textareaRef.current.scrollTop = 0;
+      textareaRef.current.scrollTop = targetScroll;
       textareaRef.current.scrollLeft = 0;
+      if (saved?.cursor) {
+        const maxLen = textareaRef.current.value.length;
+        const start = Math.max(0, Math.min(maxLen, saved.cursor.start));
+        const end = Math.max(start, Math.min(maxLen, saved.cursor.end));
+        try {
+          textareaRef.current.setSelectionRange(start, end);
+        } catch {
+        }
+      }
     }
     if (gutterRef.current) {
-      gutterRef.current.scrollTop = 0;
+      gutterRef.current.scrollTop = targetScroll;
+    }
+    if (targetScroll > 0) {
+      setGutterScrollTop(targetScroll);
     }
   }, [file.name, cancelPendingRestore]);
 
@@ -697,6 +725,13 @@ export function CodeEditorPane({
       }
       const nextScrollbarPad = Math.max(0, el.offsetHeight - el.clientHeight);
       setScrollbarBottomPad((prev) => (prev === nextScrollbarPad ? prev : nextScrollbarPad));
+      onViewStateChangeRef.current?.(file.name, {
+        cursor: {
+          start: el.selectionStart ?? 0,
+          end: el.selectionEnd ?? el.selectionStart ?? 0,
+        },
+        scrollTop: top,
+      });
 
       if (totalLines > VIRTUALIZATION_LINE_THRESHOLD) {
         const nextStart = Math.max(
@@ -764,7 +799,14 @@ export function CodeEditorPane({
     setCursorPos((prev) =>
       prev.line === nextPos.line && prev.col === nextPos.col ? prev : nextPos,
     );
-  }, []);
+    onViewStateChangeRef.current?.(file.name, {
+      cursor: {
+        start: el.selectionStart ?? 0,
+        end: el.selectionEnd ?? el.selectionStart ?? 0,
+      },
+      scrollTop: el.scrollTop,
+    });
+  }, [file.name]);
 
   useEffect(() => {
     if (!pendingRestoreRef.current) {

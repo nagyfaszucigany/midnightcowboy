@@ -19,6 +19,7 @@ export const PANE_TITLES: Record<PaneType, string> = {
   readme: 'README.md',
   codeEditor: 'Kódszerkesztő',
   developer: 'Fejlesztő',
+  git: 'Git',
 };
 
 export const PANE_DESCRIPTIONS: Record<PaneType, string> = {
@@ -33,18 +34,8 @@ export const PANE_DESCRIPTIONS: Record<PaneType, string> = {
   readme: 'Tekintsd meg és szerkeszd a projekt README fájlját.',
   codeEditor: 'Szerkeszd a forráskódfájljaidat.',
   developer: 'Hibakereső eszközök, erőforrás-figyelés és fejlesztői környezet kezelése.',
+  git: 'Teljes Git verziókezelés: ágak, stage, commit, diff, előzmények, stash és távoli szinkron.',
 };
-
-export const AGENT_SUGGESTIONS: string[][] = [
-  [
-    'Készíts egy interaktív Pomodoro időzítőt hangjelzéssel',
-    'Vizsgáld meg a main.py fájlt és adj hozzá egy FastAPI health végpontot',
-  ],
-  [
-    'Készíts egy reszponzív Markdown jegyzetelő appot az index.html-ben',
-    'Állíts be SQLite adattárolást és magyarázd el a sémát',
-  ],
-];
 
 export const QUICK_ACTIONS: { id: QuickActionId; label: string; color: string }[] = [
   { id: 'secrets', label: 'Titkok', color: '#ffd60a' },

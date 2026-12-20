@@ -8,7 +8,6 @@ import {
 } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AGENT_SUGGESTIONS } from '../../lib/workspaceData';
 import { hasOwnFile } from '../../lib/workspaceLogic';
 import { useDismissOnOutsideClick } from '../../lib/useOutsideClick';
 import type {
@@ -18,6 +17,13 @@ import type {
   ChatSession,
   WorkspaceFile,
 } from '../../types/workspace';
+import {
+  Conversation,
+  ConversationContent,
+  ConversationScrollButton,
+} from '@/components/ai-elements/conversation';
+import { Message, MessageContent } from '@/components/ai-elements/message';
+import { Shimmer } from '@/components/ai-elements/shimmer';
 import { AgentIcon, ICONS, SvgIcon } from '../Icons';
 
 interface AgentPaneProps {
@@ -169,14 +175,15 @@ const MessageItem = memo(function MessageItem({
   const isError = msg.role === 'error';
 
   return (
-    <div
+    <Message
+      from={isUser ? 'user' : 'assistant'}
       role={isError ? 'alert' : undefined}
-      className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+      className={isUser ? 'max-w-[92%] items-end' : 'max-w-[92%] items-start'}
     >
-      <div
-        className={`max-w-[92%] rounded-xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
+      <MessageContent
+        className={`rounded-xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
           isUser
-            ? 'bg-[var(--ide-accent)] text-white'
+            ? 'group-[.is-user]:rounded-xl group-[.is-user]:bg-[var(--ide-accent)] group-[.is-user]:px-3.5 group-[.is-user]:py-2.5 group-[.is-user]:text-white'
             : isError
               ? 'border border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] text-[var(--ide-red)]'
               : 'border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-primary)]'
@@ -333,8 +340,8 @@ const MessageItem = memo(function MessageItem({
             })}
           </div>
         )}
-      </div>
-    </div>
+      </MessageContent>
+    </Message>
   );
 });
 
@@ -367,7 +374,6 @@ export function AgentPane({
     fastMode: boolean;
   } | null>(null);
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const modeTriggerRef = useRef<HTMLButtonElement>(null);
   const modeOptionRefs = useRef<Record<'Build' | 'Plan', HTMLButtonElement | null>>({
@@ -376,7 +382,6 @@ export function AgentPane({
   });
 
   const submittingLockRef = useRef(false);
-  const shouldStickToBottomRef = useRef(true);
   const draftsRef = useRef(draftsByChat);
   draftsRef.current = draftsByChat;
   const wasSendingRef = useRef(isSending);
@@ -387,7 +392,6 @@ export function AgentPane({
 
   useEffect(() => {
     setVisibleLimit(VISIBLE_MESSAGE_BATCH);
-    shouldStickToBottomRef.current = true;
   }, [activeChat.id]);
 
   useEffect(() => {
@@ -400,27 +404,6 @@ export function AgentPane({
     }
     wasSendingRef.current = isSending;
   }, [isSending]);
-
-  const lastMessage = activeChat.messages[activeChat.messages.length - 1];
-  const scrollSignature = `${activeChat.id}:${activeChat.messages.length}:${lastMessage?.id ?? ''}:${lastMessage?.text.length ?? 0}:${lastMessage?.fileEdits?.length ?? 0}:${lastMessage?.actions?.length ?? 0}:${isSending ? 1 : 0}`;
-
-  useEffect(() => {
-    const container = scrollContainerRef.current;
-    if (!container || !shouldStickToBottomRef.current) return;
-    if (!isSending && activeChat.messages.length === 0) return;
-
-    container.scrollTo({
-      top: container.scrollHeight,
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-    });
-  }, [scrollSignature, isSending, activeChat.messages.length]);
-
-  const handleContainerScroll = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    shouldStickToBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
-  }, []);
 
   const closeModeMenu = useCallback((restoreFocus = false) => {
     setShowModeMenu(false);
@@ -470,7 +453,6 @@ export function AgentPane({
       const submittedRevision = draftsRef.current[targetChatId]?.revision ?? 0;
 
       submittingLockRef.current = true;
-      shouldStickToBottomRef.current = true;
       setRequestMeta({ chatId: targetChatId, mode, fastMode });
 
       try {
@@ -548,109 +530,85 @@ export function AgentPane({
         </div>
       </div>
 
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleContainerScroll}
-        role="log"
-        aria-live="polite"
-        aria-relevant="additions"
+      <Conversation
         aria-label="Ügynök beszélgetés"
-        className="flex-1 overflow-y-auto px-3 py-4"
+        initial={prefersReducedMotion() ? 'instant' : 'smooth'}
+        resize={prefersReducedMotion() ? 'instant' : 'smooth'}
+        className="flex-1 overflow-y-hidden"
       >
-        {totalMessages === 0 && !isSending ? (
-          <div className="flex h-full flex-col justify-between gap-6">
-            <div className="pt-2">
+        <ConversationContent className="min-h-full gap-4 px-3 py-4">
+          {totalMessages === 0 && !isSending ? (
+            <div className="flex flex-1 flex-col items-center justify-center text-center px-4">
               <div className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
                 <AgentIcon size={22} />
               </div>
               <h2 className="text-lg font-semibold tracking-tight text-[var(--ide-text-primary)]">
                 Mit szeretnél építeni vagy megvizsgálni?
               </h2>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--ide-text-muted)]">
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-[var(--ide-text-muted)]">
                 Az Ügynök beolvassa a munkaterület fájljait, és egy kattintással alkalmazható
                 módosításokat vagy magyarázatot ad.
               </p>
             </div>
-
-            {AGENT_SUGGESTIONS.length > 0 && (
-              <div className="space-y-2">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--ide-text-muted)]">
-                  Javaslatok
-                </p>
-                <div className="flex flex-col gap-2">
-                  {AGENT_SUGGESTIONS.map((row, rowIdx) => (
-                    <div key={rowIdx} className="flex flex-wrap gap-2">
-                      {row.map((suggestion) => (
-                        <button
-                          key={suggestion}
-                          type="button"
-                          disabled={isSending}
-                          onClick={() => void submitPrompt(suggestion, false)}
-                          className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-2 text-left text-xs font-medium text-[var(--ide-text-secondary)] hover:border-[var(--ide-accent)] hover:text-[var(--ide-text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
-                        >
-                          {suggestion}
-                        </button>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {hiddenCount > 0 && (
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setVisibleLimit((prev) => prev + VISIBLE_MESSAGE_BATCH)
-                  }
-                  className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-1.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
-                >
-                  Korábbi üzenetek megjelenítése ({hiddenCount} rejtve)
-                </button>
-              </div>
-            )}
-
-            {visibleMessages.map((msg) => (
-              <MessageItem
-                key={msg.id}
-                msg={msg}
-                files={files}
-                onApplyFileEdit={onApplyFileEdit}
-                onUndoFileEdit={onUndoFileEdit}
-                onExecuteAgentAction={onExecuteAgentAction}
-                onOpenFile={onOpenFile}
-              />
-            ))}
-
-            {isSending && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3.5 py-2.5 text-xs text-[var(--ide-text-secondary)] w-fit max-w-full"
-              >
-                <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--ide-accent)] border-t-transparent shrink-0" />
-                <span>
-                  {activeLoadingMeta.mode === 'Plan'
-                    ? 'Az Ügynök tervez...'
-                    : `Az Ügynök elemzi a munkaterületet (${activeLoadingMeta.fastMode ? 'Gyors' : 'Mély'})...`}
-                </span>
-                {onCancelSend && (
+          ) : (
+            <div className="space-y-4">
+              {hiddenCount > 0 && (
+                <div className="flex justify-center">
                   <button
                     type="button"
-                    onClick={handleCancelClick}
-                    className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
+                    onClick={() =>
+                      setVisibleLimit((prev) => prev + VISIBLE_MESSAGE_BATCH)
+                    }
+                    className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 py-1.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
                   >
-                    Mégse
+                    Korábbi üzenetek megjelenítése ({hiddenCount} rejtve)
                   </button>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+                </div>
+              )}
+
+              {visibleMessages.map((msg) => (
+                <MessageItem
+                  key={msg.id}
+                  msg={msg}
+                  files={files}
+                  onApplyFileEdit={onApplyFileEdit}
+                  onUndoFileEdit={onUndoFileEdit}
+                  onExecuteAgentAction={onExecuteAgentAction}
+                  onOpenFile={onOpenFile}
+                />
+              ))}
+
+              {isSending && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3.5 py-2.5 text-xs text-[var(--ide-text-secondary)] w-fit max-w-full"
+                >
+                  <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--ide-accent)] border-t-transparent shrink-0" />
+                  <Shimmer as="span" className="text-xs font-medium">
+                    {activeLoadingMeta.mode === 'Plan'
+                      ? 'Az Ügynök tervez...'
+                      : `Az Ügynök elemzi a munkaterületet (${activeLoadingMeta.fastMode ? 'Gyors' : 'Mély'})...`}
+                  </Shimmer>
+                  {onCancelSend && (
+                    <button
+                      type="button"
+                      onClick={handleCancelClick}
+                      className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ide-red)] hover:bg-[var(--ide-red-soft)] cursor-pointer"
+                    >
+                      Mégse
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </ConversationContent>
+        <ConversationScrollButton
+          aria-label="Görgetés az aljára"
+          className="border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-primary)] shadow-md hover:bg-[var(--ide-surface-hover)]"
+        />
+      </Conversation>
 
       <form
         onSubmit={handleSubmit}

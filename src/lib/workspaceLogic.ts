@@ -3927,6 +3927,79 @@ export function detectProjectRunCommand(
   return 'python3 -u main.py';
 }
 
+const PYTHON_WEB_IMPORT_RE =
+  /(?:^|\n)\s*(?:from|import)\s+(flask|fastapi|uvicorn|gunicorn|streamlit|gradio|django|http\.server|socketserver|bottle|tornado|aiohttp|nicegui|dash|quart|starlette|sanic|panel|bokeh|waitress|hypercorn|falcon|cherrypy|reflex|flet|pywebio|shiny|webapp2)\b/;
+
+const JS_WEB_SERVER_RE =
+  /(?:\b(?:require\s*\(\s*['"](?:express|fastify|koa|hono|http|https)['"]\s*\)|from\s+['"](?:express|fastify|koa|hono|node:http|node:https|http|https)['"])|createServer\s*\()/;
+
+const WEB_RUN_COMMAND_RE =
+  /\b(http\.server|uvicorn|gunicorn|flask|streamlit|gradio|fastapi|django|nicegui|dash|panel|bokeh|npm\s+run\s+dev|npm\s+start|vite|next\s+dev|npx\s+serve)\b/i;
+
+const PKG_WEB_SCRIPT_RE =
+  /\b(vite|next|nuxt|astro|remix|webpack|parcel|serve|http-server|live-server|express|fastify|uvicorn|gunicorn|flask|streamlit|gradio|nodemon|tsx\s+watch|node\s+server)\b/i;
+
+export function isLikelyWebProject(
+  files: Record<string, WorkspaceFile>,
+  runCommand = '',
+): boolean {
+  if (runCommand && WEB_RUN_COMMAND_RE.test(runCommand)) {
+    return true;
+  }
+
+  if (hasOwnFile(files, 'index.html')) {
+    return true;
+  }
+
+  const pkgFile = getOwnFile(files, 'package.json');
+  if (pkgFile) {
+    try {
+      const parsed = JSON.parse(pkgFile.content) as {
+        scripts?: Record<string, unknown>;
+      };
+      const devScript = typeof parsed?.scripts?.dev === 'string' ? parsed.scripts.dev : '';
+      const startScript = typeof parsed?.scripts?.start === 'string' ? parsed.scripts.start : '';
+      if (PKG_WEB_SCRIPT_RE.test(devScript) || PKG_WEB_SCRIPT_RE.test(startScript)) {
+        return true;
+      }
+    } catch {
+    }
+  }
+
+  for (const [rawName, file] of Object.entries(files)) {
+    const name = rawName.replace(/^\/+/, '');
+    if (name.includes('node_modules/') || name.startsWith('.')) continue;
+    const content = typeof file?.content === 'string' ? file.content : '';
+    if (!content) continue;
+    if (name.endsWith('.py') && PYTHON_WEB_IMPORT_RE.test(content)) {
+      return true;
+    }
+    if (
+      (name.endsWith('.js') ||
+        name.endsWith('.ts') ||
+        name.endsWith('.mjs') ||
+        name.endsWith('.cjs')) &&
+      JS_WEB_SERVER_RE.test(content)
+    ) {
+      return true;
+    }
+    if (
+      name.endsWith('.go') &&
+      /("net\/http"|github\.com\/(?:gin-gonic\/gin|gofiber\/fiber|labstack\/echo))/.test(content)
+    ) {
+      return true;
+    }
+    if (
+      name.endsWith('.rs') &&
+      /\b(actix_web|axum|rocket|warp|tide)\b/.test(content)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function parseAgentFileEdits(responseText: string): {
   cleanText: string;
   edits: AgentFileEdit[];

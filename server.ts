@@ -69,11 +69,39 @@ interface WorkspaceSession {
   lastTimeoutRenewedAt: number;
 }
 
+interface PersistedEditorState {
+  tabs?: Array<{ id: string; type: string; fileName?: string; title?: string }>;
+  activeTabId?: string;
+  activeFileName?: string;
+  previewPort?: number;
+  previewSourceMode?: string;
+  cursorByFile?: Record<string, { start: number; end: number }>;
+  scrollByFile?: Record<string, number>;
+  updatedAt?: number;
+}
+
+interface PersistedPackageManifest {
+  pip: string[];
+  uv: string[];
+  npm: string[];
+  cargo: string[];
+  go: string[];
+  nix: string[];
+  pythonVersions: string[];
+  runtimes: string[];
+  updatedAt: number;
+}
+
 interface PersistedSessionEntry {
   sandboxId: string;
   templateId: string;
   createdAt: number;
   status: string;
+  appId?: string;
+  label?: string;
+  lastOpenedAt?: number;
+  editorState?: PersistedEditorState;
+  packages?: PersistedPackageManifest;
 }
 
 interface ActiveRunState {
@@ -145,6 +173,11 @@ interface WorkspaceDeploymentRecord {
   accessToken?: string;
 }
 
+const NON_HTTP_PREVIEW_PORTS = new Set<number>([
+  22, 25, 53, 111, 137, 138, 139, 445, 587, 993, 995, 3306, 5432, 6379, 27017,
+  49982, 49983,
+]);
+
 interface WorkspaceDatabaseStatus {
   postgresInstalled: boolean;
   postgresRunning: boolean;
@@ -174,6 +207,125 @@ class HttpStatusError extends Error {
   }
 }
 
+function sanitizePackageManifest(
+  raw: unknown,
+): PersistedPackageManifest | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const arr = (val: unknown): string[] =>
+    Array.isArray(val)
+      ? Array.from(
+          new Set(
+            val
+              .filter((x): x is string => typeof x === 'string')
+              .map((x) => x.trim())
+              .filter(Boolean),
+          ),
+        ).slice(0, 500)
+      : [];
+  return {
+    pip: arr(r.pip),
+    uv: arr(r.uv),
+    npm: arr(r.npm),
+    cargo: arr(r.cargo),
+    go: arr(r.go),
+    nix: arr(r.nix),
+    pythonVersions: arr(r.pythonVersions),
+    runtimes: arr(r.runtimes),
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now(),
+  };
+}
+
+function emptyPackageManifest(): PersistedPackageManifest {
+  return {
+    pip: [],
+    uv: [],
+    npm: [],
+    cargo: [],
+    go: [],
+    nix: [],
+    pythonVersions: [],
+    runtimes: [],
+    updatedAt: Date.now(),
+  };
+}
+
+function sanitizeEditorState(raw: unknown): PersistedEditorState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const state: PersistedEditorState = {
+    updatedAt: Date.now(),
+  };
+  if (Array.isArray(r.tabs)) {
+    state.tabs = r.tabs
+      .filter((t): t is Record<string, unknown> => !!t && typeof t === 'object')
+      .slice(0, 40)
+      .map((t) => ({
+        id: typeof t.id === 'string' ? t.id.slice(0, 120) : '',
+        type: typeof t.type === 'string' ? t.type.slice(0, 40) : 'editor',
+        fileName:
+          typeof t.fileName === 'string' ? t.fileName.slice(0, 300) : undefined,
+        title: typeof t.title === 'string' ? t.title.slice(0, 120) : undefined,
+      }))
+      .filter((t) => Boolean(t.id));
+  }
+  if (typeof r.activeTabId === 'string') {
+    state.activeTabId = r.activeTabId.slice(0, 120);
+  }
+  if (typeof r.activeFileName === 'string') {
+    state.activeFileName = r.activeFileName.slice(0, 300);
+  }
+  if (
+    typeof r.previewPort === 'number' &&
+    Number.isFinite(r.previewPort) &&
+    r.previewPort > 0 &&
+    r.previewPort <= 65535 &&
+    !NON_HTTP_PREVIEW_PORTS.has(Math.trunc(r.previewPort))
+  ) {
+    state.previewPort = Math.trunc(r.previewPort);
+  }
+  if (typeof r.previewSourceMode === 'string') {
+    state.previewSourceMode = r.previewSourceMode.slice(0, 32);
+  }
+  if (
+    r.cursorByFile &&
+    typeof r.cursorByFile === 'object' &&
+    !Array.isArray(r.cursorByFile)
+  ) {
+    const out: Record<string, { start: number; end: number }> = {};
+    for (const [k, v] of Object.entries(
+      r.cursorByFile as Record<string, unknown>,
+    ).slice(0, 80)) {
+      if (v && typeof v === 'object') {
+        const c = v as { start?: unknown; end?: unknown };
+        if (typeof c.start === 'number' && typeof c.end === 'number') {
+          out[k.slice(0, 300)] = {
+            start: Math.max(0, Math.trunc(c.start)),
+            end: Math.max(0, Math.trunc(c.end)),
+          };
+        }
+      }
+    }
+    state.cursorByFile = out;
+  }
+  if (
+    r.scrollByFile &&
+    typeof r.scrollByFile === 'object' &&
+    !Array.isArray(r.scrollByFile)
+  ) {
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(
+      r.scrollByFile as Record<string, unknown>,
+    ).slice(0, 80)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        out[k.slice(0, 300)] = Math.round(v);
+      }
+    }
+    state.scrollByFile = out;
+  }
+  return state;
+}
+
 function loadPersistedIndex(): void {
   try {
     if (!fs.existsSync(SESSION_INDEX_FILE)) return;
@@ -196,6 +348,20 @@ function loadPersistedIndex(): void {
           createdAt:
             typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
           status: typeof entry.status === 'string' ? entry.status : 'paused',
+          appId:
+            typeof entry.appId === 'string' && entry.appId.trim()
+              ? entry.appId.trim()
+              : undefined,
+          label:
+            typeof entry.label === 'string' && entry.label.trim()
+              ? entry.label.trim()
+              : undefined,
+          lastOpenedAt:
+            typeof entry.lastOpenedAt === 'number'
+              ? entry.lastOpenedAt
+              : undefined,
+          editorState: sanitizeEditorState(entry.editorState),
+          packages: sanitizePackageManifest(entry.packages),
         });
       }
     }
@@ -470,12 +636,39 @@ async function ensureWorkspaceReady(
   );
 }
 
-function persistSessionRecord(session: WorkspaceSession): void {
+function findLatestSessionForApp(
+  appId: string,
+): { workspaceId: string; entry: PersistedSessionEntry } | null {
+  const target = appId.trim();
+  if (!target) return null;
+  let best: { workspaceId: string; entry: PersistedSessionEntry } | null = null;
+  for (const [workspaceId, entry] of persistedIndex.entries()) {
+    if (entry.appId !== target || entry.status === 'terminated') continue;
+    const score = entry.lastOpenedAt ?? entry.createdAt ?? 0;
+    const bestScore = best
+      ? (best.entry.lastOpenedAt ?? best.entry.createdAt ?? 0)
+      : -1;
+    if (!best || score > bestScore) {
+      best = { workspaceId, entry };
+    }
+  }
+  return best;
+}
+
+function persistSessionRecord(
+  session: WorkspaceSession,
+  meta?: { appId?: string; label?: string; touchOpenedAt?: boolean },
+): void {
+  const prev = persistedIndex.get(session.workspaceId);
   persistedIndex.set(session.workspaceId, {
+    ...prev,
     sandboxId: session.sandbox.sandboxId,
     templateId: session.templateId,
     createdAt: session.createdAt,
     status: session.status,
+    appId: meta?.appId?.trim() || prev?.appId,
+    label: meta?.label?.trim() || prev?.label,
+    lastOpenedAt: meta?.touchOpenedAt ? Date.now() : (prev?.lastOpenedAt ?? Date.now()),
   });
   savePersistedIndex();
 }
@@ -483,6 +676,8 @@ function persistSessionRecord(session: WorkspaceSession): void {
 async function createOrResumeWorkspace(opts?: {
   workspaceId?: string;
   template?: string;
+  appId?: string;
+  label?: string;
 }): Promise<{
   workspace_id: string;
   sandbox_id: string;
@@ -491,10 +686,21 @@ async function createOrResumeWorkspace(opts?: {
   template_id: string;
   restored: boolean;
   default_runtime: string;
+  editor_state?: PersistedEditorState;
+  packages?: PersistedPackageManifest;
 }> {
   const apiKey = requireE2bApiKey();
-  const requestedId = opts?.workspaceId?.trim();
+  const appId = opts?.appId?.trim() || undefined;
+  const label = opts?.label?.trim() || undefined;
+  let requestedId = opts?.workspaceId?.trim();
   const requestedTemplate = opts?.template?.trim() || DEFAULT_TEMPLATE;
+
+  if (!requestedId && appId) {
+    const matched = findLatestSessionForApp(appId);
+    if (matched) {
+      requestedId = matched.workspaceId;
+    }
+  }
 
   if (requestedId) {
     const existing = sessions.get(requestedId);
@@ -508,7 +714,8 @@ async function createOrResumeWorkspace(opts?: {
         await ensureWorkspaceReady(existing.sandbox);
         existing.status = 'ready';
         existing.lastTimeoutRenewedAt = Date.now();
-        persistSessionRecord(existing);
+        persistSessionRecord(existing, { appId, label, touchOpenedAt: true });
+        const saved = persistedIndex.get(existing.workspaceId);
         return {
           workspace_id: existing.workspaceId,
           sandbox_id: existing.sandbox.sandboxId,
@@ -517,6 +724,8 @@ async function createOrResumeWorkspace(opts?: {
           template_id: existing.templateId,
           restored: true,
           default_runtime: 'python',
+          editor_state: saved?.editorState,
+          packages: saved?.packages,
         };
       } catch (err) {
         sessions.delete(requestedId);
@@ -548,7 +757,8 @@ async function createOrResumeWorkspace(opts?: {
         lastTimeoutRenewedAt: Date.now(),
       };
       sessions.set(requestedId, session);
-      persistSessionRecord(session);
+      persistSessionRecord(session, { appId, label, touchOpenedAt: true });
+      const saved = persistedIndex.get(requestedId);
       return {
         workspace_id: requestedId,
         sandbox_id: sandbox.sandboxId,
@@ -557,6 +767,8 @@ async function createOrResumeWorkspace(opts?: {
         template_id: session.templateId,
         restored: true,
         default_runtime: 'python',
+        editor_state: saved?.editorState,
+        packages: saved?.packages,
       };
     } catch (err) {
       throw new HttpStatusError(
@@ -580,7 +792,7 @@ async function createOrResumeWorkspace(opts?: {
         autoResume: true,
         pausedRetentionMs: PAUSED_RETENTION_MS,
       },
-      metadata: { workspace_id: workspaceId },
+      metadata: appId ? { workspace_id: workspaceId, app_id: appId } : { workspace_id: workspaceId },
     });
   } catch (err) {
     if (requestedTemplate !== 'base' && !opts?.template) {
@@ -593,7 +805,7 @@ async function createOrResumeWorkspace(opts?: {
           autoResume: true,
           pausedRetentionMs: PAUSED_RETENTION_MS,
         },
-        metadata: { workspace_id: workspaceId },
+        metadata: appId ? { workspace_id: workspaceId, app_id: appId } : { workspace_id: workspaceId },
       });
     } else {
       throw err;
@@ -612,7 +824,7 @@ async function createOrResumeWorkspace(opts?: {
     lastTimeoutRenewedAt: Date.now(),
   };
   sessions.set(workspaceId, session);
-  persistSessionRecord(session);
+  persistSessionRecord(session, { appId, label, touchOpenedAt: true });
 
   return {
     workspace_id: workspaceId,
@@ -872,7 +1084,7 @@ async function detectOpenWorkspacePorts(workspaceId: string) {
     const match = line.match(/(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::|\*):(\d+)\b/);
     if (match?.[1]) {
       const port = Number.parseInt(match[1], 10);
-      if (port > 0 && port < 65536 && port !== 49983 && port !== 49982) {
+      if (port > 0 && port < 65536 && !NON_HTTP_PREVIEW_PORTS.has(port)) {
         found.add(port);
       }
     }
@@ -1073,6 +1285,11 @@ async function installPythonVersion(
 
   const after = await listWorkspaceRuntimes(workspaceId);
   const activePy = after.runtimes.find((r) => r.id === 'python')?.version ?? null;
+  if (res.exitCode === 0) {
+    await recordPackageManifestDelta(workspaceId, {
+      pythonVersions: [version],
+    });
+  }
 
   return {
     version,
@@ -1131,6 +1348,9 @@ async function installNixPackages(
   );
 
   const after = await listWorkspaceRuntimes(workspaceId);
+  if (res.exitCode === 0) {
+    await recordPackageManifestDelta(workspaceId, { nix: packages });
+  }
 
   return {
     packages,
@@ -1260,6 +1480,9 @@ async function installWorkspaceRuntime(
 
   const after = await listWorkspaceRuntimes(workspaceId);
   const runtime = after.runtimes.find((r) => r.id === runtimeId)!;
+  if (installRes.exitCode === 0) {
+    await recordPackageManifestDelta(workspaceId, { runtimes: [runtimeId] });
+  }
 
   return {
     runtime,
@@ -1343,6 +1566,12 @@ async function installWorkspacePackages(
     WORKSPACE_ROOT,
     240_000,
   );
+
+  if (result.exitCode === 0) {
+    await recordPackageManifestDelta(workspaceId, {
+      [manager]: packages,
+    } as Partial<PersistedPackageManifest>);
+  }
 
   return {
     manager,
@@ -3085,6 +3314,767 @@ function sendRouteError(res: Response, err: unknown, fallback = 'Request failed.
   res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
 }
 
+const WORKSPACE_STATE_DIR = '/home/user/.workspace-state';
+const WORKSPACE_DEPS_FILE = `${WORKSPACE_STATE_DIR}/deps.json`;
+
+async function writeSandboxDepsFile(
+  sandbox: Sandbox,
+  manifest: PersistedPackageManifest,
+): Promise<void> {
+  try {
+    await sandbox.files.makeDir(WORKSPACE_STATE_DIR);
+    await sandbox.files.write(
+      WORKSPACE_DEPS_FILE,
+      JSON.stringify(manifest, null, 2),
+    );
+  } catch {
+  }
+}
+
+function mergeStringLists(a: string[] = [], b: string[] = []): string[] {
+  return Array.from(
+    new Set(
+      [...a, ...b].map((x) => x.trim()).filter(Boolean),
+    ),
+  ).slice(0, 500);
+}
+
+async function recordPackageManifestDelta(
+  workspaceId: string,
+  delta: Partial<PersistedPackageManifest>,
+): Promise<PersistedPackageManifest> {
+  const entry = persistedIndex.get(workspaceId);
+  const current = entry?.packages
+    ? sanitizePackageManifest(entry.packages) || emptyPackageManifest()
+    : emptyPackageManifest();
+  const next: PersistedPackageManifest = {
+    pip: mergeStringLists(current.pip, delta.pip),
+    uv: mergeStringLists(current.uv, delta.uv),
+    npm: mergeStringLists(current.npm, delta.npm),
+    cargo: mergeStringLists(current.cargo, delta.cargo),
+    go: mergeStringLists(current.go, delta.go),
+    nix: mergeStringLists(current.nix, delta.nix),
+    pythonVersions: mergeStringLists(
+      current.pythonVersions,
+      delta.pythonVersions,
+    ),
+    runtimes: mergeStringLists(current.runtimes, delta.runtimes),
+    updatedAt: Date.now(),
+  };
+  if (entry) {
+    entry.packages = next;
+    savePersistedIndex();
+  }
+  const session = sessions.get(workspaceId);
+  if (session && session.status !== 'terminated') {
+    await writeSandboxDepsFile(session.sandbox, next);
+  }
+  return next;
+}
+
+async function snapshotWorkspacePackages(
+  workspaceId: string,
+): Promise<{ manifest: PersistedPackageManifest; totalCount: number }> {
+  const session = await getOrAwakeSession(workspaceId);
+  const prev =
+    sanitizePackageManifest(persistedIndex.get(workspaceId)?.packages) ||
+    emptyPackageManifest();
+
+  const runtimeInfo = await listWorkspaceRuntimes(workspaceId).catch(() => ({
+    runtimes: [] as WorkspaceRuntimeEntry[],
+    pythonVersions: [] as string[],
+    nixPackages: [] as string[],
+  }));
+
+  const probeScript = [
+    RUNTIME_PATH_PREFIX,
+    'echo "===INSTALLED_MARKER==="',
+    `cat ${shellQuote(`${WORKSPACE_ROOT}/.workspace-installed-packages`)} 2>/dev/null || true`,
+    'echo "===PIP_USER==="',
+    'python3 -m pip list --user --format=freeze 2>/dev/null | head -n 200 || true',
+    'echo "===NPM_DEPS==="',
+    `node -e "try{const p=require('${WORKSPACE_ROOT}/package.json');console.log(Object.keys({...p.dependencies,...p.devDependencies}).join('\\n'))}catch{}" 2>/dev/null || true`,
+    'echo "===NPM_GLOBAL==="',
+    'npm ls -g --depth=0 --parseable 2>/dev/null | tail -n +2 | xargs -r -n1 basename 2>/dev/null | grep -vE "^(npm|corepack)$" | head -n 100 || true',
+    'echo "===GO_MOD==="',
+    `awk '/^require \\(/{f=1;next}/^\\)/{f=0}f{print $1}/^require [^\\(]/{print $2}' ${shellQuote(`${WORKSPACE_ROOT}/go.mod`)} 2>/dev/null | head -n 100 || true`,
+    'echo "===CARGO_TOML==="',
+    `awk '/^\\[dependencies\\]/{f=1;next}/^\\[/{f=0}f && /=/{sub(/=.*/,""); gsub(/ /,""); if($0!="") print $0}' ${shellQuote(`${WORKSPACE_ROOT}/Cargo.toml`)} 2>/dev/null | head -n 100 || true`,
+  ].join('\n');
+
+  const probe = await runSandboxCommand(
+    session.sandbox,
+    `sh -lc ${shellQuote(probeScript)}`,
+    WORKSPACE_ROOT,
+    25_000,
+  );
+
+  const sections: Record<string, string[]> = {};
+  let currentKey = '';
+  for (const rawLine of probe.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('===') && line.endsWith('===')) {
+      currentKey = line;
+      sections[currentKey] = [];
+      continue;
+    }
+    if (currentKey && line && !line.startsWith('#')) {
+      (sections[currentKey] ??= []).push(line);
+    }
+  }
+
+  const markerPip = (sections['===INSTALLED_MARKER==='] || [])
+    .map((x) => x.replace(/^(pip|uv):/, '').trim())
+    .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
+  const userPip = (sections['===PIP_USER==='] || [])
+    .map((x) => x.trim())
+    .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
+  const npmLocal = (sections['===NPM_DEPS==='] || []).filter(
+    (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
+  );
+  const npmGlobal = (sections['===NPM_GLOBAL==='] || []).filter(
+    (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
+  );
+  const goDeps = (sections['===GO_MOD==='] || []).filter(
+    (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
+  );
+  const cargoDeps = (sections['===CARGO_TOML==='] || []).filter(
+    (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
+  );
+
+  const installedRuntimes = runtimeInfo.runtimes
+    .filter((r) => r.installed)
+    .map((r) => r.id);
+
+  const manifest: PersistedPackageManifest = {
+    pip: mergeStringLists(prev.pip, [...markerPip, ...userPip]),
+    uv: prev.uv,
+    npm: mergeStringLists(prev.npm, [...npmLocal, ...npmGlobal]),
+    cargo: mergeStringLists(prev.cargo, cargoDeps),
+    go: mergeStringLists(prev.go, goDeps),
+    nix: mergeStringLists(prev.nix, runtimeInfo.nixPackages),
+    pythonVersions: mergeStringLists(
+      prev.pythonVersions,
+      runtimeInfo.pythonVersions,
+    ),
+    runtimes: mergeStringLists(prev.runtimes, installedRuntimes),
+    updatedAt: Date.now(),
+  };
+
+  const entry = persistedIndex.get(workspaceId);
+  if (entry) {
+    entry.packages = manifest;
+    savePersistedIndex();
+  }
+  await writeSandboxDepsFile(session.sandbox, manifest);
+
+  const totalCount =
+    manifest.pip.length +
+    manifest.uv.length +
+    manifest.npm.length +
+    manifest.cargo.length +
+    manifest.go.length +
+    manifest.nix.length +
+    manifest.pythonVersions.length;
+
+  return { manifest, totalCount };
+}
+
+async function restoreWorkspacePackages(
+  workspaceId: string,
+  overrideManifest?: PersistedPackageManifest,
+): Promise<{
+  restored: Record<string, number>;
+  errors: string[];
+  manifest: PersistedPackageManifest;
+}> {
+  const session = await getOrAwakeSession(workspaceId);
+  let manifest = overrideManifest
+    ? sanitizePackageManifest(overrideManifest)
+    : sanitizePackageManifest(persistedIndex.get(workspaceId)?.packages);
+
+  if (!manifest) {
+    try {
+      const content = await session.sandbox.files.read(WORKSPACE_DEPS_FILE);
+      manifest = sanitizePackageManifest(JSON.parse(content));
+    } catch {
+    }
+  }
+
+  if (!manifest) {
+    const empty = emptyPackageManifest();
+    return { restored: {}, errors: [], manifest: empty };
+  }
+
+  const restored: Record<string, number> = {};
+  const errors: string[] = [];
+
+  for (const rt of manifest.runtimes) {
+    if (rt === 'python') continue;
+    try {
+      const res = await installWorkspaceRuntime(workspaceId, rt);
+      if (res.exit_code === 0) restored.runtimes = (restored.runtimes ?? 0) + 1;
+      else errors.push(`Runtime ${rt}: ${res.stderr.trim() || 'telepítés sikertelen'}`);
+    } catch (e) {
+      errors.push(`Runtime ${rt}: ${e instanceof Error ? e.message : 'hiba'}`);
+    }
+  }
+
+  for (const pyVer of manifest.pythonVersions) {
+    if (!SAFE_PYTHON_VER_REGEX.test(pyVer)) continue;
+    try {
+      const res = await installPythonVersion(workspaceId, pyVer);
+      if (res.exit_code === 0) {
+        restored.pythonVersions = (restored.pythonVersions ?? 0) + 1;
+      }
+    } catch (e) {
+      errors.push(`Python ${pyVer}: ${e instanceof Error ? e.message : 'hiba'}`);
+    }
+  }
+
+  if (manifest.nix.length > 0) {
+    try {
+      const res = await installNixPackages(workspaceId, manifest.nix);
+      if (res.exit_code === 0) restored.nix = manifest.nix.length;
+      else errors.push(`Nix: ${res.stderr.trim() || 'telepítés sikertelen'}`);
+    } catch (e) {
+      errors.push(`Nix: ${e instanceof Error ? e.message : 'hiba'}`);
+    }
+  }
+
+  const managers: Array<{ id: PackageManagerId; list: string[] }> = [
+    { id: 'pip', list: manifest.pip },
+    { id: 'uv', list: manifest.uv },
+    { id: 'npm', list: manifest.npm },
+    { id: 'cargo', list: manifest.cargo },
+    { id: 'go', list: manifest.go },
+  ];
+
+  for (const m of managers) {
+    if (m.list.length === 0) continue;
+    for (let i = 0; i < m.list.length; i += 25) {
+      const batch = m.list
+        .slice(i, i + 25)
+        .filter((p) => !p.startsWith('-') && SAFE_PACKAGE_REGEX.test(p));
+      if (batch.length === 0) continue;
+      try {
+        const res = await installWorkspacePackages(workspaceId, m.id, batch);
+        if (res.exit_code === 0) {
+          restored[m.id] = (restored[m.id] ?? 0) + batch.length;
+        } else {
+          errors.push(
+            `${m.id}: ${res.stderr.trim().slice(0, 200) || 'telepítés sikertelen'}`,
+          );
+        }
+      } catch (e) {
+        errors.push(`${m.id}: ${e instanceof Error ? e.message : 'hiba'}`);
+      }
+    }
+  }
+
+  return { restored, errors, manifest };
+}
+
+function validateGitRepoPath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/')) {
+    throw new HttpStatusError(400, 'Érvénytelen fájlelérési út.');
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (
+    !normalized ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    normalized.includes('/../') ||
+    normalized.startsWith('/')
+  ) {
+    throw new HttpStatusError(400, 'A fájlútvonalnak a munkaterületen belül kell maradnia.');
+  }
+  const abs = path.posix.resolve(WORKSPACE_ROOT, normalized);
+  if (!abs.startsWith(`${WORKSPACE_ROOT}/`)) {
+    throw new HttpStatusError(400, 'A fájlútvonal kívül esik a munkaterületen.');
+  }
+  return normalized;
+}
+
+function validateGitBranchOrRef(raw: string): string {
+  const ref = raw.trim();
+  if (
+    !ref ||
+    ref.length > 160 ||
+    ref.startsWith('-') ||
+    ref.startsWith('/') ||
+    ref.endsWith('/') ||
+    ref.endsWith('.') ||
+    ref.endsWith('.lock') ||
+    ref.includes('..') ||
+    ref.includes('//') ||
+    ref.includes('@{') ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x20\x7f~^:?*[\\]/.test(ref)
+  ) {
+    throw new HttpStatusError(400, `Érvénytelen Git ág vagy hivatkozás: "${raw}".`);
+  }
+  return ref;
+}
+
+function validateGitRemoteName(raw: string): string {
+  const name = raw.trim();
+  if (!name || name.startsWith('-') || !/^[a-zA-Z0-9._-]{1,64}$/.test(name)) {
+    throw new HttpStatusError(400, `Érvénytelen távoli név: "${raw}".`);
+  }
+  return name;
+}
+
+function isBlockedGitHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (/^(fc|fd|fe80):/i.test(h)) return true;
+  return false;
+}
+
+function validateGitRemoteUrl(raw: string): string {
+  const url = raw.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!url || url.length > 500 || url.startsWith('-') || /[\x00-\x1f\x7f\s]/.test(url)) {
+    throw new HttpStatusError(400, 'Érvénytelen Git távoli URL.');
+  }
+  const lower = url.toLowerCase();
+  if (
+    lower.startsWith('file:') ||
+    lower.startsWith('ext:') ||
+    lower.startsWith('git::') ||
+    lower.startsWith('fd:')
+  ) {
+    throw new HttpStatusError(400, 'Ez a Git URL protokoll nem engedélyezett.');
+  }
+  if (/^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+(\.git)?$/.test(url)) {
+    const host = url.slice(4, url.indexOf(':'));
+    if (isBlockedGitHost(host)) {
+      throw new HttpStatusError(400, 'Belső hálózati cím nem engedélyezett.');
+    }
+    return url;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new HttpStatusError(
+      400,
+      'Adj meg érvényes https://, http://, ssh:// vagy git@host:repo.git URL-t.',
+    );
+  }
+  if (
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'ssh:'
+  ) {
+    throw new HttpStatusError(400, 'Csak HTTPS, HTTP vagy SSH Git URL engedélyezett.');
+  }
+  if (!parsed.hostname || isBlockedGitHost(parsed.hostname)) {
+    throw new HttpStatusError(400, 'Ez a kiszolgáló cím nem engedélyezett.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpStatusError(
+      400,
+      'Ne írd a tokent vagy jelszót az URL-be; használd a külön token mezőt.',
+    );
+  }
+  return url;
+}
+
+function scrubGitSecrets(text: string, token?: string): string {
+  if (!token || !text) return text;
+  return text.split(token).join('***');
+}
+
+async function ensureGitAvailable(sandbox: Sandbox): Promise<void> {
+  const probe = await runSandboxCommand(
+    sandbox,
+    `sh -lc '${RUNTIME_PATH_PREFIX} command -v git >/dev/null 2>&1'`,
+    WORKSPACE_ROOT,
+    10_000,
+  );
+  if (probe.exitCode === 0) return;
+  const installRes = await runSandboxCommand(
+    sandbox,
+    `sh -lc '${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.git; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else echo "Nem található csomagkezelő a git telepítéséhez" >&2; exit 1; fi'`,
+    WORKSPACE_ROOT,
+    180_000,
+  );
+  if (installRes.exitCode !== 0) {
+    throw new HttpStatusError(
+      500,
+      installRes.stderr.trim() || 'A git telepítése nem sikerült a sandboxban.',
+    );
+  }
+}
+
+async function runGitCommand(
+  sandbox: Sandbox,
+  args: string[],
+  opts?: {
+    cwd?: string;
+    timeoutMs?: number;
+    token?: string;
+    extraEnv?: Record<string, string>;
+  },
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const cwd = opts?.cwd || WORKSPACE_ROOT;
+  const timeoutMs = opts?.timeoutMs ?? 60_000;
+  const token = opts?.token?.trim() || undefined;
+  const gitCmd = `git ${args.map(shellQuote).join(' ')}`;
+
+  const envExports: string[] = [
+    'export GIT_TERMINAL_PROMPT=0',
+    'export LC_ALL=C.UTF-8',
+  ];
+  if (opts?.extraEnv) {
+    for (const [k, v] of Object.entries(opts.extraEnv)) {
+      if (/^[A-Z_][A-Z0-9_]*$/.test(k)) {
+        envExports.push(`export ${k}=${shellQuote(v)}`);
+      }
+    }
+  }
+
+  let askpassPath: string | null = null;
+  if (token) {
+    askpassPath = `/tmp/.git-askpass-${crypto.randomBytes(12).toString('hex')}`;
+    const askpassScript =
+      '#!/bin/sh\ncase "$1" in\n  *Username*|*username*) echo "x-access-token" ;;\n  *) printf "%s\\n" "$WORKSPACE_GIT_TOKEN" ;;\nesac\n';
+    const setupLines = [
+      RUNTIME_PATH_PREFIX,
+      ...envExports,
+      `trap 'rm -f ${shellQuote(askpassPath)}' EXIT INT TERM`,
+      `printf %s ${shellQuote(askpassScript)} > ${shellQuote(askpassPath)}`,
+      `chmod 700 ${shellQuote(askpassPath)}`,
+      `export GIT_ASKPASS=${shellQuote(askpassPath)}`,
+      `export WORKSPACE_GIT_TOKEN=${shellQuote(token)}`,
+      gitCmd,
+    ];
+    const res = await runSandboxCommand(
+      sandbox,
+      `sh -lc ${shellQuote(setupLines.join('\n'))}`,
+      cwd,
+      timeoutMs,
+    );
+    return {
+      stdout: scrubGitSecrets(res.stdout, token),
+      stderr: scrubGitSecrets(res.stderr, token),
+      exitCode: res.exitCode,
+    };
+  }
+
+  const lines = [RUNTIME_PATH_PREFIX, ...envExports, gitCmd];
+  return runSandboxCommand(
+    sandbox,
+    `sh -lc ${shellQuote(lines.join('\n'))}`,
+    cwd,
+    timeoutMs,
+  );
+}
+
+async function ensureWorkspaceGitignore(sandbox: Sandbox): Promise<void> {
+  const required = [
+    '.env',
+    '.env.local',
+    '.workspace-installed-packages',
+    '.workspace-state/',
+  ];
+  const giPath = `${WORKSPACE_ROOT}/.gitignore`;
+  let existing = '';
+  try {
+    existing = await sandbox.files.read(giPath);
+  } catch {
+    existing = '';
+  }
+  const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+  const missing = required.filter((r) => !existingLines.has(r));
+  if (missing.length === 0) return;
+  const prefix =
+    existing.length === 0 ? '' : existing.endsWith('\n') ? '' : '\n';
+  await sandbox.files.write(giPath, `${existing}${prefix}${missing.join('\n')}\n`);
+}
+
+async function getGitStatus(workspaceId: string) {
+  const session = await getOrAwakeSession(workspaceId);
+  await ensureGitAvailable(session.sandbox);
+  const check = await runGitCommand(session.sandbox, [
+    'rev-parse',
+    '--is-inside-work-tree',
+  ]);
+  if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
+    return {
+      initialized: false,
+      branch: null,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      userName: '',
+      userEmail: '',
+      remotes: [] as Array<{ name: string; fetchUrl: string; pushUrl: string }>,
+      staged: [] as Array<{ path: string; status: string; oldPath?: string }>,
+      unstaged: [] as Array<{ path: string; status: string; oldPath?: string }>,
+      untracked: [] as string[],
+      conflicted: [] as string[],
+      stashCount: 0,
+    };
+  }
+
+  const [statusRes, remotesRes, nameRes, emailRes, stashRes] =
+    await Promise.all([
+      runGitCommand(session.sandbox, [
+        'status',
+        '--porcelain=v2',
+        '--branch',
+        '-uall',
+      ]),
+      runGitCommand(session.sandbox, ['remote', '-v']),
+      runGitCommand(session.sandbox, ['config', '--get', 'user.name']),
+      runGitCommand(session.sandbox, ['config', '--get', 'user.email']),
+      runGitCommand(session.sandbox, ['stash', 'list']),
+    ]);
+
+  let branch: string | null = null;
+  let upstream: string | null = null;
+  let ahead = 0;
+  let behind = 0;
+  const staged: Array<{ path: string; status: string; oldPath?: string }> = [];
+  const unstaged: Array<{ path: string; status: string; oldPath?: string }> = [];
+  const untracked: string[] = [];
+  const conflicted: string[] = [];
+
+  for (const line of statusRes.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    if (line.startsWith('# branch.head ')) {
+      const val = line.slice('# branch.head '.length).trim();
+      branch = val === '(detached)' ? 'HEAD (leválasztott)' : val;
+    } else if (line.startsWith('# branch.upstream ')) {
+      upstream = line.slice('# branch.upstream '.length).trim();
+    } else if (line.startsWith('# branch.ab ')) {
+      const m = line.match(/\+(\d+)\s+-(\d+)/);
+      if (m) {
+        ahead = Number(m[1]) || 0;
+        behind = Number(m[2]) || 0;
+      }
+    } else if (line.startsWith('? ')) {
+      untracked.push(line.slice(2));
+    } else if (line.startsWith('u ')) {
+      const parts = line.split(' ');
+      if (parts.length >= 11) conflicted.push(parts.slice(10).join(' '));
+    } else if (line.startsWith('1 ')) {
+      const parts = line.split(' ');
+      if (parts.length >= 9) {
+        const xy = parts[1] ?? '';
+        const filePath = parts.slice(8).join(' ');
+        if (xy[0] && xy[0] !== '.') staged.push({ path: filePath, status: xy[0] });
+        if (xy[1] && xy[1] !== '.') unstaged.push({ path: filePath, status: xy[1] });
+      }
+    } else if (line.startsWith('2 ')) {
+      const tabIdx = line.indexOf('\t');
+      const head = tabIdx >= 0 ? line.slice(0, tabIdx) : line;
+      const orig = tabIdx >= 0 ? line.slice(tabIdx + 1) : undefined;
+      const parts = head.split(' ');
+      if (parts.length >= 10) {
+        const xy = parts[1] ?? '';
+        const filePath = parts.slice(9).join(' ');
+        if (xy[0] && xy[0] !== '.') {
+          staged.push({ path: filePath, status: xy[0], oldPath: orig });
+        }
+        if (xy[1] && xy[1] !== '.') {
+          unstaged.push({ path: filePath, status: xy[1], oldPath: orig });
+        }
+      }
+    }
+  }
+
+  const remoteMap = new Map<
+    string,
+    { name: string; fetchUrl: string; pushUrl: string }
+  >();
+  for (const line of remotesRes.stdout.split(/\r?\n/)) {
+    const m = line.match(/^(\S+)\s+(\S+)\s+\((fetch|push)\)$/);
+    if (!m) continue;
+    const name = m[1];
+    const url = m[2];
+    const kind = m[3];
+    if (!name || !url || !kind) continue;
+    const rec = remoteMap.get(name) || { name, fetchUrl: '', pushUrl: '' };
+    if (kind === 'fetch') rec.fetchUrl = url;
+    else rec.pushUrl = url;
+    remoteMap.set(name, rec);
+  }
+
+  const stashCount = stashRes.stdout
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0).length;
+
+  return {
+    initialized: true,
+    branch,
+    upstream,
+    ahead,
+    behind,
+    userName: nameRes.exitCode === 0 ? nameRes.stdout.trim() : '',
+    userEmail: emailRes.exitCode === 0 ? emailRes.stdout.trim() : '',
+    remotes: Array.from(remoteMap.values()),
+    staged,
+    unstaged,
+    untracked,
+    conflicted,
+    stashCount,
+  };
+}
+
+async function getGitDiff(
+  workspaceId: string,
+  opts: { path?: string; staged?: boolean; commit?: string },
+) {
+  const session = await getOrAwakeSession(workspaceId);
+  await ensureGitAvailable(session.sandbox);
+
+  if (opts.commit) {
+    const commitHash = opts.commit.trim();
+    if (!/^[a-fA-F0-9]{4,40}$/.test(commitHash)) {
+      throw new HttpStatusError(400, 'Érvénytelen commit azonosító.');
+    }
+    const args = ['show', '--stat', '--patch', '--color=never', commitHash];
+    if (opts.path) {
+      args.push('--', validateGitRepoPath(opts.path));
+    }
+    const res = await runGitCommand(session.sandbox, args);
+    if (res.exitCode !== 0) {
+      throw new HttpStatusError(400, res.stderr.trim() || 'Nem sikerült lekérni a commit diffet.');
+    }
+    return { diff: res.stdout.slice(0, 200_000), truncated: res.stdout.length > 200_000 };
+  }
+
+  const safePath = opts.path ? validateGitRepoPath(opts.path) : undefined;
+  if (safePath && !opts.staged) {
+    const ls = await runGitCommand(session.sandbox, [
+      'ls-files',
+      '--error-unmatch',
+      '--',
+      safePath,
+    ]);
+    if (ls.exitCode !== 0) {
+      try {
+        const content = await session.sandbox.files.read(`${WORKSPACE_ROOT}/${safePath}`);
+        const lines = content.split(/\r?\n/).slice(0, 400);
+        const fakeDiff = [
+          `--- /dev/null`,
+          `+++ b/${safePath}`,
+          `@@ -0,0 +1,${lines.length} @@`,
+          ...lines.map((l) => `+${l}`),
+        ].join('\n');
+        return { diff: fakeDiff, truncated: content.split(/\r?\n/).length > 400 };
+      } catch {
+        return { diff: '', truncated: false };
+      }
+    }
+  }
+
+  const args = ['diff', '--color=never'];
+  if (opts.staged) args.push('--cached');
+  if (safePath) args.push('--', safePath);
+  const res = await runGitCommand(session.sandbox, args);
+  return { diff: res.stdout.slice(0, 200_000), truncated: res.stdout.length > 200_000 };
+}
+
+async function getGitLog(workspaceId: string, limit = 40) {
+  const session = await getOrAwakeSession(workspaceId);
+  await ensureGitAvailable(session.sandbox);
+  const capped = Math.max(1, Math.min(200, Math.trunc(limit) || 40));
+  const sep = '\x1f';
+  const recSep = '\x1e';
+  const format = `%H${sep}%h${sep}%an${sep}%ae${sep}%at${sep}%s${sep}%D${recSep}`;
+  const res = await runGitCommand(session.sandbox, [
+    'log',
+    `-n`,
+    String(capped),
+    `--pretty=format:${format}`,
+  ]);
+  if (res.exitCode !== 0) {
+    return { commits: [] };
+  }
+  const commits = res.stdout
+    .split(recSep)
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [hash, shortHash, authorName, authorEmail, ts, subject, refs] =
+        entry.split(sep);
+      return {
+        hash: hash || '',
+        shortHash: shortHash || '',
+        authorName: authorName || '',
+        authorEmail: authorEmail || '',
+        timestamp: Number(ts) ? Number(ts) * 1000 : Date.now(),
+        subject: subject || '',
+        refs: refs
+          ? refs
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [],
+      };
+    });
+  return { commits };
+}
+
+async function getGitBranches(workspaceId: string) {
+  const session = await getOrAwakeSession(workspaceId);
+  await ensureGitAvailable(session.sandbox);
+  const res = await runGitCommand(session.sandbox, [
+    'for-each-ref',
+    '--format=%(HEAD)|%(refname:short)|%(refname)|%(upstream:short)',
+    'refs/heads',
+    'refs/remotes',
+  ]);
+  if (res.exitCode !== 0) {
+    return { local: [], remote: [] };
+  }
+  const local: Array<{ name: string; current: boolean; upstream: string | null }> = [];
+  const remote: string[] = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [head, shortName, fullName, upstream] = line.split('|');
+    if (!shortName || !fullName) continue;
+    if (fullName.startsWith('refs/heads/')) {
+      local.push({
+        name: shortName,
+        current: head === '*',
+        upstream: upstream || null,
+      });
+    } else if (
+      fullName.startsWith('refs/remotes/') &&
+      !shortName.endsWith('/HEAD')
+    ) {
+      remote.push(shortName);
+    }
+  }
+  return { local, remote };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
@@ -3093,16 +4083,76 @@ app.get('/api/workspaces/config', (_req, res) => {
   res.json(getWorkspaceConfigInfo());
 });
 
+app.get('/api/workspaces/sessions', (_req, res) => {
+  const list = Array.from(persistedIndex.entries()).map(([workspaceId, entry]) => ({
+    workspace_id: workspaceId,
+    sandbox_id: entry.sandboxId,
+    template_id: entry.templateId,
+    status: entry.status,
+    app_id: entry.appId ?? null,
+    label: entry.label ?? null,
+    created_at: entry.createdAt,
+    last_opened_at: entry.lastOpenedAt ?? entry.createdAt,
+    has_editor_state: Boolean(entry.editorState),
+    package_counts: entry.packages
+      ? {
+          pip: entry.packages.pip.length,
+          uv: entry.packages.uv.length,
+          npm: entry.packages.npm.length,
+          cargo: entry.packages.cargo.length,
+          go: entry.packages.go.length,
+          nix: entry.packages.nix.length,
+          pythonVersions: entry.packages.pythonVersions.length,
+          runtimes: entry.packages.runtimes.length,
+          updatedAt: entry.packages.updatedAt,
+        }
+      : null,
+  }));
+  list.sort((a, b) => b.last_opened_at - a.last_opened_at);
+  res.json({ sessions: list });
+});
+
+app.get('/api/workspaces/by-app/:appId', (req: Request, res: Response) => {
+  const appId = String(req.params.appId || '').trim();
+  const matched = findLatestSessionForApp(appId);
+  if (!matched) {
+    res.json({ found: false, session: null });
+    return;
+  }
+  res.json({
+    found: true,
+    session: {
+      workspace_id: matched.workspaceId,
+      sandbox_id: matched.entry.sandboxId,
+      template_id: matched.entry.templateId,
+      status: matched.entry.status,
+      app_id: matched.entry.appId ?? null,
+      label: matched.entry.label ?? null,
+      created_at: matched.entry.createdAt,
+      last_opened_at: matched.entry.lastOpenedAt ?? matched.entry.createdAt,
+      editor_state: matched.entry.editorState ?? null,
+      packages: matched.entry.packages ?? null,
+    },
+  });
+});
+
 app.post('/api/workspaces', async (req: Request, res: Response) => {
   try {
     const body =
       req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-        ? (req.body as { workspace_id?: unknown; template?: unknown })
+        ? (req.body as {
+            workspace_id?: unknown;
+            template?: unknown;
+            app_id?: unknown;
+            label?: unknown;
+          })
         : {};
     const result = await createOrResumeWorkspace({
       workspaceId:
         typeof body.workspace_id === 'string' ? body.workspace_id : undefined,
       template: typeof body.template === 'string' ? body.template : undefined,
+      appId: typeof body.app_id === 'string' ? body.app_id : undefined,
+      label: typeof body.label === 'string' ? body.label : undefined,
     });
     res.json(result);
   } catch (err) {
@@ -3649,6 +4699,825 @@ app.post(
   },
 );
 
+// --- Editor state & package persistence routes ---
+app.get(
+  '/api/workspaces/:workspaceId/state',
+  (req: Request, res: Response) => {
+    const workspaceId = String(req.params.workspaceId || '');
+    const entry = persistedIndex.get(workspaceId);
+    if (!entry) {
+      res.status(404).json({ error: 'Workspace session not found.' });
+      return;
+    }
+    res.json({
+      workspace_id: workspaceId,
+      app_id: entry.appId ?? null,
+      label: entry.label ?? null,
+      last_opened_at: entry.lastOpenedAt ?? entry.createdAt,
+      editor_state: entry.editorState ?? null,
+      packages: entry.packages ?? null,
+    });
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/state',
+  (req: Request, res: Response) => {
+    const workspaceId = String(req.params.workspaceId || '');
+    const entry = persistedIndex.get(workspaceId);
+    if (!entry) {
+      res.status(404).json({ error: 'Workspace session not found.' });
+      return;
+    }
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    if (typeof body.app_id === 'string' && body.app_id.trim()) {
+      entry.appId = body.app_id.trim().slice(0, 120);
+    }
+    if (typeof body.label === 'string' && body.label.trim()) {
+      entry.label = body.label.trim().slice(0, 160);
+    }
+    if (body.editor_state !== undefined) {
+      const sanitized = sanitizeEditorState(body.editor_state);
+      if (sanitized) entry.editorState = sanitized;
+    }
+    entry.lastOpenedAt = Date.now();
+    savePersistedIndex();
+    res.json({ ok: true, editor_state: entry.editorState ?? null });
+  },
+);
+
+app.get(
+  '/api/workspaces/:workspaceId/packages/snapshot',
+  (req: Request, res: Response) => {
+    const workspaceId = String(req.params.workspaceId || '');
+    const entry = persistedIndex.get(workspaceId);
+    if (!entry) {
+      res.status(404).json({ error: 'Workspace session not found.' });
+      return;
+    }
+    const manifest =
+      sanitizePackageManifest(entry.packages) || emptyPackageManifest();
+    const totalCount =
+      manifest.pip.length +
+      manifest.uv.length +
+      manifest.npm.length +
+      manifest.cargo.length +
+      manifest.go.length +
+      manifest.nix.length +
+      manifest.pythonVersions.length;
+    res.json({ manifest, totalCount });
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/packages/snapshot',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      res.json(await snapshotWorkspacePackages(workspaceId));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült elmenteni a csomaglistát.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/packages/restore',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as { manifest?: unknown })
+          : {};
+      const override = body.manifest
+        ? sanitizePackageManifest(body.manifest)
+        : undefined;
+      res.json(await restoreWorkspacePackages(workspaceId, override));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült visszaállítani a csomagokat.');
+    }
+  },
+);
+
+// --- Full Git routes ---
+app.get(
+  '/api/workspaces/:workspaceId/git/status',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      res.json(await getGitStatus(workspaceId));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni a Git állapotot.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/init',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { defaultBranch?: unknown })
+          : {};
+      const branch =
+        typeof body.defaultBranch === 'string' && body.defaultBranch.trim()
+          ? validateGitBranchOrRef(body.defaultBranch)
+          : 'main';
+      await ensureWorkspaceGitignore(session.sandbox);
+      let initRes = await runGitCommand(session.sandbox, ['init', '-b', branch]);
+      if (initRes.exitCode !== 0) {
+        initRes = await runGitCommand(session.sandbox, ['init']);
+        if (initRes.exitCode === 0) {
+          await runGitCommand(session.sandbox, ['checkout', '-B', branch]);
+        }
+      }
+      if (initRes.exitCode !== 0) {
+        throw new HttpStatusError(
+          500,
+          initRes.stderr.trim() || 'A git init sikertelen.',
+        );
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'A Git repository inicializálása sikertelen.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/clone',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as {
+              url?: unknown;
+              branch?: unknown;
+              token?: unknown;
+            })
+          : {};
+      const url = validateGitRemoteUrl(typeof body.url === 'string' ? body.url : '');
+      const branch =
+        typeof body.branch === 'string' && body.branch.trim()
+          ? validateGitBranchOrRef(body.branch)
+          : undefined;
+      const token =
+        typeof body.token === 'string' && body.token.trim()
+          ? body.token.trim()
+          : undefined;
+
+      const tmpDir = `/tmp/.git-clone-${crypto.randomBytes(8).toString('hex')}`;
+      const args = ['clone', '--depth', '50'];
+      if (branch) args.push('--branch', branch);
+      args.push('--', url, tmpDir);
+
+      try {
+        const cloneRes = await runGitCommand(session.sandbox, args, {
+          cwd: '/tmp',
+          timeoutMs: 180_000,
+          token,
+        });
+        if (cloneRes.exitCode !== 0) {
+          throw new HttpStatusError(
+            400,
+            cloneRes.stderr.trim() || 'A klónozás sikertelen.',
+          );
+        }
+        const syncRes = await runSandboxCommand(
+          session.sandbox,
+          `sh -lc ${shellQuote(`cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/`)}`,
+          '/tmp',
+          60_000,
+        );
+        if (syncRes.exitCode !== 0) {
+          throw new HttpStatusError(
+            500,
+            syncRes.stderr.trim() || 'Nem sikerült bemásolni a klónozott fájlokat.',
+          );
+        }
+        await ensureWorkspaceGitignore(session.sandbox);
+      } finally {
+        await runSandboxCommand(
+          session.sandbox,
+          `rm -rf ${shellQuote(tmpDir)}`,
+          '/tmp',
+          15_000,
+        ).catch(() => undefined);
+      }
+
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'A repository klónozása sikertelen.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/config',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { userName?: unknown; userEmail?: unknown })
+          : {};
+      if (typeof body.userName === 'string' && body.userName.trim()) {
+        await runGitCommand(session.sandbox, [
+          'config',
+          'user.name',
+          body.userName.trim().slice(0, 120),
+        ]);
+      }
+      if (typeof body.userEmail === 'string' && body.userEmail.trim()) {
+        await runGitCommand(session.sandbox, [
+          'config',
+          'user.email',
+          body.userEmail.trim().slice(0, 160),
+        ]);
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült menteni a Git beállításokat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/stage',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { paths?: unknown; all?: unknown })
+          : {};
+      let args: string[];
+      if (body.all === true) {
+        args = ['add', '-A'];
+      } else if (Array.isArray(body.paths) && body.paths.length > 0) {
+        const safePaths = body.paths
+          .filter((p): p is string => typeof p === 'string')
+          .slice(0, 200)
+          .map(validateGitRepoPath);
+        args = ['add', '--', ...safePaths];
+      } else {
+        res.status(400).json({ error: 'Adj meg fájlokat vagy válaszd az összeset.' });
+        return;
+      }
+      const r = await runGitCommand(session.sandbox, args);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'A stage művelet sikertelen.');
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült előkészíteni a változásokat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/unstage',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { paths?: unknown; all?: unknown })
+          : {};
+      const hasHead =
+        (await runGitCommand(session.sandbox, ['rev-parse', '--verify', 'HEAD']))
+          .exitCode === 0;
+      let args: string[];
+      if (body.all === true) {
+        args = hasHead ? ['reset', 'HEAD'] : ['rm', '--cached', '-r', '.'];
+      } else if (Array.isArray(body.paths) && body.paths.length > 0) {
+        const safePaths = body.paths
+          .filter((p): p is string => typeof p === 'string')
+          .slice(0, 200)
+          .map(validateGitRepoPath);
+        args = hasHead
+          ? ['reset', 'HEAD', '--', ...safePaths]
+          : ['rm', '--cached', '--', ...safePaths];
+      } else {
+        res.status(400).json({ error: 'Adj meg fájlokat vagy válaszd az összeset.' });
+        return;
+      }
+      const r = await runGitCommand(session.sandbox, args);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'Az unstage művelet sikertelen.');
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült kivenni a fájlokat a stage-ből.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/discard',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { paths?: unknown; untracked?: unknown })
+          : {};
+      if (!Array.isArray(body.paths) || body.paths.length === 0) {
+        res.status(400).json({ error: 'paths tömb kötelező.' });
+        return;
+      }
+      const safePaths = body.paths
+        .filter((p): p is string => typeof p === 'string')
+        .slice(0, 100)
+        .map(validateGitRepoPath);
+      const r = body.untracked
+        ? await runGitCommand(session.sandbox, ['clean', '-fd', '--', ...safePaths])
+        : await runGitCommand(session.sandbox, ['checkout', '--', ...safePaths]);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'A visszaállítás sikertelen.');
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült elvetni a változtatásokat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/commit',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { message?: unknown; amend?: unknown })
+          : {};
+      const message = typeof body.message === 'string' ? body.message.trim() : '';
+      if (!message || message.length > 4000) {
+        res.status(400).json({ error: 'Adj meg egy commit üzenetet.' });
+        return;
+      }
+      const nameCheck = await runGitCommand(session.sandbox, ['config', '--get', 'user.name']);
+      if (nameCheck.exitCode !== 0 || !nameCheck.stdout.trim()) {
+        await runGitCommand(session.sandbox, ['config', 'user.name', 'Workspace User']);
+      }
+      const emailCheck = await runGitCommand(session.sandbox, ['config', '--get', 'user.email']);
+      if (emailCheck.exitCode !== 0 || !emailCheck.stdout.trim()) {
+        await runGitCommand(session.sandbox, ['config', 'user.email', 'user@workspace.local']);
+      }
+      const args = ['commit'];
+      if (body.amend === true) args.push('--amend');
+      args.push('-m', message);
+      const r = await runGitCommand(session.sandbox, args);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(
+          400,
+          r.stderr.trim() || r.stdout.trim() || 'A commit sikertelen.',
+        );
+      }
+      res.json({
+        ok: true,
+        output: r.stdout.trim(),
+        status: await getGitStatus(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'A commit művelet sikertelen.');
+    }
+  },
+);
+
+app.get(
+  '/api/workspaces/:workspaceId/git/diff',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const filePath = typeof req.query.path === 'string' ? req.query.path : undefined;
+      const staged = req.query.staged === 'true' || req.query.staged === '1';
+      const commit = typeof req.query.commit === 'string' ? req.query.commit : undefined;
+      res.json(await getGitDiff(workspaceId, { path: filePath, staged, commit }));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni a diffet.');
+    }
+  },
+);
+
+app.get(
+  '/api/workspaces/:workspaceId/git/log',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const limit = Number.parseInt(String(req.query.limit ?? '40'), 10);
+      res.json(await getGitLog(workspaceId, limit));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni a commit előzményeket.');
+    }
+  },
+);
+
+app.get(
+  '/api/workspaces/:workspaceId/git/branches',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      res.json(await getGitBranches(workspaceId));
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni az ágakat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/branches',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { name?: unknown; checkout?: unknown })
+          : {};
+      const name = validateGitBranchOrRef(
+        typeof body.name === 'string' ? body.name : '',
+      );
+      const args =
+        body.checkout === false ? ['branch', '--', name] : ['checkout', '-b', name];
+      const r = await runGitCommand(session.sandbox, args);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'Az ág létrehozása sikertelen.');
+      }
+      res.json({
+        ok: true,
+        status: await getGitStatus(workspaceId),
+        branches: await getGitBranches(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült létrehozni az ágat.');
+    }
+  },
+);
+
+app.delete(
+  '/api/workspaces/:workspaceId/git/branches',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const name = validateGitBranchOrRef(
+        typeof req.query.name === 'string' ? req.query.name : '',
+      );
+      const force = req.query.force === 'true' || req.query.force === '1';
+      const r = await runGitCommand(session.sandbox, [
+        'branch',
+        force ? '-D' : '-d',
+        '--',
+        name,
+      ]);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'Az ág törlése sikertelen.');
+      }
+      res.json({
+        ok: true,
+        status: await getGitStatus(workspaceId),
+        branches: await getGitBranches(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült törölni az ágat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/checkout',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { target?: unknown })
+          : {};
+      const target = validateGitBranchOrRef(
+        typeof body.target === 'string' ? body.target : '',
+      );
+      const r = await runGitCommand(session.sandbox, ['checkout', '--', target]);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'Az ágváltás sikertelen.');
+      }
+      res.json({
+        ok: true,
+        status: await getGitStatus(workspaceId),
+        branches: await getGitBranches(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült ágat váltani.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/merge',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { branch?: unknown })
+          : {};
+      const branch = validateGitBranchOrRef(
+        typeof body.branch === 'string' ? body.branch : '',
+      );
+      const r = await runGitCommand(session.sandbox, ['merge', '--no-edit', '--', branch]);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(
+          400,
+          r.stderr.trim() || r.stdout.trim() || 'Az összevonás sikertelen (lehetséges ütközés).',
+        );
+      }
+      res.json({
+        ok: true,
+        output: r.stdout.trim(),
+        status: await getGitStatus(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült összevonni az ágat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/remote',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { action?: unknown; name?: unknown; url?: unknown })
+          : {};
+      const action = body.action;
+      const name = validateGitRemoteName(
+        typeof body.name === 'string' ? body.name : 'origin',
+      );
+      if (action === 'remove') {
+        const r = await runGitCommand(session.sandbox, ['remote', 'remove', name]);
+        if (r.exitCode !== 0) {
+          throw new HttpStatusError(400, r.stderr.trim() || 'A remote törlése sikertelen.');
+        }
+      } else if (action === 'add' || action === 'set-url') {
+        const url = validateGitRemoteUrl(typeof body.url === 'string' ? body.url : '');
+        const r = await runGitCommand(session.sandbox, [
+          'remote',
+          action,
+          name,
+          url,
+        ]);
+        if (r.exitCode !== 0) {
+          throw new HttpStatusError(
+            400,
+            r.stderr.trim() || 'A remote mentése sikertelen.',
+          );
+        }
+      } else {
+        res.status(400).json({ error: 'Érvénytelen remote művelet.' });
+        return;
+      }
+      res.json({ ok: true, status: await getGitStatus(workspaceId) });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült módosítani a távoli tárolót.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/fetch',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { prune?: unknown; token?: unknown })
+          : {};
+      const token =
+        typeof body.token === 'string' && body.token.trim()
+          ? body.token.trim()
+          : undefined;
+      const args = ['fetch', '--all'];
+      if (body.prune) args.push('--prune');
+      const r = await runGitCommand(session.sandbox, args, {
+        token,
+        timeoutMs: 120_000,
+      });
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'A fetch sikertelen.');
+      }
+      res.json({
+        ok: true,
+        output: (r.stdout + '\n' + r.stderr).trim(),
+        status: await getGitStatus(workspaceId),
+        branches: await getGitBranches(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni a távoli változásokat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/pull',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { remote?: unknown; branch?: unknown; token?: unknown })
+          : {};
+      const args = ['pull'];
+      if (typeof body.remote === 'string' && body.remote.trim()) {
+        args.push(validateGitRemoteName(body.remote));
+        if (typeof body.branch === 'string' && body.branch.trim()) {
+          args.push(validateGitBranchOrRef(body.branch));
+        }
+      }
+      const token =
+        typeof body.token === 'string' && body.token.trim()
+          ? body.token.trim()
+          : undefined;
+      const r = await runGitCommand(session.sandbox, args, {
+        token,
+        timeoutMs: 120_000,
+      });
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(
+          400,
+          r.stderr.trim() || r.stdout.trim() || 'A pull sikertelen.',
+        );
+      }
+      res.json({
+        ok: true,
+        output: (r.stdout + '\n' + r.stderr).trim(),
+        status: await getGitStatus(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lehúzni a változásokat.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/push',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as {
+              remote?: unknown;
+              branch?: unknown;
+              setUpstream?: unknown;
+              token?: unknown;
+            })
+          : {};
+      const args = ['push'];
+      if (body.setUpstream) args.push('-u');
+      if (typeof body.remote === 'string' && body.remote.trim()) {
+        args.push(validateGitRemoteName(body.remote));
+        if (typeof body.branch === 'string' && body.branch.trim()) {
+          args.push(validateGitBranchOrRef(body.branch));
+        }
+      }
+      const token =
+        typeof body.token === 'string' && body.token.trim()
+          ? body.token.trim()
+          : undefined;
+      const r = await runGitCommand(session.sandbox, args, {
+        token,
+        timeoutMs: 120_000,
+      });
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(
+          400,
+          r.stderr.trim() || r.stdout.trim() || 'A push sikertelen.',
+        );
+      }
+      res.json({
+        ok: true,
+        output: (r.stdout + '\n' + r.stderr).trim(),
+        status: await getGitStatus(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült feltölteni a commitokat.');
+    }
+  },
+);
+
+app.get(
+  '/api/workspaces/:workspaceId/git/stash',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const r = await runGitCommand(session.sandbox, ['stash', 'list']);
+      const stashes = r.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line, index) => {
+          const m = line.match(/^(stash@\{\d+\}):\s*(.*)$/);
+          return {
+            index,
+            ref: m ? m[1] : `stash@{${index}}`,
+            message: m ? m[2] : line,
+          };
+        });
+      res.json({ stashes });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült lekérni a stash listát.');
+    }
+  },
+);
+
+app.post(
+  '/api/workspaces/:workspaceId/git/stash',
+  async (req: Request, res: Response) => {
+    try {
+      const workspaceId = String(req.params.workspaceId || '');
+      const session = await getOrAwakeSession(workspaceId);
+      await ensureGitAvailable(session.sandbox);
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as { action?: unknown; message?: unknown; index?: unknown })
+          : {};
+      const action = body.action;
+      const idx =
+        typeof body.index === 'number' && Number.isInteger(body.index) && body.index >= 0
+          ? body.index
+          : 0;
+      const ref = `stash@{${idx}}`;
+      let args: string[];
+      if (action === 'push') {
+        args = ['stash', 'push', '-u'];
+        if (typeof body.message === 'string' && body.message.trim()) {
+          args.push('-m', body.message.trim().slice(0, 200));
+        }
+      } else if (action === 'pop') {
+        args = ['stash', 'pop', ref];
+      } else if (action === 'apply') {
+        args = ['stash', 'apply', ref];
+      } else if (action === 'drop') {
+        args = ['stash', 'drop', ref];
+      } else {
+        res.status(400).json({ error: 'Érvénytelen stash művelet.' });
+        return;
+      }
+      const r = await runGitCommand(session.sandbox, args);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(400, r.stderr.trim() || 'A stash művelet sikertelen.');
+      }
+      res.json({
+        ok: true,
+        output: r.stdout.trim(),
+        status: await getGitStatus(workspaceId),
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Nem sikerült végrehajtani a stash műveletet.');
+    }
+  },
+);
+
 app.all(
   '/preview-proxy/:workspaceId/:port*',
   async (req: Request, res: Response) => {
@@ -3657,6 +5526,21 @@ app.all(
       const port = Number.parseInt(String(req.params.port || '3000'), 10);
       if (!Number.isFinite(port) || port <= 0 || port > 65535) {
         res.status(400).send('Invalid preview port.');
+        return;
+      }
+      if (NON_HTTP_PREVIEW_PORTS.has(port)) {
+        const msg = `A(z) ${port}-es port nem webes előnézeti port (pl. SSH vagy adatbázis). Válassz egy HTTP szerver portot (pl. 3000, 5173 vagy 8000).`;
+        const accept = String(req.headers.accept || '');
+        if (accept.includes('text/html')) {
+          res
+            .status(400)
+            .type('html')
+            .send(
+              `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nem támogatott előnézeti port</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A(z) ${port}-es port nem használható előnézethez</h1><p>${msg}</p></div></body></html>`,
+            );
+          return;
+        }
+        res.status(400).json({ error: msg, port });
         return;
       }
       const prefix = `/preview-proxy/${encodeURIComponent(workspaceId)}/${port}`;
@@ -3676,6 +5560,21 @@ app.all(
         headers: req.headers,
         body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
       });
+      if (
+        upstream.status === 502 &&
+        String(req.headers.accept || '').includes('text/html')
+      ) {
+        const bodyText = upstream.body.toString('utf-8');
+        if (bodyText.includes('port is not open')) {
+          res
+            .status(502)
+            .type('html')
+            .send(
+              `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nincs futó szerver</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A sandbox fut, de a(z) ${port}-es porton nincs nyitott szerver</h1><p>Indítsd el az alkalmazás szerverét ezen a porton (pl. a Futtatás gombbal), vagy válts egy másik portra (pl. 3000, 5173, 8000).</p></div></body></html>`,
+            );
+          return;
+        }
+      }
       res.status(upstream.status);
       for (const [key, val] of Object.entries(upstream.headers)) {
         res.setHeader(key, val);
