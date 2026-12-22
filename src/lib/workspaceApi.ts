@@ -31,6 +31,7 @@ export interface WorkspaceFileEntry {
   path: string;
   is_directory: boolean;
   size: number | null;
+  mtime_ms?: number | null;
 }
 
 export interface WorkspacePreviewResponse {

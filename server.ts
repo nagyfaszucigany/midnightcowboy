@@ -979,6 +979,20 @@ function mapEntryInfo(entry: EntryInfo, parentPath: string) {
   };
 }
 
+const PRUNED_SYNC_DIRS = [
+  'node_modules',
+  '.git',
+  'dist',
+  '.next',
+  '.nuxt',
+  '.zig-cache',
+  'zig-out',
+  '.venv',
+  '__pycache__',
+  '.cache',
+  'target',
+];
+
 async function listWorkspaceFiles(
   workspaceId: string,
   targetPath = WORKSPACE_ROOT,
@@ -986,7 +1000,46 @@ async function listWorkspaceFiles(
 ) {
   const session = await getOrAwakeSession(workspaceId);
   const resolved = resolveWorkspacePath(targetPath);
-  const depth = recursive ? 5 : 1;
+  if (recursive) {
+    try {
+      const pruneExpr = PRUNED_SYNC_DIRS.map((dir) => `-name ${shellQuote(dir)}`).join(' -o ');
+      const findCmd = `find ${shellQuote(resolved)} -mindepth 1 \\( -type d \\( ${pruneExpr} \\) -prune \\) -o \\( -type f -o -type d \\) -printf '%y\\t%s\\t%T@\\t%p\\0'`;
+      const res = await runSandboxCommand(session.sandbox, findCmd, resolved, 20_000);
+      if (res.exitCode === 0) {
+        const records = res.stdout.split('\0');
+        const mapped: Array<{
+          name: string;
+          path: string;
+          is_directory: boolean;
+          size: number | null;
+          mtime_ms: number | null;
+        }> = [];
+        for (const rec of records) {
+          if (!rec) continue;
+          const i1 = rec.indexOf('\t');
+          const i2 = i1 >= 0 ? rec.indexOf('\t', i1 + 1) : -1;
+          const i3 = i2 >= 0 ? rec.indexOf('\t', i2 + 1) : -1;
+          if (i1 < 0 || i2 < 0 || i3 < 0) continue;
+          const typeChar = rec.slice(0, i1);
+          const sizeStr = rec.slice(i1 + 1, i2);
+          const mtimeStr = rec.slice(i2 + 1, i3);
+          const entryPath = rec.slice(i3 + 1);
+          if (!entryPath) continue;
+          const parsedMtime = Number(mtimeStr);
+          mapped.push({
+            name: posixPath.basename(entryPath),
+            path: entryPath,
+            is_directory: typeChar === 'd',
+            size: /^\d+$/.test(sizeStr) ? Number(sizeStr) : null,
+            mtime_ms: Number.isFinite(parsedMtime) ? Math.round(parsedMtime * 1000) : null,
+          });
+        }
+        return mapped;
+      }
+    } catch {
+    }
+  }
+  const depth = recursive ? 8 : 1;
   const entries = await session.sandbox.files.list(resolved, { depth });
   return entries.map((e) => mapEntryInfo(e, resolved));
 }

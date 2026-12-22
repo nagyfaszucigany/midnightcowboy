@@ -10,6 +10,7 @@ interface PtyTerminalProps {
   theme: 'Dark' | 'Light';
   fontSize?: number;
   reconnectNonce?: number;
+  onWorkspaceActivity?: () => void;
 }
 
 const DARK_TERMINAL_THEME: ITheme = {
@@ -65,6 +66,7 @@ export function PtyTerminal({
   theme,
   fontSize = 13,
   reconnectNonce = 0,
+  onWorkspaceActivity,
 }: PtyTerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -72,9 +74,67 @@ export function PtyTerminal({
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
+  const activityTimerRef = useRef<number | null>(null);
+  const activityTrailTimerRef = useRef<number | null>(null);
+  const activityPollRef = useRef<number | null>(null);
+  const pendingActivitySyncRef = useRef<boolean>(false);
+  const onWorkspaceActivityRef = useRef<(() => void) | undefined>(onWorkspaceActivity);
+  onWorkspaceActivityRef.current = onWorkspaceActivity;
   const attemptRef = useRef<number>(0);
   const disposedRef = useRef<boolean>(false);
   const [copiedNotice, setCopiedNotice] = useState<string>('');
+
+  const clearActivityTimers = useCallback(() => {
+    if (activityTimerRef.current !== null) {
+      window.clearTimeout(activityTimerRef.current);
+      activityTimerRef.current = null;
+    }
+    if (activityTrailTimerRef.current !== null) {
+      window.clearTimeout(activityTrailTimerRef.current);
+      activityTrailTimerRef.current = null;
+    }
+    if (activityPollRef.current !== null) {
+      window.clearInterval(activityPollRef.current);
+      activityPollRef.current = null;
+    }
+  }, []);
+
+  const scheduleActivitySync = useCallback(
+    (fromCommandSubmit: boolean) => {
+      if (fromCommandSubmit) {
+        pendingActivitySyncRef.current = true;
+        if (activityPollRef.current === null) {
+          activityPollRef.current = window.setInterval(() => {
+            if (pendingActivitySyncRef.current) {
+              onWorkspaceActivityRef.current?.();
+            }
+          }, 3000);
+        }
+      }
+      if (!pendingActivitySyncRef.current) return;
+      if (activityTimerRef.current !== null) {
+        window.clearTimeout(activityTimerRef.current);
+      }
+      activityTimerRef.current = window.setTimeout(() => {
+        activityTimerRef.current = null;
+        if (!pendingActivitySyncRef.current) return;
+        pendingActivitySyncRef.current = false;
+        if (activityPollRef.current !== null) {
+          window.clearInterval(activityPollRef.current);
+          activityPollRef.current = null;
+        }
+        onWorkspaceActivityRef.current?.();
+        if (activityTrailTimerRef.current !== null) {
+          window.clearTimeout(activityTrailTimerRef.current);
+        }
+        activityTrailTimerRef.current = window.setTimeout(() => {
+          activityTrailTimerRef.current = null;
+          onWorkspaceActivityRef.current?.();
+        }, 2500);
+      }, 1200);
+    },
+    [],
+  );
 
   const focusTerminal = useCallback(() => {
     terminalRef.current?.focus();
@@ -89,8 +149,11 @@ export function PtyTerminal({
       ? `\x1b[200~${normalized}\x1b[201~`
       : normalized;
     ws.send(JSON.stringify({ type: 'input', data: payload }));
+    if (normalized.includes('\r')) {
+      scheduleActivitySync(true);
+    }
     term.focus();
-  }, []);
+  }, [scheduleActivitySync]);
 
   const pasteFromClipboard = useCallback(async () => {
     try {
@@ -254,6 +317,9 @@ export function PtyTerminal({
           const msg = JSON.parse(String(event.data)) as { type?: string; data?: string };
           if (msg.type === 'output' && typeof msg.data === 'string') {
             term.write(msg.data);
+            if (pendingActivitySyncRef.current) {
+              scheduleActivitySync(false);
+            }
           }
         } catch {
           return;
@@ -280,6 +346,9 @@ export function PtyTerminal({
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'input', data }));
+        if (data.includes('\r') || data.includes('\n')) {
+          scheduleActivitySync(true);
+        }
       }
     });
 
@@ -370,6 +439,11 @@ export function PtyTerminal({
       disposedRef.current = true;
       clearReconnectTimer();
       clearHeartbeat();
+      if (pendingActivitySyncRef.current) {
+        pendingActivitySyncRef.current = false;
+        onWorkspaceActivityRef.current?.();
+      }
+      clearActivityTimers();
       ro?.disconnect();
       window.removeEventListener('resize', onWindowResize);
       window.visualViewport?.removeEventListener('resize', onWindowResize);
@@ -400,7 +474,7 @@ export function PtyTerminal({
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
-  }, [workspaceId, reconnectNonce, fontSize, theme, pasteFromClipboard, handleCopySelection, pasteText]);
+  }, [workspaceId, reconnectNonce, fontSize, theme, pasteFromClipboard, handleCopySelection, pasteText, scheduleActivitySync, clearActivityTimers]);
 
   useEffect(() => {
     if (!reconnectNonce) return;

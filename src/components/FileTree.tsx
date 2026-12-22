@@ -34,6 +34,8 @@ interface FileTreeProps {
   onSearchQueryChange?: (q: string) => void;
   compact?: boolean;
   revealNonce?: number;
+  onRefreshFiles?: () => void;
+  isRefreshingFiles?: boolean;
 }
 
 interface MenuState {
@@ -274,6 +276,8 @@ export function FileTree({
   onSearchQueryChange,
   compact = false,
   revealNonce = 0,
+  onRefreshFiles,
+  isRefreshingFiles = false,
 }: FileTreeProps) {
   const createErrorId = useId();
 
@@ -628,19 +632,32 @@ export function FileTree({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setShowNewFileInput((v) => !v);
-            setCreateError('');
-          }}
-          aria-label="Új fájl létrehozása"
-          aria-expanded={showNewFileInput}
-          className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <SvgIcon d={ICONS.plus} size={14} />
-          Új fájl
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onRefreshFiles && (
+            <button
+              type="button"
+              onClick={onRefreshFiles}
+              disabled={isRefreshingFiles}
+              aria-label="Fájlok frissítése a sandboxból"
+              className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {isRefreshingFiles ? 'Szinkron...' : 'Frissítés'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowNewFileInput((v) => !v);
+              setCreateError('');
+            }}
+            aria-label="Új fájl létrehozása"
+            aria-expanded={showNewFileInput}
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <SvgIcon d={ICONS.plus} size={14} />
+            Új fájl
+          </button>
+        </div>
       </div>
 
       {showNewFileInput && (

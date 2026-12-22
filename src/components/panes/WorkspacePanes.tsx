@@ -738,6 +738,8 @@ interface ShellPaneProps {
   preferredCloudTab?: 'terminal' | 'console';
   cloudTabNonce?: number;
   onConnectWorkspace?: () => void;
+  onSyncWorkspaceFiles?: () => void;
+  isSyncingFiles?: boolean;
 }
 
 export function ShellPane({
@@ -750,6 +752,8 @@ export function ShellPane({
   preferredCloudTab,
   cloudTabNonce = 0,
   onConnectWorkspace,
+  onSyncWorkspaceFiles,
+  isSyncingFiles = false,
 }: ShellPaneProps) {
   const [command, setCommand] = useState('');
   const [history, setHistory] = useState<string[]>([]);
@@ -813,6 +817,17 @@ export function ShellPane({
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            {onSyncWorkspaceFiles && (
+              <button
+                type="button"
+                onClick={onSyncWorkspaceFiles}
+                disabled={isSyncingFiles}
+                aria-label="Fájlok szinkronizálása a sandboxból"
+                className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {isSyncingFiles ? 'Szinkron...' : 'Fájlok frissítése'}
+              </button>
+            )}
             <div className="flex items-center rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-0.5 text-[11px]">
               <button
                 type="button"
@@ -845,6 +860,7 @@ export function ShellPane({
             workspaceId={workspaceId}
             theme={theme}
             reconnectNonce={ptyReconnectNonce}
+            onWorkspaceActivity={onSyncWorkspaceFiles}
           />
         </div>
         {cloudTab === 'console' && (
