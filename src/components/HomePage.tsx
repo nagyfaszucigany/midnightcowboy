@@ -81,6 +81,7 @@ export function HomePage({
   const nameInputRef = useRef<HTMLInputElement>(null);
   const createSectionRef = useRef<HTMLElement>(null);
   const appsSectionRef = useRef<HTMLElement>(null);
+  const mainScrollRef = useRef<HTMLElement>(null);
 
   const activeApp = useMemo(
     () => apps.find((a) => a.id === activeAppId) ?? apps[0] ?? null,
@@ -149,7 +150,7 @@ export function HomePage({
       <header className="flex h-14 items-center justify-between gap-8 border-b border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-4 sm:px-6 shrink-0">
         <button
           type="button"
-          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          onClick={() => mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
           className="flex items-center gap-2.5 text-base font-bold tracking-tight text-[var(--ide-text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
         >
           <AgentIcon size={20} />
@@ -205,7 +206,10 @@ export function HomePage({
         </div>
       </header>
 
-      <main className="ios-scroll safe-bottom-offset flex-1 overflow-y-auto bg-[var(--ide-bg-primary)]">
+      <main
+        ref={mainScrollRef}
+        className="ios-scroll safe-bottom-offset flex-1 overflow-y-auto bg-[var(--ide-bg-primary)]"
+      >
         <div className="mx-auto w-full max-w-6xl space-y-10 px-4 py-6 sm:px-8 sm:py-10">
           <section className="space-y-6">
             <div className="space-y-2">

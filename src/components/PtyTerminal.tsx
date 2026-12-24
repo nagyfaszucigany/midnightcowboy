@@ -82,6 +82,8 @@ export function PtyTerminal({
   onWorkspaceActivityRef.current = onWorkspaceActivity;
   const attemptRef = useRef<number>(0);
   const disposedRef = useRef<boolean>(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  const connectFnRef = useRef<(() => void) | null>(null);
   const [copiedNotice, setCopiedNotice] = useState<string>('');
 
   const clearActivityTimers = useCallback(() => {
@@ -191,7 +193,13 @@ export function PtyTerminal({
         document.body.removeChild(helper);
       }
       setCopiedNotice('Másolva');
-      window.setTimeout(() => setCopiedNotice(''), 1200);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedNotice('');
+        copiedTimerRef.current = null;
+      }, 1200);
     } catch {
       setCopiedNotice('');
     }
@@ -233,6 +241,7 @@ export function PtyTerminal({
     let activeWs: WebSocket | null = null;
 
     const sendResize = () => {
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
       try {
         fitAddon.fit();
         if (activeWs && activeWs.readyState === WebSocket.OPEN && term.cols > 0 && term.rows > 0) {
@@ -381,12 +390,12 @@ export function PtyTerminal({
       const text = event.clipboardData?.getData('text/plain');
       if (typeof text === 'string' && text.length > 0) {
         event.preventDefault();
+        event.stopPropagation();
         pasteText(text);
       }
     };
 
     el.addEventListener('paste', handlePasteEvent, true);
-    term.element?.addEventListener('paste', handlePasteEvent, true);
 
     const handleContextMenu = (event: MouseEvent) => {
       event.preventDefault();
@@ -433,16 +442,19 @@ export function PtyTerminal({
       }
     }, 20_000);
 
+    connectFnRef.current = connect;
     connect();
 
     return () => {
       disposedRef.current = true;
+      connectFnRef.current = null;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
       clearReconnectTimer();
       clearHeartbeat();
-      if (pendingActivitySyncRef.current) {
-        pendingActivitySyncRef.current = false;
-        onWorkspaceActivityRef.current?.();
-      }
+      pendingActivitySyncRef.current = false;
       clearActivityTimers();
       ro?.disconnect();
       window.removeEventListener('resize', onWindowResize);
@@ -452,7 +464,6 @@ export function PtyTerminal({
       window.removeEventListener('online', onVisibility);
       window.removeEventListener('focus', onVisibility);
       el.removeEventListener('paste', handlePasteEvent, true);
-      term.element?.removeEventListener('paste', handlePasteEvent, true);
       el.removeEventListener('contextmenu', handleContextMenu);
       dataDisposable.dispose();
       const ws = activeWs;
@@ -474,7 +485,7 @@ export function PtyTerminal({
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
-  }, [workspaceId, reconnectNonce, fontSize, theme, pasteFromClipboard, handleCopySelection, pasteText, scheduleActivitySync, clearActivityTimers]);
+  }, [workspaceId, fontSize, theme, pasteFromClipboard, handleCopySelection, pasteText, scheduleActivitySync, clearActivityTimers]);
 
   useEffect(() => {
     if (!reconnectNonce) return;
@@ -482,6 +493,8 @@ export function PtyTerminal({
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'resize', cols: terminalRef.current?.cols ?? 80, rows: terminalRef.current?.rows ?? 24 }));
+    } else if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      connectFnRef.current?.();
     }
   }, [reconnectNonce]);
 

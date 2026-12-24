@@ -161,7 +161,7 @@
     background-color: var(--ide-bg-outer);
     color: var(--ide-text-primary);
     font-family:
-      'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
+      'Geist Variable', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display',
       'Helvetica Neue', Arial, sans-serif;
     font-size: 15px;
     -webkit-font-smoothing: antialiased;
@@ -209,12 +209,15 @@
     -webkit-user-select: text;
   }
 
-  input,
-  textarea,
-  select {
+  input:not([type='checkbox']):not([type='radio']),
+  textarea {
     font-size: 16px;
     -webkit-appearance: none;
     appearance: none;
+  }
+
+  select {
+    font-size: 16px;
   }
 
   button {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PANE_DESCRIPTIONS, PANE_TITLES, QUICK_ACTIONS } from '../lib/workspaceData';
 import { bundleWebPreviewHtml, filterCommandItems, getOwnFile } from '../lib/workspaceLogic';
 import type {
@@ -40,6 +40,10 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -50,7 +54,7 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', handleKey);
@@ -59,7 +63,7 @@ export function CommandPalette({ open, items, onClose, onSelect }: CommandPalett
       document.removeEventListener('keydown', handleKey);
       prevFocusRef.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const filtered = useMemo(() => filterCommandItems(items, query), [items, query]);
   const activeIdx = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : -1;
@@ -213,6 +217,10 @@ export function AppSwitcher({
 }: AppSwitcherProps) {
   const doneBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -221,7 +229,7 @@ export function AppSwitcher({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', handleKey);
@@ -230,7 +238,7 @@ export function AppSwitcher({
       document.removeEventListener('keydown', handleKey);
       prevFocusRef.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -402,6 +410,10 @@ export function ChatsDrawer({
 }: ChatsDrawerProps) {
   const newChatBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -410,7 +422,7 @@ export function ChatsDrawer({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', handleKey);
@@ -419,7 +431,7 @@ export function ChatsDrawer({
       document.removeEventListener('keydown', handleKey);
       prevFocusRef.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -519,6 +531,10 @@ export function QuickActionDrawer({
 }: QuickActionDrawerProps) {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  });
   const isOpen = Boolean(action && action !== 'secrets');
 
   useEffect(() => {
@@ -528,7 +544,7 @@ export function QuickActionDrawer({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', handleKey);
@@ -537,7 +553,7 @@ export function QuickActionDrawer({
       document.removeEventListener('keydown', handleKey);
       prevFocusRef.current?.focus?.();
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen || !action) return null;
 

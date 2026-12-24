@@ -1332,8 +1332,9 @@ function collectPythonImportTargets(source: string): { roots: string[]; fullSpec
       }
       const root = normalizePythonModuleName(baseName);
       if (root) roots.add(root);
-      fullSpecifiers.add(baseName);
 
+      const matchedChildren: string[] = [];
+      let hasUnmappedChild = false;
       let cursor = nextIdx + 1;
       if (cursor < stmt.length && stmt[cursor]!.kind === 'punct' && stmt[cursor]!.value === '(') {
         cursor += 1;
@@ -1341,10 +1342,17 @@ function collectPythonImportTargets(source: string): { roots: string[]; fullSpec
       while (cursor < stmt.length) {
         const tok = stmt[cursor]!;
         if (tok.kind === 'punct' && tok.value === ')') break;
+        if (tok.kind === 'punct' && tok.value === '*') {
+          hasUnmappedChild = true;
+          cursor += 1;
+          continue;
+        }
         if (tok.kind === 'ident') {
           const candidate = `${baseName}.${tok.value}`;
           if (Object.prototype.hasOwnProperty.call(PYTHON_IMPORT_TO_DISTRIBUTION, candidate)) {
-            fullSpecifiers.add(candidate);
+            matchedChildren.push(candidate);
+          } else {
+            hasUnmappedChild = true;
           }
           cursor += 1;
           if (cursor < stmt.length && stmt[cursor]!.kind === 'ident' && stmt[cursor]!.value === 'as') {
@@ -1353,6 +1361,12 @@ function collectPythonImportTargets(source: string): { roots: string[]; fullSpec
           continue;
         }
         cursor += 1;
+      }
+      for (const child of matchedChildren) {
+        fullSpecifiers.add(child);
+      }
+      if (matchedChildren.length === 0 || hasUnmappedChild) {
+        fullSpecifiers.add(baseName);
       }
     }
   }
@@ -1391,7 +1405,7 @@ export function scanWorkspacePythonImports(
   const modules = new Set<string>();
   const directories = new Set<string>();
   const localModuleNames = new Set<string>();
-  const pythonTopLevelDirs = new Set<string>();
+  const pythonPackageDirs = new Set<string>();
 
   for (const fileName of Object.keys(files)) {
     const normalizedPath = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -1399,8 +1413,11 @@ export function scanWorkspacePythonImports(
     const isPy = (segments[segments.length - 1] ?? '').toLowerCase().endsWith('.py');
     if (segments.length > 1) {
       directories.add(segments.slice(0, -1).join('/'));
-      if (isPy && segments[0]) {
-        pythonTopLevelDirs.add(segments[0]);
+      if (isPy) {
+        for (let i = 0; i < segments.length - 1; i += 1) {
+          const seg = segments[i];
+          if (seg) pythonPackageDirs.add(seg);
+        }
       }
     }
     const base = segments[segments.length - 1] ?? '';
@@ -1409,7 +1426,7 @@ export function scanWorkspacePythonImports(
     }
   }
 
-  for (const dirName of pythonTopLevelDirs) {
+  for (const dirName of pythonPackageDirs) {
     localModuleNames.add(dirName);
   }
 
@@ -1633,7 +1650,12 @@ export async function autoInstallWorkspaceImports(
       pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase(),
     );
     const record = Array.from(new Set([...markerLines, ...taggedInstalled])).sort();
-    const b64 = btoa(record.join('\n') + '\n');
+    const bytes = new TextEncoder().encode(record.join('\n') + '\n');
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]!);
+    }
+    const b64 = btoa(binary);
     await runWorkspaceCommandRemote(
       workspaceId,
       `printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(PACKAGE_MARKER_FILE)}`,

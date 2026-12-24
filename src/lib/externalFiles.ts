@@ -45,16 +45,20 @@ export function supportsDirectoryBookmarks(): boolean {
 export async function listFolderBookmarks(): Promise<ExternalFolderBookmark[]> {
   try {
     const db = await openBookmarkDb();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const items = Array.isArray(req.result) ? (req.result as ExternalFolderBookmark[]) : [];
-        resolve(items.sort((a, b) => b.addedAt - a.addedAt));
-      };
-      req.onerror = () => reject(req.error ?? new Error('Könyvjelzők lekérése sikertelen.'));
-    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const items = Array.isArray(req.result) ? (req.result as ExternalFolderBookmark[]) : [];
+          resolve(items.sort((a, b) => b.addedAt - a.addedAt));
+        };
+        req.onerror = () => reject(req.error ?? new Error('Könyvjelzők lekérése sikertelen.'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     return [];
   }
@@ -82,25 +86,35 @@ export async function addFolderBookmark(): Promise<ExternalFolderBookmark | null
     addedAt: Date.now(),
   };
   const db = await openBookmarkDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.put(bookmark);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error ?? new Error('Könyvjelző mentése sikertelen.'));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.put(bookmark);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? req.error ?? new Error('Könyvjelző mentése sikertelen.'));
+      tx.onabort = () => reject(tx.error ?? req.error ?? new Error('Könyvjelző mentése megszakadt.'));
+    });
+  } finally {
+    db.close();
+  }
   return bookmark;
 }
 
 export async function removeFolderBookmark(id: string): Promise<void> {
   const db = await openBookmarkDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.delete(id);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error ?? new Error('Könyvjelző törlése sikertelen.'));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? req.error ?? new Error('Könyvjelző törlése sikertelen.'));
+      tx.onabort = () => reject(tx.error ?? req.error ?? new Error('Könyvjelző törlése megszakadt.'));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export async function ensureDirectoryPermission(
@@ -122,23 +136,34 @@ export async function ensureDirectoryPermission(
   return true;
 }
 
-export async function listBookmarkFiles(
+const MAX_BOOKMARK_LIST_ITEMS = 400;
+
+export interface ExternalBookmarkListResult {
+  items: ExternalBookmarkFileItem[];
+  truncated: boolean;
+}
+
+async function collectBookmarkFiles(
   handle: FileSystemDirectoryHandle,
-  prefix = '',
-  depth = 0,
-): Promise<ExternalBookmarkFileItem[]> {
-  if (depth > 4) return [];
-  const entries: ExternalBookmarkFileItem[] = [];
+  prefix: string,
+  depth: number,
+  state: { items: ExternalBookmarkFileItem[]; truncated: boolean },
+): Promise<void> {
+  if (depth > 4 || state.truncated) return;
   const iterable = handle as unknown as {
     entries: () => AsyncIterable<[string, FileSystemHandle]>;
   };
   for await (const [name, entry] of iterable.entries()) {
+    if (state.items.length >= MAX_BOOKMARK_LIST_ITEMS) {
+      state.truncated = true;
+      break;
+    }
     if (name.startsWith('.') || name === 'node_modules') continue;
     const relPath = prefix ? `${prefix}/${name}` : name;
     if (entry.kind === 'file') {
       const fileHandle = entry as FileSystemFileHandle;
       const file = await fileHandle.getFile();
-      entries.push({
+      state.items.push({
         name,
         path: relPath,
         handle: fileHandle,
@@ -146,12 +171,29 @@ export async function listBookmarkFiles(
         lastModified: file.lastModified,
       });
     } else if (entry.kind === 'directory') {
-      const sub = await listBookmarkFiles(entry as FileSystemDirectoryHandle, relPath, depth + 1);
-      entries.push(...sub);
+      await collectBookmarkFiles(
+        entry as FileSystemDirectoryHandle,
+        relPath,
+        depth + 1,
+        state,
+      );
     }
-    if (entries.length >= 250) break;
+    if (state.items.length >= MAX_BOOKMARK_LIST_ITEMS) {
+      state.truncated = true;
+      break;
+    }
   }
-  return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export async function listBookmarkFiles(
+  handle: FileSystemDirectoryHandle,
+): Promise<ExternalBookmarkListResult> {
+  const state = { items: [] as ExternalBookmarkFileItem[], truncated: false };
+  await collectBookmarkFiles(handle, '', 0, state);
+  return {
+    items: state.items.sort((a, b) => a.path.localeCompare(b.path)),
+    truncated: state.truncated,
+  };
 }
 
 export async function readExternalBookmarkFileText(

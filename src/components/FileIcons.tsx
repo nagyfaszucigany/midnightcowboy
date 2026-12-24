@@ -150,7 +150,8 @@ export const GenericFileIcon = ({ size = 16 }: IconProps) =>
 
 export function FileTypeGlyph({ fileName, size = 16 }: { fileName: string; size?: number }) {
   const lower = fileName.toLowerCase();
-  if (lower === 'dockerfile') return <DockerIcon size={size} />;
+  const base = lower.split('/').pop() ?? lower;
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return <DockerIcon size={size} />;
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return <HtmlIcon size={size} />;
   if (lower.endsWith('.css')) return <CssIcon size={size} />;
   if (
@@ -161,7 +162,7 @@ export function FileTypeGlyph({ fileName, size = 16 }: { fileName: string; size?
   )
     return <JsIcon size={size} />;
   if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return <TsIcon size={size} />;
-  if (lower.endsWith('.py') || lower === 'pyproject.toml' || lower === 'uv.lock')
+  if (lower.endsWith('.py') || base === 'pyproject.toml' || base === 'uv.lock')
     return <PythonIcon size={size} />;
   if (lower.endsWith('.nim')) return <NimIcon size={size} />;
   if (lower.endsWith('.go')) return <GoIcon size={size} />;

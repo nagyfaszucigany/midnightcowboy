@@ -271,7 +271,34 @@ export function GitPane({
     );
   }
 
-  if (!status?.initialized) {
+  if (!status && loading) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full gap-2 p-6 text-center bg-[var(--ide-bg)]">
+        <RefreshCw className="size-5 animate-spin text-[var(--ide-accent)]" />
+        <p className="text-xs text-[var(--ide-text-muted)]">Git állapot betöltése...</p>
+      </div>
+    );
+  }
+
+  if (!status) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full gap-3 p-6 text-center bg-[var(--ide-bg)]">
+        <GitBranch className="size-8 text-[var(--ide-text-muted)]" />
+        <div className="space-y-1 max-w-sm">
+          <h3 className="text-sm font-semibold text-[var(--ide-text)]">Git állapot</h3>
+          <p className="text-xs text-[var(--ide-text-muted)]">
+            {error || 'Nem sikerült lekérni a Git állapotot.'}
+          </p>
+        </div>
+        <Button size="sm" onClick={() => void refreshAll()} disabled={loading}>
+          <RefreshCw className={`size-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+          Újrapróbálás
+        </Button>
+      </div>
+    );
+  }
+
+  if (!status.initialized) {
     return (
       <ScrollArea className="h-full bg-[var(--ide-bg)]">
         <div className="p-4 space-y-4 max-w-lg mx-auto">
@@ -403,7 +430,6 @@ export function GitPane({
 
   return (
     <div className="flex flex-col h-full bg-[var(--ide-bg)] text-[var(--ide-text)]">
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--ide-border)] bg-[var(--ide-surface)]">
         <div className="flex items-center gap-2 min-w-0">
           <Badge variant="outline" className="gap-1 font-mono text-[11px] h-6 px-2">
@@ -578,11 +604,9 @@ export function GitPane({
           </TabsTrigger>
         </TabsList>
 
-        {/* Changes Tab */}
         <TabsContent value="changes" className="flex-1 min-h-0 mt-0">
           <ScrollArea className="h-full">
             <div className="p-3 space-y-3">
-              {/* Commit Box */}
               <div className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-surface)] p-2.5 space-y-2">
                 <Textarea
                   value={commitMessage}
@@ -590,7 +614,13 @@ export function GitPane({
                   placeholder="Commit üzenet (pl. Új belépési űrlap)"
                   className="min-h-[60px] text-xs resize-none"
                   onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && commitMessage.trim()) {
+                    if (
+                      (e.metaKey || e.ctrlKey) &&
+                      e.key === 'Enter' &&
+                      busy === null &&
+                      commitMessage.trim() &&
+                      (amendCommit || status.staged.length > 0)
+                    ) {
                       void runAction('commit', async () => {
                         await gitCommit(workspaceId, {
                           message: commitMessage.trim(),
@@ -610,7 +640,7 @@ export function GitPane({
                       type="checkbox"
                       checked={amendCommit}
                       onChange={(e) => setAmendCommit(e.target.checked)}
-                      className="rounded"
+                      className="h-4 w-4 rounded border border-[var(--ide-border)] accent-[var(--ide-accent)]"
                     />
                     Utolsó commit módosítása (amend)
                   </label>
@@ -687,7 +717,6 @@ export function GitPane({
                 </div>
               )}
 
-              {/* Staged */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between px-1">
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ide-text-muted)]">
@@ -775,7 +804,6 @@ export function GitPane({
                 )}
               </div>
 
-              {/* Unstaged + Untracked */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between px-1">
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ide-text-muted)]">
@@ -831,27 +859,37 @@ export function GitPane({
                           </button>
                           <div className="flex items-center gap-0.5 shrink-0">
                             {pendingConfirm === confirmKey ? (
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                className="h-6 px-2 text-[10px]"
-                                onClick={() =>
-                                  void runAction(
-                                    confirmKey,
-                                    async () => {
-                                      await gitDiscard(workspaceId, {
-                                        paths: [item.path],
-                                        untracked: false,
-                                      });
-                                      notify(`Elvetve: ${item.path}`);
-                                      await refreshAll();
-                                    },
-                                    { syncFiles: true },
-                                  )
-                                }
-                              >
-                                Biztos?
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[10px]"
+                                  onClick={() => setPendingConfirm(null)}
+                                >
+                                  Mégse
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  className="h-6 px-2 text-[10px]"
+                                  onClick={() =>
+                                    void runAction(
+                                      confirmKey,
+                                      async () => {
+                                        await gitDiscard(workspaceId, {
+                                          paths: [item.path],
+                                          untracked: false,
+                                        });
+                                        notify(`Elvetve: ${item.path}`);
+                                        await refreshAll();
+                                      },
+                                      { syncFiles: true },
+                                    )
+                                  }
+                                >
+                                  Biztos?
+                                </Button>
+                              </div>
                             ) : (
                               <Button
                                 size="sm"
@@ -908,27 +946,37 @@ export function GitPane({
                           </button>
                           <div className="flex items-center gap-0.5 shrink-0">
                             {pendingConfirm === confirmKey ? (
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                className="h-6 px-2 text-[10px]"
-                                onClick={() =>
-                                  void runAction(
-                                    confirmKey,
-                                    async () => {
-                                      await gitDiscard(workspaceId, {
-                                        paths: [file],
-                                        untracked: true,
-                                      });
-                                      notify(`Törölve: ${file}`);
-                                      await refreshAll();
-                                    },
-                                    { syncFiles: true },
-                                  )
-                                }
-                              >
-                                Törlés?
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[10px]"
+                                  onClick={() => setPendingConfirm(null)}
+                                >
+                                  Mégse
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  className="h-6 px-2 text-[10px]"
+                                  onClick={() =>
+                                    void runAction(
+                                      confirmKey,
+                                      async () => {
+                                        await gitDiscard(workspaceId, {
+                                          paths: [file],
+                                          untracked: true,
+                                        });
+                                        notify(`Törölve: ${file}`);
+                                        await refreshAll();
+                                      },
+                                      { syncFiles: true },
+                                    )
+                                  }
+                                >
+                                  Törlés?
+                                </Button>
+                              </div>
                             ) : (
                               <Button
                                 size="sm"
@@ -966,7 +1014,6 @@ export function GitPane({
           </ScrollArea>
         </TabsContent>
 
-        {/* History Tab */}
         <TabsContent value="history" className="flex-1 min-h-0 mt-0">
           <ScrollArea className="h-full">
             <div className="p-3 space-y-2">
@@ -1017,11 +1064,9 @@ export function GitPane({
           </ScrollArea>
         </TabsContent>
 
-        {/* Branches, Remotes, Config, Stash Tab */}
         <TabsContent value="branches" className="flex-1 min-h-0 mt-0">
           <ScrollArea className="h-full">
             <div className="p-3 space-y-4">
-              {/* Branches */}
               <div className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-surface)] p-3 space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <GitBranch className="size-3.5 text-[var(--ide-accent)]" />
@@ -1109,20 +1154,30 @@ export function GitPane({
                               <GitMerge className="size-3.5" />
                             </Button>
                             {pendingConfirm === confirmKey ? (
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                className="h-6 px-1.5 text-[10px]"
-                                onClick={() =>
-                                  void runAction(confirmKey, async () => {
-                                    await gitDeleteBranch(workspaceId, b.name, false);
-                                    notify(`Ág törölve: ${b.name}`);
-                                    await refreshAll();
-                                  })
-                                }
-                              >
-                                Törlés?
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[10px]"
+                                  onClick={() => setPendingConfirm(null)}
+                                >
+                                  Mégse
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  className="h-6 px-1.5 text-[10px]"
+                                  onClick={() =>
+                                    void runAction(confirmKey, async () => {
+                                      await gitDeleteBranch(workspaceId, b.name, false);
+                                      notify(`Ág törölve: ${b.name}`);
+                                      await refreshAll();
+                                    })
+                                  }
+                                >
+                                  Törlés?
+                                </Button>
+                              </div>
                             ) : (
                               <Button
                                 size="sm"
@@ -1142,7 +1197,6 @@ export function GitPane({
                 </div>
               </div>
 
-              {/* Remotes */}
               <div className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-surface)] p-3 space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <Link2 className="size-3.5 text-[var(--ide-accent)]" />
@@ -1218,7 +1272,6 @@ export function GitPane({
                 </Button>
               </div>
 
-              {/* Stash */}
               <div className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-surface)] p-3 space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <Archive className="size-3.5 text-[var(--ide-accent)]" />

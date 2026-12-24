@@ -131,6 +131,15 @@ export function PreviewPane({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [consoleLogs, setConsoleLogs] = useState<PreviewConsoleEntry[]>([]);
   const [forceLoadPort, setForceLoadPort] = useState<number | null>(null);
+  const copyUrlTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyUrlTimerRef.current !== null) {
+        window.clearTimeout(copyUrlTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setPortInput(String(previewPort));
@@ -197,7 +206,13 @@ export function PreviewPane({
     try {
       await navigator.clipboard.writeText(liveUrl);
       setCopiedUrl(true);
-      window.setTimeout(() => setCopiedUrl(false), 1500);
+      if (copyUrlTimerRef.current !== null) {
+        window.clearTimeout(copyUrlTimerRef.current);
+      }
+      copyUrlTimerRef.current = window.setTimeout(() => {
+        setCopiedUrl(false);
+        copyUrlTimerRef.current = null;
+      }, 1500);
     } catch {
     }
   };
@@ -387,7 +402,7 @@ export function PreviewPane({
             </p>
           </div>
         ) : useLiveRemote ? (
-          openPorts.length === 0 && forceLoadPort !== previewPort ? (
+          (openPorts.length === 0 || !openPorts.includes(previewPort)) && forceLoadPort !== previewPort ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
                 <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-text-muted)]" />
@@ -584,9 +599,12 @@ export function SecretsPane({
     const start = el.selectionStart ?? bulkInput.length;
     const end = el.selectionEnd ?? bulkInput.length;
     const nextRaw = bulkInput.slice(0, start) + pasted + bulkInput.slice(end);
-    const parsed = parseBulkSecretsInput(nextRaw, bulkFormatMode);
+    const parsed = parseBulkSecretsInput(nextRaw, 'auto');
     if (parsed.ok && parsed.entries.length > 0) {
       e.preventDefault();
+      if (bulkFormatMode !== 'auto' && bulkFormatMode !== parsed.format) {
+        setBulkFormatMode(parsed.format);
+      }
       setBulkInput(parsed.formatted);
       setError('');
       setBulkNotice(
@@ -833,7 +851,7 @@ export function SecretsPane({
                         ? 'json'
                         : file.name.toLowerCase().includes('.env')
                           ? 'env'
-                          : bulkFormatMode;
+                          : 'auto';
                       const parsed = parseBulkSecretsInput(rawText, hint);
                       if (!parsed.ok) {
                         setBulkInput(rawText);
@@ -1787,6 +1805,15 @@ export function WorkflowsPane({
   const nameInputRef = useRef<HTMLInputElement>(null);
   const commandInputRef = useRef<HTMLInputElement>(null);
   const shortcutFileInputRef = useRef<HTMLInputElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (pythonFiles.length > 0 && !pythonFiles.includes(shortcutScript)) {
@@ -1831,6 +1858,8 @@ export function WorkflowsPane({
     .map((s) => s.trim())
     .filter(Boolean);
   const siriOpenUrl = `${origin}/?shortcut=run&${
+    workspaceId ? `workspaceId=${encodeURIComponent(workspaceId)}&` : ''
+  }${
     shortcutMode === 'script'
       ? `script=${encodeURIComponent(shortcutScript || 'main.py')}`
       : `code=${encodeURIComponent(shortcutCode)}`
@@ -1857,7 +1886,13 @@ export function WorkflowsPane({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? '' : prev)), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? '' : prev));
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
     }
   };
@@ -2489,6 +2524,43 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
           </div>
         </div>
 
+        <div className="flex items-center justify-between gap-3 border-t border-[var(--ide-border-subtle)] pt-3">
+          <div>
+            <p id="settings-agentpos-label" className="text-xs font-semibold">
+              Ügynök oldalsáv (asztali nézet)
+            </p>
+            <p className="text-[11px] text-[var(--ide-text-muted)]">
+              Az Ügynök panel rögzített oldala osztott asztali elrendezésben.
+            </p>
+          </div>
+          <div
+            role="group"
+            aria-labelledby="settings-agentpos-label"
+            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+          >
+            {(
+              [
+                { id: 'leftSidebar', label: 'Balra' },
+                { id: 'rightSidebar', label: 'Jobbra' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={settings.agentPosition === opt.id}
+                onClick={() => onUpdate('agentPosition', opt.id)}
+                className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
+                  settings.agentPosition === opt.id
+                    ? 'bg-[var(--ide-accent)] text-white'
+                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
       </div>
 
       <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
@@ -2501,7 +2573,7 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
             Betűméret
           </span>
           <div role="group" aria-labelledby="settings-fontsize-label" className="flex items-center gap-1">
-            {[12, 13, 14, 16].map((sz) => (
+            {([12, 13, 14, 16] as const).map((sz) => (
               <button
                 key={sz}
                 type="button"
@@ -2524,7 +2596,7 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
             Behúzás mérete
           </span>
           <div role="group" aria-labelledby="settings-indent-label" className="flex items-center gap-1">
-            {[2, 4].map((spaces) => (
+            {([2, 4] as const).map((spaces) => (
               <button
                 key={spaces}
                 type="button"
@@ -2603,7 +2675,17 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
                 ? settings.forwardPorts
                 : 'automatic'
             }
-            onChange={(e) => onUpdate('forwardPorts', e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (
+                val === 'automatic' ||
+                val === 'manual' ||
+                val === 'off' ||
+                val === 'disabled'
+              ) {
+                onUpdate('forwardPorts', val);
+              }
+            }}
             className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
           >
             <option value="automatic">Automatikus (automatic)</option>
@@ -2830,6 +2912,7 @@ export function DeveloperPane({
 
   const copyTimerRef = useRef<number | null>(null);
   const copyWsTimerRef = useRef<number | null>(null);
+  const tabRefs = useRef<Partial<Record<DevSection, HTMLButtonElement | null>>>({});
   const refreshRuntimesRef = useRef(onRefreshRuntimes);
   refreshRuntimesRef.current = onRefreshRuntimes;
 
@@ -2903,14 +2986,20 @@ export function DeveloperPane({
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const idx = DEV_TABS.findIndex((t) => t.id === section);
     if (idx === -1) return;
+    let targetTab: (typeof DEV_TABS)[number] | undefined;
     if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      const next = DEV_TABS[(idx + 1) % DEV_TABS.length];
-      if (next) setSection(next.id);
+      targetTab = DEV_TABS[(idx + 1) % DEV_TABS.length];
     } else if (e.key === 'ArrowLeft') {
+      targetTab = DEV_TABS[(idx - 1 + DEV_TABS.length) % DEV_TABS.length];
+    } else if (e.key === 'Home') {
+      targetTab = DEV_TABS[0];
+    } else if (e.key === 'End') {
+      targetTab = DEV_TABS[DEV_TABS.length - 1];
+    }
+    if (targetTab) {
       e.preventDefault();
-      const prev = DEV_TABS[(idx - 1 + DEV_TABS.length) % DEV_TABS.length];
-      if (prev) setSection(prev.id);
+      setSection(targetTab.id);
+      tabRefs.current[targetTab.id]?.focus();
     }
   };
 
@@ -3010,6 +3099,9 @@ export function DeveloperPane({
           return (
             <button
               key={tab.id}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el;
+              }}
               id={`dev-tab-${tab.id}`}
               type="button"
               role="tab"
@@ -4130,6 +4222,30 @@ export function DeveloperPane({
                     </button>
                   ))}
                 </div>
+
+                {nixInstallError && (
+                  <p role="alert" className="text-xs text-[var(--ide-red)]">
+                    {nixInstallError}
+                  </p>
+                )}
+
+                {nixInstallResult && (
+                  <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-[11px] space-y-1">
+                    <p className={nixInstallResult.exit_code === 0 ? 'text-[var(--ide-green)]' : 'text-[var(--ide-red)]'}>
+                      Nix telepítés · kilépési kód: {nixInstallResult.exit_code}
+                    </p>
+                    {nixInstallResult.stdout && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
+                        {nixInstallResult.stdout}
+                      </pre>
+                    )}
+                    {nixInstallResult.stderr && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
+                        {nixInstallResult.stderr}
+                      </pre>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

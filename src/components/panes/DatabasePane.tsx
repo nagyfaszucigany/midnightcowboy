@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   fetchWorkspaceDatabaseStatus,
   fetchWorkspaceDatabaseTables,
@@ -9,11 +9,24 @@ import {
   type WorkspaceDatabaseTableInfo,
 } from '../../lib/workspaceApi';
 
-
 interface DatabasePaneProps {
   workspaceId: string | null;
   onSyncEnvSecrets: (vars: Record<string, string>) => void;
   onOpenSecrets: () => void;
+}
+
+function shouldRefreshSchemaAfterQuery(sqlText: string): boolean {
+  const stripped = sqlText
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\r\n]*/g, ' ')
+    .trim();
+  if (/^\s*(create|drop|alter|insert|update|delete|truncate|replace)\b/i.test(stripped)) {
+    return true;
+  }
+  if (/^\s*with\b/i.test(stripped) && /\b(insert|update|delete|merge)\b/i.test(stripped)) {
+    return true;
+  }
+  return false;
 }
 
 export function DatabasePane({
@@ -29,36 +42,61 @@ export function DatabasePane({
   const [runningQuery, setRunningQuery] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [sql, setSql] = useState('SELECT table_name FROM information_schema.tables WHERE table_schema = \'public\';');
+  const [sql, setSql] = useState(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';",
+  );
   const [queryResult, setQueryResult] = useState<WorkspaceDatabaseQueryResult | null>(null);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const loadDatabaseState = useCallback(
-    async (selectedTarget?: string) => {
+    async (selectedTarget: string) => {
       if (!workspaceId) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError('');
       try {
         const st = await fetchWorkspaceDatabaseStatus(workspaceId);
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setStatus(st);
-        const activeTarget = selectedTarget ?? target;
-        if (activeTarget !== 'postgresql' || (st.postgresRunning && st.databaseUrlConfigured)) {
-          const tblRes = await fetchWorkspaceDatabaseTables(workspaceId, activeTarget);
+        if (selectedTarget !== 'postgresql' || (st.postgresRunning && st.databaseUrlConfigured)) {
+          const tblRes = await fetchWorkspaceDatabaseTables(workspaceId, selectedTarget);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
           setTables(tblRes.tables);
         } else {
           setTables([]);
         }
       } catch (err) {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setError(err instanceof Error ? err.message : 'Nem sikerült lekérdezni az adatbázis állapotát.');
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [target, workspaceId],
+    [workspaceId],
   );
 
   useEffect(() => {
-    void loadDatabaseState();
-  }, [loadDatabaseState]);
+    setTarget('postgresql');
+    setTables([]);
+    setStatus(null);
+    setQueryResult(null);
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceId) return;
+    void loadDatabaseState(target);
+  }, [loadDatabaseState, target, workspaceId]);
 
   const handleProvision = async () => {
     if (!workspaceId) return;
@@ -67,16 +105,22 @@ export function DatabasePane({
     setNotice('');
     try {
       const res = await provisionWorkspaceDatabaseRemote(workspaceId);
+      if (!mountedRef.current) return;
       setStatus(res.status);
       onSyncEnvSecrets(res.envVars);
       setTarget('postgresql');
       setNotice('A PostgreSQL létrehozva, és a DATABASE_URL szinkronizálva lett a Titkok és .env fájlba.');
+      const seq = ++loadSeqRef.current;
       const tblRes = await fetchWorkspaceDatabaseTables(workspaceId, 'postgresql');
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setTables(tblRes.tables);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Nem sikerült létrehozni a PostgreSQL adatbázist.');
     } finally {
-      setProvisioning(false);
+      if (mountedRef.current) {
+        setProvisioning(false);
+      }
     }
   };
 
@@ -88,14 +132,18 @@ export function DatabasePane({
     setError('');
     try {
       const res = await runWorkspaceDatabaseQueryRemote(workspaceId, text, target);
+      if (!mountedRef.current) return;
       setQueryResult(res);
-      if (/^\s*(create|drop|alter|insert|update|delete)\b/i.test(text)) {
+      if (shouldRefreshSchemaAfterQuery(text)) {
         void loadDatabaseState(target);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Az SQL végrehajtása sikertelen.');
     } finally {
-      setRunningQuery(false);
+      if (mountedRef.current) {
+        setRunningQuery(false);
+      }
     }
   };
 
@@ -119,7 +167,7 @@ export function DatabasePane({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadDatabaseState()}
+            onClick={() => void loadDatabaseState(target)}
             disabled={loading}
             className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer disabled:opacity-50"
           >
@@ -190,9 +238,8 @@ export function DatabasePane({
             <button
               type="button"
               onClick={() => {
-                setTarget('postgresql');
                 setSql("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';");
-                void loadDatabaseState('postgresql');
+                setTarget('postgresql');
               }}
               className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
                 target === 'postgresql'
@@ -207,9 +254,8 @@ export function DatabasePane({
                 key={file}
                 type="button"
                 onClick={() => {
-                  setTarget(file);
                   setSql("SELECT name FROM sqlite_master WHERE type='table';");
-                  void loadDatabaseState(file);
+                  setTarget(file);
                 }}
                 className={`rounded-md px-2.5 py-1 font-mono text-[11px] cursor-pointer ${
                   target === file
@@ -245,7 +291,9 @@ export function DatabasePane({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs font-semibold text-[var(--ide-accent)]">
-                      {t.name}
+                      {target === 'postgresql' && t.schema && t.schema !== 'public'
+                        ? `${t.schema}.${t.name}`
+                        : t.name}
                     </span>
                     <span className="text-[11px] text-[var(--ide-text-muted)]">
                       ~{t.rowCount} sor
@@ -254,8 +302,12 @@ export function DatabasePane({
                   <button
                     type="button"
                     onClick={() => {
-                      const quoted = `"${t.name.replace(/"/g, '""')}"`;
-                      const nextSql = `SELECT * FROM ${quoted} LIMIT 50;`;
+                      const tableQuoted = `"${t.name.replace(/"/g, '""')}"`;
+                      const qualified =
+                        target === 'postgresql' && t.schema
+                          ? `"${t.schema.replace(/"/g, '""')}".${tableQuoted}`
+                          : tableQuoted;
+                      const nextSql = `SELECT * FROM ${qualified} LIMIT 50;`;
                       setSql(nextSql);
                       void handleRunSql(nextSql);
                     }}
@@ -357,5 +409,3 @@ export function DatabasePane({
     </div>
   );
 }
-
-

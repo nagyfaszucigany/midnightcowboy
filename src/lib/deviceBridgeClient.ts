@@ -34,6 +34,8 @@ export interface DeviceOverlayTask {
   reject: (err: Error) => void;
 }
 
+const activeUtterances = new Set<SpeechSynthesisUtterance>();
+
 export async function sampleBrowserMotion(durationMs: number): Promise<Record<string, unknown>> {
   const clamped = Math.min(Math.max(Number.isFinite(durationMs) ? durationMs : 500, 100), 10_000);
   const MotionCtor = window.DeviceMotionEvent as
@@ -306,11 +308,31 @@ export async function executeDeviceRpc(
       }
       const text = String(args.text ?? '');
       const lang = typeof args.lang === 'string' && args.lang ? args.lang : 'hu-HU';
+      if (!text.trim()) {
+        return { spoken: false };
+      }
       return await new Promise((resolve) => {
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = lang;
-        utter.onend = () => resolve({ spoken: true });
-        utter.onerror = () => resolve({ spoken: false });
+        activeUtterances.add(utter);
+        let settled = false;
+        let fallbackTimer: number | null = null;
+        const finish = (spoken: boolean) => {
+          if (settled) return;
+          settled = true;
+          if (fallbackTimer !== null) {
+            window.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          utter.onend = null;
+          utter.onerror = null;
+          activeUtterances.delete(utter);
+          resolve({ spoken });
+        };
+        const timeoutMs = Math.min(60_000, Math.max(5_000, text.length * 200));
+        fallbackTimer = window.setTimeout(() => finish(false), timeoutMs);
+        utter.onend = () => finish(true);
+        utter.onerror = () => finish(false);
         window.speechSynthesis.speak(utter);
       });
     }

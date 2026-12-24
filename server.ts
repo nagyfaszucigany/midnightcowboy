@@ -57,6 +57,9 @@ const SAFE_PYTHON_VER_REGEX =
 interface ActivePtyHandle {
   pid: number;
   kill: () => Promise<boolean>;
+  buffer: string;
+  listeners: Set<WebSocket>;
+  handle: CommandHandle | null;
 }
 
 interface WorkspaceSession {
@@ -725,7 +728,7 @@ const RUNTIME_PATH_PREFIX =
   'export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; export PYTHONPATH="/home/user/workspace/.device_bridge${PYTHONPATH:+:$PYTHONPATH}"; export DEVICE_BRIDGE_DIR="/tmp/.device_rpc"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
 
 const ENSURE_SHELL_PROFILE_SNIPPET =
-  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "workspace-ide-paths" "$rc" 2>/dev/null; then printf "\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; done;';
+  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "WORKSPACE_IDE_PATHS" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_IDE_PATHS=1\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; done;';
 
 const ENSURE_UV_SNIPPET =
   'if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; fi;';
@@ -1485,6 +1488,7 @@ async function getWorkspaceStatus(workspaceId: string) {
       savePersistedIndex();
       throw new HttpStatusError(404, 'Workspace sandbox no longer exists.');
     }
+    throw classifySandboxError(err, 502);
   }
   if (status === 'terminated') {
     throw new HttpStatusError(404, 'Workspace has been terminated.');
@@ -1506,8 +1510,21 @@ async function pauseWorkspace(workspaceId: string) {
   return { status: 'paused' };
 }
 
+function isNotFoundOrTerminatedSandboxError(err: unknown): boolean {
+  if (err instanceof HttpStatusError && err.status === 404) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('404') ||
+    msg.includes('not found') ||
+    msg.includes('terminated') ||
+    msg.includes('expired') ||
+    msg.includes('no longer exists')
+  );
+}
+
 async function terminateWorkspace(workspaceId: string) {
-  const session = await getOrAwakeSession(workspaceId);
   const run = activeRuns.get(workspaceId);
   if (run) {
     if (run.renewTimer) {
@@ -1518,14 +1535,33 @@ async function terminateWorkspace(workspaceId: string) {
     activeRuns.delete(workspaceId);
     await run.handle.kill().catch(() => undefined);
   }
-  for (const [ptyId, pty] of session.activePtys.entries()) {
-    try {
-      await pty.kill();
-    } catch {
+
+  let session: WorkspaceSession | null = null;
+  try {
+    session = await getOrAwakeSession(workspaceId);
+  } catch (err) {
+    if (!isNotFoundOrTerminatedSandboxError(err)) {
+      throw err;
     }
-    session.activePtys.delete(ptyId);
   }
-  await session.sandbox.kill();
+
+  if (session) {
+    for (const [ptyId, pty] of session.activePtys.entries()) {
+      try {
+        await pty.kill();
+      } catch {
+      }
+      session.activePtys.delete(ptyId);
+    }
+    try {
+      await session.sandbox.kill();
+    } catch (err) {
+      if (!isNotFoundOrTerminatedSandboxError(err)) {
+        throw err;
+      }
+    }
+  }
+
   sessions.delete(workspaceId);
   persistedIndex.delete(workspaceId);
   savePersistedIndex();
@@ -1766,24 +1802,12 @@ async function compileWorkspaceTarget(
 
   let script = '';
   if (ext === '.zig' || base === 'build.zig') {
-    let buildDir: string | null = null;
-    let cursorDir = base === 'build.zig' ? posixPath.dirname(target) : posixPath.dirname(target);
-    while (true) {
-      const candidate = posixPath.join(cursorDir, 'build.zig');
-      if (await session.sandbox.files.exists(candidate)) {
-        buildDir = cursorDir;
-        break;
-      }
-      if (cursorDir === WORKSPACE_ROOT || cursorDir === '/') break;
-      const parent = posixPath.dirname(cursorDir);
-      if (parent === cursorDir || (!parent.startsWith(`${WORKSPACE_ROOT}/`) && parent !== WORKSPACE_ROOT)) {
-        break;
-      }
-      cursorDir = parent;
+    if (base === 'build.zig') {
+      const buildDir = posixPath.dirname(target);
+      script = `${RUNTIME_PATH_PREFIX}\ncd ${shellQuote(buildDir)} && zig build run`;
+    } else {
+      script = `${RUNTIME_PATH_PREFIX}\nzig run ${shellQuote(target)}`;
     }
-    script = buildDir
-      ? `${RUNTIME_PATH_PREFIX}\ncd ${shellQuote(buildDir)} && zig build run`
-      : `${RUNTIME_PATH_PREFIX}\nzig run ${shellQuote(target)}`;
   } else if (ext === '.fut') {
     const backend = backendType === 'c' ? 'c' : 'multicore';
     const tmpBin = `/tmp/.futhark-bin-${crypto.randomUUID()}`;
@@ -1852,7 +1876,7 @@ async function listWorkspaceRuntimes(workspaceId: string): Promise<{
     'printf "META\\tuv\\t%s\\n" "$(command -v uv >/dev/null 2>&1 && uv --version 2>/dev/null | head -n 1 || true)"',
     'printf "META\\tnix\\t%s\\n" "$(command -v nix >/dev/null 2>&1 && nix --version 2>/dev/null | head -n 1 || true)"',
     'if command -v uv >/dev/null 2>&1; then uv python list --only-installed 2>/dev/null | awk \'{print "PYVER\\t" $1}\' || true; fi',
-    'if command -v nix >/dev/null 2>&1; then (nix profile list 2>/dev/null | awk \'/Name:/{print "NIXPKG\\t" $2} /Store paths:/{next}\' || nix-env -q 2>/dev/null | awk \'{print "NIXPKG\\t" $1}\' || true); fi',
+    'if command -v nix >/dev/null 2>&1; then NP_OUT=$(nix profile list 2>/dev/null | awk \'/Name:/{print "NIXPKG\\t" $2}\' || true); if [ -n "$NP_OUT" ]; then printf "%s\\n" "$NP_OUT"; else nix-env -q 2>/dev/null | awk \'{print "NIXPKG\\t" $1}\' || true; fi; fi',
   ].join('\n');
 
   const res = await runSandboxCommand(
@@ -2131,7 +2155,7 @@ async function installWorkspaceRuntime(
     nodejs:
       'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.nodejs_22; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg && curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash - && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs; else echo "No supported system package manager found" >&2; exit 1; fi',
     typescript:
-      'if ! command -v npm >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.nodejs_22; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg && curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash - && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs; fi; fi; ($SUDO npm install -g typescript tsx || npm install -g typescript tsx)',
+      'if ! command -v npm >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.nodejs_22; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg && curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash - && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs; fi; fi; ($SUDO npm install -g typescript tsx || npm install -g typescript tsx || (mkdir -p "$HOME/.local" && npm install -g --prefix "$HOME/.local" typescript tsx))',
     go:
       'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.go; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang-go; else echo "No supported system package manager found" >&2; exit 1; fi',
     rust:
@@ -2139,7 +2163,7 @@ async function installWorkspaceRuntime(
     zig:
       'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.zig; else ARCH=$(uname -m); ZVER=0.13.0; if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then ZARCH="aarch64"; else ZARCH="x86_64"; fi; curl -fsSL "https://ziglang.org/download/${ZVER}/zig-linux-${ZARCH}-${ZVER}.tar.xz" -o /tmp/zig.tar.xz && $SUDO rm -rf /usr/local/zig && $SUDO mkdir -p /usr/local/zig && $SUDO tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /usr/local/zig && $SUDO ln -sf /usr/local/zig/zig /usr/local/bin/zig && rm -f /tmp/zig.tar.xz; fi',
     futhark:
-      'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.futhark; else FVER=0.25.27; curl -fsSL "https://futhark-lang.org/releases/futhark-${FVER}-linux-x86_64.tar.xz" -o /tmp/futhark.tar.xz && $SUDO rm -rf /usr/local/futhark && $SUDO mkdir -p /usr/local/futhark && $SUDO tar -xJf /tmp/futhark.tar.xz --strip-components=1 -C /usr/local/futhark && $SUDO ln -sf /usr/local/futhark/bin/futhark /usr/local/bin/futhark && rm -f /tmp/futhark.tar.xz; fi',
+      'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.futhark; else ARCH=$(uname -m); FVER=0.25.27; if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then FARCH="aarch64"; elif [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then FARCH="x86_64"; else echo "Unsupported architecture for Futhark binary release: $ARCH" >&2; exit 1; fi; curl -fsSL "https://futhark-lang.org/releases/futhark-${FVER}-linux-${FARCH}.tar.xz" -o /tmp/futhark.tar.xz && $SUDO rm -rf /usr/local/futhark && $SUDO mkdir -p /usr/local/futhark && $SUDO tar -xJf /tmp/futhark.tar.xz --strip-components=1 -C /usr/local/futhark && $SUDO ln -sf /usr/local/futhark/bin/futhark /usr/local/bin/futhark && rm -f /tmp/futhark.tar.xz; fi',
     c:
       'if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.gcc; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential; else echo "No supported system package manager found" >&2; exit 1; fi',
   };
@@ -2331,20 +2355,50 @@ async function runWorkspaceCommand(
 
 const MAX_PROXY_RESPONSE_BYTES = 20 * 1024 * 1024;
 
-async function handlePreviewHttpProxy(
+function rewriteProxyHtmlAndCss(
+  text: string,
+  contentType: string,
+  proxyPrefix: string,
+): string {
+  const prefix = proxyPrefix.replace(/\/+$/, '');
+  if (!prefix) return text;
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (contentType.includes('text/html')) {
+    const attrRegex = new RegExp(
+      `\\b(href|src|action|poster)=("|\')\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$|"|\'))`,
+      'gi',
+    );
+    let out = text.replace(attrRegex, `$1=$2${prefix}/`);
+    out = out.replace(
+      new RegExp(
+        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$))`,
+        'gi',
+      ),
+      `url($1${prefix}/`,
+    );
+    return out;
+  }
+  if (contentType.includes('text/css')) {
+    return text.replace(
+      new RegExp(
+        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$))`,
+        'gi',
+      ),
+      `url($1${prefix}/`,
+    );
+  }
+  return text;
+}
+
+async function streamPreviewHttpProxy(
   workspaceId: string,
   port: number,
+  proxyPrefix: string,
   subPath: string,
-  req: {
-    method: string;
-    headers: Record<string, string | string[] | undefined>;
-    body?: Buffer;
-  },
-): Promise<{
-  status: number;
-  headers: Record<string, string | string[]>;
-  body: Buffer;
-}> {
+  req: Request,
+  res: Response,
+  options?: { notOpenHtmlPort?: number },
+): Promise<void> {
   const session = await getOrAwakeSession(workspaceId);
   const host = session.sandbox.getHost(port);
   const targetUrl = `https://${host}${subPath.startsWith('/') ? subPath : `/${subPath}`}`;
@@ -2371,20 +2425,44 @@ async function handlePreviewHttpProxy(
       session.sandbox.trafficAccessToken;
   }
 
-  const method = req.method.toUpperCase();
-  const response = await fetch(targetUrl, {
-    method,
-    headers: forwardHeaders,
-    body:
-      method !== 'GET' && method !== 'HEAD' && req.body && req.body.length > 0
-        ? new Uint8Array(req.body)
-        : undefined,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(30_000),
-  });
+  const chunks: Buffer[] = [];
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    if (req.body && Buffer.isBuffer(req.body)) {
+      chunks.push(req.body);
+    } else if (typeof req.body === 'string') {
+      chunks.push(Buffer.from(req.body, 'utf-8'));
+    } else if (req.body && typeof req.body === 'object') {
+      chunks.push(Buffer.from(JSON.stringify(req.body), 'utf-8'));
+    }
+  }
 
+  const method = req.method.toUpperCase();
+  const controller = new AbortController();
+  const headerTimer = setTimeout(() => controller.abort(), 30_000);
+  const onClientClose = () => controller.abort();
+  req.on('close', onClientClose);
+
+  let response: globalThis.Response;
+  try {
+    response = await fetch(targetUrl, {
+      method,
+      headers: forwardHeaders,
+      body:
+        method !== 'GET' && method !== 'HEAD' && chunks.length > 0
+          ? new Uint8Array(Buffer.concat(chunks))
+          : undefined,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(headerTimer);
+    req.off('close', onClientClose);
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const isEventStream = contentType.includes('text/event-stream');
   const declaredLengthHeader = response.headers.get('content-length');
-  if (declaredLengthHeader) {
+  if (declaredLengthHeader && !isEventStream) {
     const declaredLength = Number(declaredLengthHeader);
     if (Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_RESPONSE_BYTES) {
       await response.body?.cancel().catch(() => undefined);
@@ -2392,6 +2470,7 @@ async function handlePreviewHttpProxy(
     }
   }
 
+  const cleanPrefix = proxyPrefix.replace(/\/+$/, '');
   const respHeaders: Record<string, string | string[]> = {};
   response.headers.forEach((val, key) => {
     const lower = key.toLowerCase();
@@ -2405,8 +2484,20 @@ async function handlePreviewHttpProxy(
     ) {
       return;
     }
+    if (lower === 'location' && cleanPrefix) {
+      if (
+        val.startsWith('/') &&
+        !val.startsWith('//') &&
+        !val.startsWith(`${cleanPrefix}/`) &&
+        val !== cleanPrefix
+      ) {
+        respHeaders[key] = `${cleanPrefix}${val}`;
+        return;
+      }
+    }
     respHeaders[key] = val;
   });
+
   const setCookies =
     typeof response.headers.getSetCookie === 'function'
       ? response.headers.getSetCookie()
@@ -2420,32 +2511,102 @@ async function handlePreviewHttpProxy(
     }
   }
 
-  const chunks: Buffer[] = [];
+  const needsTextRewrite =
+    method !== 'HEAD' &&
+    Boolean(cleanPrefix) &&
+    (contentType.includes('text/html') || contentType.includes('text/css'));
+  const needsPortErrorCheck =
+    Boolean(options?.notOpenHtmlPort) &&
+    response.status === 502 &&
+    String(req.headers.accept || '').includes('text/html');
+
+  if (needsTextRewrite || needsPortErrorCheck) {
+    const bodyChunks: Buffer[] = [];
+    let totalBytes = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
+              await reader.cancel().catch(() => undefined);
+              throw new HttpStatusError(502, 'Upstream response exceeds 20 MB limit.');
+            }
+            bodyChunks.push(Buffer.from(value));
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const rawText = Buffer.concat(bodyChunks).toString('utf-8');
+    if (needsPortErrorCheck && rawText.includes('port is not open')) {
+      const p = options!.notOpenHtmlPort!;
+      res
+        .status(502)
+        .type('html')
+        .send(
+          `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nincs futó szerver</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A sandbox fut, de a(z) ${p}-es porton nincs nyitott szerver</h1><p>Indítsd el az alkalmazás szerverét ezen a porton (pl. a Futtatás gombbal), vagy válts egy másik portra (pl. 3000, 5173, 8000).</p></div></body></html>`,
+        );
+      return;
+    }
+    res.status(response.status);
+    for (const [key, val] of Object.entries(respHeaders)) {
+      res.setHeader(key, val);
+    }
+    if (needsTextRewrite) {
+      res.send(rewriteProxyHtmlAndCss(rawText, contentType, cleanPrefix));
+    } else {
+      res.send(Buffer.concat(bodyChunks));
+    }
+    return;
+  }
+
+  res.status(response.status);
+  for (const [key, val] of Object.entries(respHeaders)) {
+    res.setHeader(key, val);
+  }
+  if (!response.body || method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const reader = response.body.getReader();
   let totalBytes = 0;
-  if (response.body) {
-    const reader = response.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
+  let clientClosed = false;
+  const closeHandler = () => {
+    clientClosed = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  res.on('close', closeHandler);
+  try {
+    res.flushHeaders?.();
+    while (!clientClosed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        if (!isEventStream) {
           totalBytes += value.byteLength;
           if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
             await reader.cancel().catch(() => undefined);
-            throw new HttpStatusError(502, 'Upstream response exceeds 20 MB limit.');
+            break;
           }
-          chunks.push(Buffer.from(value));
+        }
+        if (!res.writableEnded) {
+          res.write(Buffer.from(value));
         }
       }
-    } finally {
-      reader.releaseLock();
+    }
+  } finally {
+    res.off('close', closeHandler);
+    reader.releaseLock();
+    if (!res.writableEnded) {
+      res.end();
     }
   }
-  return {
-    status: response.status,
-    headers: respHeaders,
-    body: Buffer.concat(chunks),
-  };
 }
 
 function attachWorkspaceWebSockets(
@@ -2499,6 +2660,11 @@ function attachWorkspaceWebSockets(
   if (previewWsMatch?.[1] && previewWsMatch?.[2]) {
     const workspaceId = decodeURIComponent(previewWsMatch[1]);
     const port = Number.parseInt(previewWsMatch[2], 10);
+    if (!Number.isFinite(port) || port < 1 || port > 65535 || NON_HTTP_PREVIEW_PORTS.has(port)) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
     const tail =
       rawUrl.replace(
         new RegExp(`^/preview-proxy/[^/]+/${previewWsMatch[2]}`),
@@ -2606,30 +2772,30 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
     return;
   }
 
+  const MAX_PTY_BUFFER_CHARS = 32_768;
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder('utf-8', { fatal: false });
 
-  const sendOutput = (data: string) => {
-    if (data && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'output', data }));
+  const appendPtyOutput = (entry: ActivePtyHandle, data: string) => {
+    if (!data) return;
+    const next = entry.buffer + data;
+    entry.buffer =
+      next.length > MAX_PTY_BUFFER_CHARS
+        ? next.slice(next.length - MAX_PTY_BUFFER_CHARS)
+        : next;
+    const frame = JSON.stringify({ type: 'output', data });
+    for (const listener of entry.listeners) {
+      if (listener.readyState === WebSocket.OPEN) {
+        try {
+          listener.send(frame);
+        } catch {
+        }
+      }
     }
   };
 
   let pid = 0;
-  let streamHandle: CommandHandle | null = null;
-  let streamActive = true;
+  let activeEntry: ActivePtyHandle | null = null;
   let inputChain: Promise<void> = Promise.resolve();
-
-  const openStream = async (targetPid: number): Promise<CommandHandle> => {
-    return session.sandbox.pty.connect(targetPid, {
-      timeoutMs: 0,
-      onData: (chunk) => {
-        if (!streamActive) return;
-        const text = decoder.decode(chunk, { stream: true });
-        if (text) sendOutput(text);
-      },
-    });
-  };
 
   const listProcesses = async () => {
     try {
@@ -2659,27 +2825,85 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
     return shells[0]?.pid ?? null;
   };
 
+  const attachLifecycleToEntry = (entry: ActivePtyHandle, handle: CommandHandle) => {
+    entry.handle = handle;
+    void handle.wait().then(
+      () => {
+        if (session.activePtys.get(String(entry.pid)) === entry) {
+          session.activePtys.delete(String(entry.pid));
+        }
+        for (const listener of entry.listeners) {
+          if (listener.readyState === WebSocket.OPEN) {
+            try {
+              listener.close(1000);
+            } catch {
+            }
+          }
+        }
+        entry.listeners.clear();
+      },
+      () => {
+        if (session.activePtys.get(String(entry.pid)) === entry) {
+          session.activePtys.delete(String(entry.pid));
+        }
+        for (const listener of entry.listeners) {
+          if (listener.readyState === WebSocket.OPEN) {
+            try {
+              listener.close(1011);
+            } catch {
+            }
+          }
+        }
+        entry.listeners.clear();
+      },
+    );
+  };
+
   try {
-    let attached = false;
     const existingPid = await findExistingPtyPid();
     if (existingPid !== null) {
-      try {
-        streamHandle = await openStream(existingPid);
+      const existingEntry = session.activePtys.get(String(existingPid)) ?? null;
+      if (existingEntry && existingEntry.handle) {
+        activeEntry = existingEntry;
         pid = existingPid;
-        attached = true;
-        if (!session.activePtys.has(String(pid))) {
-          session.activePtys.set(String(pid), {
-            pid,
-            kill: () => session.sandbox.pty.kill(pid),
+      } else {
+        try {
+          const decoder = new TextDecoder('utf-8', { fatal: false });
+          const createdEntry: ActivePtyHandle = existingEntry
+            ? existingEntry
+            : {
+                pid: existingPid,
+                kill: () => session.sandbox.pty.kill(existingPid),
+                buffer: '',
+                listeners: new Set(),
+                handle: null,
+              };
+          const handle = await session.sandbox.pty.connect(existingPid, {
+            timeoutMs: 0,
+            onData: (chunk) => {
+              const text = decoder.decode(chunk, { stream: true });
+              if (text) appendPtyOutput(createdEntry, text);
+            },
           });
+          session.activePtys.set(String(existingPid), createdEntry);
+          attachLifecycleToEntry(createdEntry, handle);
+          activeEntry = createdEntry;
+          pid = existingPid;
+        } catch {
+          activeEntry = null;
         }
-      } catch {
-        streamHandle = null;
-        attached = false;
       }
     }
 
-    if (!attached) {
+    if (!activeEntry) {
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+      const createdEntry: ActivePtyHandle = {
+        pid: 0,
+        kill: async () => false,
+        buffer: '',
+        listeners: new Set(),
+        handle: null,
+      };
       const created = await session.sandbox.pty.create({
         cols: 80,
         rows: 24,
@@ -2690,39 +2914,30 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
           DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
         },
         onData: (chunk) => {
-          if (!streamActive) return;
           const text = decoder.decode(chunk, { stream: true });
-          if (text) sendOutput(text);
+          if (text) appendPtyOutput(createdEntry, text);
         },
       });
       pid = created.pid;
-      streamHandle = created;
-      session.activePtys.set(String(pid), {
-        pid,
-        kill: () => session.sandbox.pty.kill(pid),
-      });
+      createdEntry.pid = pid;
+      createdEntry.kill = () => session.sandbox.pty.kill(pid);
+      session.activePtys.set(String(pid), createdEntry);
+      attachLifecycleToEntry(createdEntry, created);
+      activeEntry = createdEntry;
     }
 
-    const activeHandle = streamHandle;
-    if (!activeHandle) {
-      sendOutput('Failed to start PTY: no terminal available\r\n');
-      ws.close(1011);
+    if (isWsGone()) {
       return;
+    }
+
+    activeEntry.listeners.add(ws);
+    if (activeEntry.buffer && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'output', data: activeEntry.buffer }));
     }
 
     const detach = () => {
-      if (!streamActive) return;
-      streamActive = false;
-      try {
-        void activeHandle.disconnect().catch(() => undefined);
-      } catch {
-      }
+      activeEntry?.listeners.delete(ws);
     };
-
-    if (isWsGone()) {
-      detach();
-      return;
-    }
 
     const handleMsg = (raw: WebSocket.RawData) => {
       try {
@@ -2733,6 +2948,7 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
           rows?: unknown;
         };
         if (parsed.type === 'input' && typeof parsed.data === 'string') {
+          wakeDeviceBridgePoll(workspaceId);
           const bytes = encoder.encode(parsed.data);
           inputChain = inputChain.then(() =>
             session.sandbox.pty.sendInput(pid, bytes).catch(() => undefined),
@@ -2774,29 +2990,6 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
         handleMsg(queued);
       }
     }
-
-    void activeHandle.wait().then(
-      () => {
-        if (!streamActive) return;
-        streamActive = false;
-        const current = session.activePtys.get(String(pid));
-        if (current && typeof activeHandle.exitCode === 'number') {
-          session.activePtys.delete(String(pid));
-        }
-        if (activeHandle.exitCode !== undefined) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.close(1000);
-          }
-        }
-      },
-      () => {
-        if (!streamActive) return;
-        streamActive = false;
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.close(1011);
-        }
-      },
-    );
   } catch (err) {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(
@@ -2870,7 +3063,7 @@ function appendRunOutput(
   broadcastRunEvent(state, { type: kind, data, cursor: state.bufferTotal });
 }
 
-function finishRunState(state: ActiveRunState, exitCode: number): void {
+function finishRunState(workspaceId: string, state: ActiveRunState, exitCode: number): void {
   if (state.status === 'exited') return;
   state.status = 'exited';
   state.exitCode = exitCode;
@@ -2880,6 +3073,17 @@ function finishRunState(state: ActiveRunState, exitCode: number): void {
   }
   broadcastRunEvent(state, { type: 'exit', code: exitCode });
   state.listeners.clear();
+  const cleanupTimer = setTimeout(() => {
+    if (activeRuns.get(workspaceId) === state) {
+      activeRuns.delete(workspaceId);
+    }
+  }, 60_000);
+  cleanupTimer.unref?.();
+}
+
+function buildWorkspaceRunPidFile(workspaceId: string): string {
+  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'default';
+  return `/tmp/.ws_run_${safeId}.pid`;
 }
 
 async function startRunState(
@@ -2898,7 +3102,11 @@ async function startRunState(
     exitCode: null,
     renewTimer: null,
   };
+  const pidFile = buildWorkspaceRunPidFile(workspaceId);
+  const quotedPidFile = shellQuote(pidFile);
   const wrappedCommand = `${RUNTIME_PATH_PREFIX}
+echo $$ > ${quotedPidFile}
+trap 'rm -f ${quotedPidFile}' EXIT
 set -a; [ -f .env ] && . ./.env; set +a
 ${command}`;
   const handle = await session.sandbox.commands.run(
@@ -2917,6 +3125,7 @@ ${command}`;
   );
   state.handle = handle;
   activeRuns.set(workspaceId, state);
+  wakeDeviceBridgePoll(workspaceId);
   state.renewTimer = setInterval(() => {
     const now = Date.now();
     session.lastTimeoutRenewedAt = now;
@@ -2926,11 +3135,11 @@ ${command}`;
   void handle
     .wait()
     .then((result) => {
-      finishRunState(state, result.exitCode ?? 0);
+      finishRunState(workspaceId, state, result.exitCode ?? 0);
     })
     .catch((err: unknown) => {
       const code = err instanceof CommandExitError ? err.exitCode : 1;
-      finishRunState(state, code);
+      finishRunState(workspaceId, state, code);
     });
   return state;
 }
@@ -3048,7 +3257,17 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
     if (parsed && parsed.type === 'cancel') {
       const state = attached ?? activeRuns.get(workspaceId) ?? null;
       if (state && state.status === 'running') {
-        void state.handle.kill().catch(() => undefined);
+        const pidFile = buildWorkspaceRunPidFile(workspaceId);
+        void runSandboxCommand(
+          session.sandbox,
+          `sh -lc 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) pkill -TERM -P "$RP" >/dev/null 2>&1 || true; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
+          WORKSPACE_ROOT,
+          10_000,
+        )
+          .catch(() => undefined)
+          .finally(() => {
+            void state.handle.kill().catch(() => undefined);
+          });
       }
       return;
     }
@@ -3313,16 +3532,22 @@ function normalizeDeploySlug(raw: string): string {
       .trim()
       .toLowerCase()
       .replace(/^https?:\/\//, '')
-      .split('/')[0]
-      ?.split(':')[0] ?? '';
+      .split('/')[0] ?? '';
 
-  const firstLabel = cleaned.includes('.')
-    ? (cleaned.split('.')[0] ?? cleaned)
-    : cleaned;
-  const normalized = firstLabel
+  const baseNormalized = cleaned
     .replace(/[^a-z0-9-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 50);
+    .replace(/^-+|-+$/g, '');
+
+  let normalized = baseNormalized;
+  if (normalized.length > 50) {
+    const hashSuffix = crypto
+      .createHash('sha1')
+      .update(cleaned)
+      .digest('hex')
+      .slice(0, 8);
+    const prefix = baseNormalized.slice(0, 41).replace(/-+$/g, '') || 'app';
+    normalized = `${prefix}-${hashSuffix}`;
+  }
 
   if (!SAFE_SLUG_REGEX.test(normalized)) {
     throw new HttpStatusError(
@@ -3890,7 +4115,7 @@ GRANT ALL PRIVILEGES ON DATABASE ${dbName} TO ${dbUser};
   const roleRes = await runSandboxCommand(
     session.sandbox,
     `bash -lc ${shellQuote(
-      `${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if id -u postgres >/dev/null 2>&1; then $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}"; else psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; fi; RC=$?; rm -f ${shellQuote(sqlInitFile)}; exit $RC`,
+      `${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; PG_OWNER="$(id -un)"; if [ -f "$HOME/.postgres-data/PG_VERSION" ] || ! id -u postgres >/dev/null 2>&1; then psql -h 127.0.0.1 -p 5432 -U "$PG_OWNER" -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)} || psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; else $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}" || psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; fi; RC=$?; rm -f ${shellQuote(sqlInitFile)}; exit $RC`,
     )}`,
     WORKSPACE_ROOT,
     30_000,
@@ -4208,10 +4433,10 @@ out = proc.stdout.strip()
 if not out:
     print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "Query executed successfully."}))
     sys.exit(0)
-lines = out.splitlines()
+lines = [l.strip() for l in out.splitlines() if l.strip()]
 cmd_tag_re = re.compile(r"^(CREATE|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|ANALYZE|VACUUM|COPY|SET|COMMENT|DO|DISCARD|LOCK|MERGE|REFRESH|REINDEX|SECURITY|UNLISTEN|NOTIFY|LISTEN)\\b")
-if len(lines) == 1 and cmd_tag_re.match(lines[0].strip()):
-    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": lines[0]}))
+if lines and all(cmd_tag_re.match(l) for l in lines):
+    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "; ".join(lines)}))
     sys.exit(0)
 reader = csv.reader(io.StringIO(out))
 all_rows = list(reader)
@@ -4270,8 +4495,8 @@ const MAX_AGENT_FILES = 30;
 const MAX_HISTORY_MESSAGES = 12;
 
 app.use('/api', express.json({ limit: '4mb' }));
-app.use('/apps', express.raw({ type: '*/*', limit: '20mb' }));
-app.use('/preview-proxy', express.raw({ type: '*/*', limit: '20mb' }));
+app.use('/apps', express.raw({ type: () => true, limit: '20mb' }));
+app.use('/preview-proxy', express.raw({ type: () => true, limit: '20mb' }));
 
 let cachedApiKey = '';
 let cachedAiClient: GoogleGenAI | null = null;
@@ -4463,7 +4688,7 @@ async function snapshotWorkspacePackages(
       });
 
   const markerPip = (sections['===INSTALLED_MARKER==='] || [])
-    .map((x) => x.replace(/^(pip|uv):/, '').trim())
+    .map((x) => x.replace(/^(?:pip|uv|\d+(?:\.\d+)*|unknown):/i, '').trim())
     .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
   const userPip = filterPythonFreeze(sections['===PIP_USER===']);
   const sysPip = filterPythonFreeze(sections['===PIP_SYS===']);
@@ -5045,14 +5270,25 @@ async function getGitDiff(
     if (ls.exitCode !== 0) {
       try {
         const content = await session.sandbox.files.read(`${WORKSPACE_ROOT}/${safePath}`);
-        const lines = content.split(/\r?\n/).slice(0, 400);
+        const replacementChars = (content.match(/\uFFFD/g) || []).length;
+        if (
+          content.includes('\0') ||
+          (content.length > 0 && replacementChars / content.length > 0.1)
+        ) {
+          return {
+            diff: `Binary file a/dev/null and b/${safePath} differ`,
+            truncated: false,
+          };
+        }
+        const allLines = content.split(/\r?\n/);
+        const lines = allLines.slice(0, 400);
         const untrackedDiff = [
           `--- /dev/null`,
           `+++ b/${safePath}`,
           `@@ -0,0 +1,${lines.length} @@`,
           ...lines.map((l) => `+${l}`),
         ].join('\n');
-        return { diff: untrackedDiff, truncated: content.split(/\r?\n/).length > 400 };
+        return { diff: untrackedDiff, truncated: allLines.length > 400 };
       } catch {
         return { diff: '', truncated: false };
       }
@@ -5676,36 +5912,33 @@ async function proxyPublishedAppRequest(req: Request, res: Response) {
       return;
     }
 
-    const prefix = `/apps/${encodeURIComponent(slug)}`;
+    const encodedPrefix = `/apps/${encodeURIComponent(slug)}`;
+    const qIdx = req.originalUrl.indexOf('?');
+    const reqPathname = qIdx >= 0 ? req.originalUrl.slice(0, qIdx) : req.originalUrl;
+    const reqQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    if (reqPathname.toLowerCase() === encodedPrefix.toLowerCase()) {
+      res.redirect(301, `${encodedPrefix}/${reqQuery}`);
+      return;
+    }
+
     let rawPath = '/';
-    if (req.originalUrl.toLowerCase().startsWith(prefix.toLowerCase())) {
-      rawPath = req.originalUrl.slice(prefix.length) || '/';
+    if (req.originalUrl.toLowerCase().startsWith(encodedPrefix.toLowerCase())) {
+      rawPath = req.originalUrl.slice(encodedPrefix.length) || '/';
     }
 
-    const chunks: Buffer[] = [];
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      if (req.body && Buffer.isBuffer(req.body)) {
-        chunks.push(req.body);
-      } else if (typeof req.body === 'string') {
-        chunks.push(Buffer.from(req.body, 'utf-8'));
-      } else if (req.body && typeof req.body === 'object') {
-        chunks.push(Buffer.from(JSON.stringify(req.body), 'utf-8'));
-      }
-    }
-
-    const upstream = await handlePreviewHttpProxy(rec.workspaceId, rec.port, rawPath, {
-      method: req.method,
-      headers: req.headers,
-      body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
-    });
-    res.status(upstream.status);
-    for (const [key, val] of Object.entries(upstream.headers)) {
-      res.setHeader(key, val);
-    }
-    res.send(upstream.body);
+    await streamPreviewHttpProxy(
+      rec.workspaceId,
+      rec.port,
+      encodedPrefix,
+      rawPath,
+      req,
+      res,
+    );
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Published app upstream error';
-    res.status(502).send(msg);
+    if (!res.headersSent) {
+      const msg = err instanceof Error ? err.message : 'Published app upstream error';
+      res.status(502).send(msg);
+    }
   }
 }
 
@@ -5946,7 +6179,7 @@ app.post(
 
       const cloneSuffix = crypto.randomBytes(8).toString('hex');
       const tmpDir = `/tmp/.git-clone-${cloneSuffix}`;
-      const backupGit = `/tmp/.git-backup-${cloneSuffix}`;
+      const backupWs = `/tmp/.ws-backup-${cloneSuffix}`;
       const args = ['clone', '--depth', '50'];
       if (branch) args.push('--branch', branch);
       args.push('--', url, tmpDir);
@@ -5965,14 +6198,15 @@ app.post(
         }
         const copyScript = [
           'set -e',
-          `rm -rf ${shellQuote(backupGit)}`,
-          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.git`)} ]; then mv ${shellQuote(`${WORKSPACE_ROOT}/.git`)} ${shellQuote(backupGit)}; fi`,
+          `rm -rf ${shellQuote(backupWs)}`,
+          `mkdir -p ${shellQuote(backupWs)}`,
+          `find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec mv -t ${shellQuote(backupWs)} -- {} +`,
           `if ! cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/; then`,
-          `  rm -rf ${shellQuote(`${WORKSPACE_ROOT}/.git`)}`,
-          `  if [ -e ${shellQuote(backupGit)} ]; then mv ${shellQuote(backupGit)} ${shellQuote(`${WORKSPACE_ROOT}/.git`)}; fi`,
+          `  find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec rm -rf -- {} +`,
+          `  if [ -d ${shellQuote(backupWs)} ]; then cp -a ${shellQuote(backupWs)}/. ${shellQuote(WORKSPACE_ROOT)}/ || true; fi`,
           '  exit 1',
           'fi',
-          `rm -rf ${shellQuote(backupGit)}`,
+          `rm -rf ${shellQuote(backupWs)}`,
         ].join('\n');
         const syncRes = await runSandboxCommand(
           session.sandbox,
@@ -5990,7 +6224,7 @@ app.post(
       } finally {
         await runSandboxCommand(
           session.sandbox,
-          `rm -rf ${shellQuote(tmpDir)} ${shellQuote(backupGit)}`,
+          `rm -rf ${shellQuote(tmpDir)} ${shellQuote(backupWs)}`,
           '/tmp',
           15_000,
         ).catch(() => undefined);
@@ -6104,7 +6338,7 @@ app.post(
           .exitCode === 0;
       let args: string[];
       if (body.all === true) {
-        args = hasHead ? ['reset', 'HEAD'] : ['rm', '--cached', '-r', '.'];
+        args = hasHead ? ['reset', 'HEAD'] : ['rm', '--cached', '-r', '--ignore-unmatch', '.'];
       } else if (Array.isArray(body.paths)) {
         if (body.paths.length === 0) {
           res.json({ ok: true, status: await getGitStatus(workspaceId) });
@@ -6120,7 +6354,7 @@ app.post(
         }
         args = hasHead
           ? ['reset', 'HEAD', '--', ...safePaths]
-          : ['rm', '--cached', '--', ...safePaths];
+          : ['rm', '--cached', '--ignore-unmatch', '--', ...safePaths];
       } else {
         res.status(400).json({ error: 'Adj meg fájlokat vagy válaszd az összeset.' });
         return;
@@ -6329,7 +6563,7 @@ app.post(
       const target = validateGitBranchOrRef(
         typeof body.target === 'string' ? body.target : '',
       );
-      const r = await runGitCommand(session.sandbox, ['checkout', '--', target]);
+      const r = await runGitCommand(session.sandbox, ['checkout', target]);
       if (r.exitCode !== 0) {
         throw new HttpStatusError(400, r.stderr.trim() || 'Az ágváltás sikertelen.');
       }
@@ -6667,42 +6901,20 @@ app.all(
       const rawPath = req.originalUrl.startsWith(prefix)
         ? req.originalUrl.slice(prefix.length) || '/'
         : '/';
-      const chunks: Buffer[] = [];
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        if (req.body && Buffer.isBuffer(req.body)) {
-          chunks.push(req.body);
-        } else if (req.body && typeof req.body === 'object') {
-          chunks.push(Buffer.from(JSON.stringify(req.body), 'utf-8'));
-        }
-      }
-      const upstream = await handlePreviewHttpProxy(workspaceId, port, rawPath, {
-        method: req.method,
-        headers: req.headers,
-        body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
-      });
-      if (
-        upstream.status === 502 &&
-        String(req.headers.accept || '').includes('text/html')
-      ) {
-        const bodyText = upstream.body.toString('utf-8');
-        if (bodyText.includes('port is not open')) {
-          res
-            .status(502)
-            .type('html')
-            .send(
-              `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nincs futó szerver</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A sandbox fut, de a(z) ${port}-es porton nincs nyitott szerver</h1><p>Indítsd el az alkalmazás szerverét ezen a porton (pl. a Futtatás gombbal), vagy válts egy másik portra (pl. 3000, 5173, 8000).</p></div></body></html>`,
-            );
-          return;
-        }
-      }
-      res.status(upstream.status);
-      for (const [key, val] of Object.entries(upstream.headers)) {
-        res.setHeader(key, val);
-      }
-      res.send(upstream.body);
+      await streamPreviewHttpProxy(
+        workspaceId,
+        port,
+        prefix,
+        rawPath,
+        req,
+        res,
+        { notOpenHtmlPort: port },
+      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Preview proxy error';
-      res.status(502).send(msg);
+      if (!res.headersSent) {
+        const msg = err instanceof Error ? err.message : 'Preview proxy error';
+        res.status(502).send(msg);
+      }
     }
   },
 );
@@ -6844,7 +7056,7 @@ async function captureWorkspaceFileFingerprints(
   const map = new Map<string, string>();
   try {
     const session = await getOrAwakeSession(workspaceId);
-    const findCmd = `find ${shellQuote(WORKSPACE_ROOT)} -maxdepth 6 \\( -name node_modules -o -name .git -o -name __pycache__ -o -name .venv -o -name venv -o -name dist -o -name build -o -name target -o -name .next -o -name .cache \\) -prune -o -type f -printf '%T@\\t%s\\t%P\\0' 2>/dev/null || true`;
+    const findCmd = `find ${shellQuote(WORKSPACE_ROOT)} \\( -name node_modules -o -name .git -o -name __pycache__ -o -name .venv -o -name venv -o -name dist -o -name build -o -name target -o -name .next -o -name .cache \\) -prune -o -type f -printf '%T@\\t%s\\t%P\\0' 2>/dev/null || true`;
     const res = await runSandboxCommand(
       session.sandbox,
       `sh -lc ${shellQuote(findCmd)}`,
@@ -7181,47 +7393,75 @@ CURRENT MODE: ${modeInstruction}`;
       historyText ? `Conversation So Far:\n${historyText}\n\n` : ''
     }User Request: ${prompt}`;
 
+    const abortController = new AbortController();
+    const handleClientAbort = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    req.on('close', handleClientAbort);
+
     const runAgentLoop = async (modelName: string) => {
       const contents: Content[] = [{ role: 'user', parts: [{ text: fullPrompt }] }];
       const modifiedFiles = new Set<string>();
       const toolActions: { name: string; summary: string; ok: boolean }[] = [];
       const maxSteps = hasSandboxTools ? 8 : 1;
 
-      for (let step = 0; step < maxSteps; step += 1) {
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents,
-          config: {
-            systemInstruction,
-            ...(hasSandboxTools
-              ? { tools: [{ functionDeclarations: WORKSPACE_AGENT_TOOL_DECLARATIONS }] }
-              : {}),
-            ...(modelName === 'gemini-4-hydrogen'
-              ? {
-                  thinkingConfig: {
-                    thinkingLevel: fastMode ? ThinkingLevel.LOW : ThinkingLevel.HIGH,
-                  },
-                }
-              : {}),
-          },
-        });
+      const wrapStepError = (err: unknown): never => {
+        if (err && typeof err === 'object') {
+          (err as { hadSideEffects?: boolean }).hadSideEffects =
+            modifiedFiles.size > 0 || toolActions.length > 0;
+        }
+        throw err;
+      };
 
-        const calls = response.functionCalls;
+      for (let step = 0; step < maxSteps; step += 1) {
+        if (abortController.signal.aborted) {
+          throw new HttpStatusError(499, 'Request cancelled by client.');
+        }
+        let response;
+        try {
+          response = await ai.models.generateContent({
+            model: modelName,
+            contents,
+            config: {
+              abortSignal: abortController.signal,
+              systemInstruction,
+              ...(hasSandboxTools
+                ? { tools: [{ functionDeclarations: WORKSPACE_AGENT_TOOL_DECLARATIONS }] }
+                : {}),
+              ...(modelName === 'gemini-4-hydrogen'
+                ? {
+                    thinkingConfig: {
+                      thinkingLevel: fastMode ? ThinkingLevel.LOW : ThinkingLevel.HIGH,
+                    },
+                  }
+                : {}),
+            },
+          });
+        } catch (err) {
+          wrapStepError(err);
+        }
+
+        const calls = response!.functionCalls;
         if (!calls || calls.length === 0 || !hasSandboxTools) {
           return {
-            response,
+            response: response!,
             modifiedFiles: Array.from(modifiedFiles),
             toolActions,
           };
         }
 
-        const modelContent = response.candidates?.[0]?.content;
+        const modelContent = response!.candidates?.[0]?.content;
         if (modelContent) {
           contents.push(modelContent);
         }
 
         const responseParts = [];
         for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+          if (abortController.signal.aborted) {
+            throw new HttpStatusError(499, 'Request cancelled by client.');
+          }
           const call = calls[callIndex]!;
           const toolName = call.name || '';
           const toolArgs = (call.args as Record<string, unknown>) || {};
@@ -7248,22 +7488,31 @@ CURRENT MODE: ${modeInstruction}`;
         contents.push({ role: 'user', parts: responseParts });
       }
 
-      const finalResponse = await ai.models.generateContent({
-        model: modelName,
-        contents,
-        config: {
-          systemInstruction,
-          ...(modelName === 'gemini-4-hydrogen'
-            ? {
-                thinkingConfig: {
-                  thinkingLevel: fastMode ? ThinkingLevel.LOW : ThinkingLevel.HIGH,
-                },
-              }
-            : {}),
-        },
-      });
+      if (abortController.signal.aborted) {
+        throw new HttpStatusError(499, 'Request cancelled by client.');
+      }
+      let finalResponse;
+      try {
+        finalResponse = await ai.models.generateContent({
+          model: modelName,
+          contents,
+          config: {
+            abortSignal: abortController.signal,
+            systemInstruction,
+            ...(modelName === 'gemini-4-hydrogen'
+              ? {
+                  thinkingConfig: {
+                    thinkingLevel: fastMode ? ThinkingLevel.LOW : ThinkingLevel.HIGH,
+                  },
+                }
+              : {}),
+          },
+        });
+      } catch (err) {
+        wrapStepError(err);
+      }
       return {
-        response: finalResponse,
+        response: finalResponse!,
         modifiedFiles: Array.from(modifiedFiles),
         toolActions,
       };
@@ -7272,11 +7521,30 @@ CURRENT MODE: ${modeInstruction}`;
     let modelUsed = 'gemini-4-hydrogen';
     let loopResult;
     try {
-      loopResult = await runAgentLoop('gemini-4-hydrogen');
-    } catch (primaryErr: unknown) {
-      if (!isTransientAgentError(primaryErr)) throw primaryErr;
-      modelUsed = 'gemini-3.5-flash-lite';
-      loopResult = await runAgentLoop('gemini-3.5-flash-lite');
+      try {
+        loopResult = await runAgentLoop('gemini-4-hydrogen');
+      } catch (primaryErr: unknown) {
+        const hadSideEffects = Boolean(
+          primaryErr &&
+            typeof primaryErr === 'object' &&
+            (primaryErr as { hadSideEffects?: unknown }).hadSideEffects,
+        );
+        if (
+          abortController.signal.aborted ||
+          hadSideEffects ||
+          !isTransientAgentError(primaryErr)
+        ) {
+          throw primaryErr;
+        }
+        modelUsed = 'gemini-3.5-flash-lite';
+        loopResult = await runAgentLoop('gemini-3.5-flash-lite');
+      }
+    } finally {
+      req.off('close', handleClientAbort);
+    }
+
+    if (res.writableEnded || abortController.signal.aborted) {
+      return;
     }
 
     let text = (loopResult.response.text ?? '').trim();
@@ -7333,8 +7601,10 @@ CURRENT MODE: ${modeInstruction}`;
 
 interface DeviceBridgeHub {
   clients: Set<WebSocket>;
-  pollTimer: ReturnType<typeof setInterval> | null;
+  activeClient: WebSocket | null;
+  pollTimer: ReturnType<typeof setTimeout> | null;
   polling: boolean;
+  lastActivityAt: number;
   inFlightIds: Set<string>;
   pendingRequests: Map<string, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>;
 }
@@ -7346,14 +7616,57 @@ function getOrCreateDeviceBridgeHub(workspaceId: string): DeviceBridgeHub {
   if (!hub) {
     hub = {
       clients: new Set(),
+      activeClient: null,
       pollTimer: null,
       polling: false,
+      lastActivityAt: Date.now(),
       inFlightIds: new Set(),
       pendingRequests: new Map(),
     };
     deviceBridgeHubs.set(workspaceId, hub);
   }
   return hub;
+}
+
+function hasActiveWorkloadForWorkspace(workspaceId: string): boolean {
+  const run = activeRuns.get(workspaceId);
+  if (run && run.status === 'running') return true;
+  for (const job of shortcutJobs.values()) {
+    if (job.workspaceId === workspaceId && job.status === 'running') {
+      return true;
+    }
+  }
+  const session = sessions.get(workspaceId);
+  if (session && session.activePtys.size > 0) return true;
+  return false;
+}
+
+function scheduleNextDeviceBridgePoll(workspaceId: string, hub: DeviceBridgeHub, immediate = false): void {
+  if (hub.clients.size === 0) return;
+  if (hub.pollTimer) {
+    clearTimeout(hub.pollTimer);
+    hub.pollTimer = null;
+  }
+  const recentlyActive = Date.now() - hub.lastActivityAt < 10_000;
+  const delayMs = immediate
+    ? 50
+    : recentlyActive || hasActiveWorkloadForWorkspace(workspaceId)
+      ? 250
+      : 2_000;
+  hub.pollTimer = setTimeout(() => {
+    hub.pollTimer = null;
+    void pollDeviceBridgeRequests(workspaceId, hub);
+  }, delayMs);
+  hub.pollTimer.unref?.();
+}
+
+function wakeDeviceBridgePoll(workspaceId: string): void {
+  const hub = deviceBridgeHubs.get(workspaceId);
+  if (!hub || hub.clients.size === 0) return;
+  hub.lastActivityAt = Date.now();
+  if (!hub.polling) {
+    scheduleNextDeviceBridgePoll(workspaceId, hub, true);
+  }
 }
 
 async function writeDeviceRpcResponse(
@@ -7377,7 +7690,10 @@ async function pollDeviceBridgeRequests(
 ): Promise<void> {
   if (hub.polling || hub.clients.size === 0) return;
   const session = sessions.get(workspaceId);
-  if (!session || session.status !== 'ready') return;
+  if (!session || session.status !== 'ready') {
+    scheduleNextDeviceBridgePoll(workspaceId, hub);
+    return;
+  }
 
   hub.polling = true;
   try {
@@ -7393,11 +7709,15 @@ async function pollDeviceBridgeRequests(
     );
     if (reqEntries.length === 0) return;
 
+    hub.lastActivityAt = Date.now();
     const openClients = Array.from(hub.clients).filter(
       (c) => c.readyState === WebSocket.OPEN,
     );
     if (openClients.length === 0) return;
-    const targetWs = openClients[openClients.length - 1]!;
+    const targetWs =
+      hub.activeClient && hub.activeClient.readyState === WebSocket.OPEN
+        ? hub.activeClient
+        : openClients[openClients.length - 1]!;
 
     for (const entry of reqEntries) {
       const reqId = entry.name.slice(0, -'.req.json'.length);
@@ -7443,6 +7763,7 @@ async function pollDeviceBridgeRequests(
     }
   } finally {
     hub.polling = false;
+    scheduleNextDeviceBridgePoll(workspaceId, hub);
   }
 }
 
@@ -7475,13 +7796,9 @@ async function handleDeviceBridgeConnection(ws: WebSocket, workspaceId: string) 
 
   const hub = getOrCreateDeviceBridgeHub(workspaceId);
   hub.clients.add(ws);
-
-  if (!hub.pollTimer) {
-    hub.pollTimer = setInterval(() => {
-      void pollDeviceBridgeRequests(workspaceId, hub);
-    }, 150);
-    hub.pollTimer.unref?.();
-  }
+  hub.activeClient = ws;
+  hub.lastActivityAt = Date.now();
+  scheduleNextDeviceBridgePoll(workspaceId, hub, true);
 
   ws.on('message', (raw) => {
     try {
@@ -7492,13 +7809,15 @@ async function handleDeviceBridgeConnection(ws: WebSocket, workspaceId: string) 
         result?: unknown;
         error?: unknown;
       };
-      if (msg.type === 'ping') {
-        if (ws.readyState === WebSocket.OPEN) {
+      if (msg.type === 'ping' || msg.type === 'focus') {
+        hub.activeClient = ws;
+        if (msg.type === 'ping' && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'pong' }));
         }
         return;
       }
       if (msg.type === 'rpc_response' && typeof msg.requestId === 'string') {
+        hub.lastActivityAt = Date.now();
         const reqId = msg.requestId;
         const pending = hub.pendingRequests.get(reqId);
         if (pending) {
@@ -7518,6 +7837,12 @@ async function handleDeviceBridgeConnection(ws: WebSocket, workspaceId: string) 
 
   const cleanupSocket = () => {
     hub.clients.delete(ws);
+    if (hub.activeClient === ws) {
+      const remaining = Array.from(hub.clients).filter(
+        (c) => c.readyState === WebSocket.OPEN,
+      );
+      hub.activeClient = remaining.length > 0 ? remaining[remaining.length - 1]! : null;
+    }
     for (const [reqId, pending] of Array.from(hub.pendingRequests.entries())) {
       if (pending.ws === ws) {
         clearTimeout(pending.timer);
@@ -7531,7 +7856,7 @@ async function handleDeviceBridgeConnection(ws: WebSocket, workspaceId: string) 
     }
     if (hub.clients.size === 0) {
       if (hub.pollTimer) {
-        clearInterval(hub.pollTimer);
+        clearTimeout(hub.pollTimer);
         hub.pollTimer = null;
       }
       if (hub.pendingRequests.size === 0) {
@@ -7644,28 +7969,38 @@ function normalizeShortcutInputFiles(raw: unknown): ShortcutInputFile[] {
   return list;
 }
 
-function resolveDefaultShortcutWorkspaceId(explicitWorkspaceId?: string, appId?: string): string {
+async function resolveDefaultShortcutWorkspaceId(
+  explicitWorkspaceId?: string,
+  appId?: string,
+): Promise<string> {
   if (explicitWorkspaceId && explicitWorkspaceId.trim()) {
     return explicitWorkspaceId.trim();
   }
+  const candidates: string[] = [];
   if (appId && appId.trim()) {
     const matched = findLatestSessionForApp(appId.trim());
-    if (matched) return matched.workspaceId;
+    if (matched) candidates.push(matched.workspaceId);
   }
-  let latestId: string | null = null;
-  let latestTs = -1;
-  for (const [id, entry] of persistedIndex.entries()) {
-    if (entry.status === 'terminated') continue;
-    const ts = entry.lastOpenedAt ?? entry.createdAt ?? 0;
-    if (ts > latestTs) {
-      latestTs = ts;
-      latestId = id;
+  const sortedEntries = Array.from(persistedIndex.entries())
+    .filter(([, entry]) => entry.status !== 'terminated')
+    .sort(
+      (a, b) =>
+        (b[1].lastOpenedAt ?? b[1].createdAt ?? 0) -
+        (a[1].lastOpenedAt ?? a[1].createdAt ?? 0),
+    );
+  for (const [id] of sortedEntries) {
+    if (!candidates.includes(id)) {
+      candidates.push(id);
     }
   }
-  if (!latestId) {
-    throw new HttpStatusError(404, 'Nincs elérhető munkaterület-sandbox.');
+  for (const candidateId of candidates) {
+    try {
+      await getOrAwakeSession(candidateId);
+      return candidateId;
+    } catch {
+    }
   }
-  return latestId;
+  throw new HttpStatusError(404, 'Nincs elérhető élő munkaterület-sandbox.');
 }
 
 async function runWorkspaceShortcut(
@@ -7703,11 +8038,11 @@ async function runWorkspaceShortcut(
 
   const jobId = crypto.randomUUID();
   const stagedFiles: string[] = [];
+  const inputsJobDir = posixPath.join(WORKSPACE_ROOT, '.shortcut_inputs', jobId);
   if (params.files && params.files.length > 0) {
-    const inputsDir = posixPath.join(WORKSPACE_ROOT, '.shortcut_inputs');
-    await session.sandbox.files.makeDir(inputsDir);
+    await session.sandbox.files.makeDir(inputsJobDir);
     for (const file of params.files) {
-      const targetPath = posixPath.join(inputsDir, file.name);
+      const targetPath = posixPath.join(inputsJobDir, file.name);
       if (file.encoding === 'base64') {
         const buf = Buffer.from(file.content, 'base64');
         await session.sandbox.files.write(
@@ -7717,7 +8052,7 @@ async function runWorkspaceShortcut(
       } else {
         await session.sandbox.files.write(targetPath, file.content);
       }
-      stagedFiles.push(`.shortcut_inputs/${file.name}`);
+      stagedFiles.push(`.shortcut_inputs/${jobId}/${file.name}`);
     }
   }
 
@@ -7769,6 +8104,7 @@ async function runWorkspaceShortcut(
   };
   shortcutJobs.set(jobId, job);
   pruneOldShortcutJobs();
+  wakeDeviceBridgePoll(workspaceId);
 
   const appendOutput = (target: 'stdout' | 'stderr', chunk: string) => {
     const next = job[target] + chunk;
@@ -7817,6 +8153,14 @@ async function runWorkspaceShortcut(
       if (job.renewTimer) {
         clearInterval(job.renewTimer);
         job.renewTimer = null;
+      }
+      if (stagedFiles.length > 0) {
+        void runSandboxCommand(
+          session.sandbox,
+          `rm -rf ${shellQuote(inputsJobDir)}`,
+          WORKSPACE_ROOT,
+          10_000,
+        ).catch(() => undefined);
       }
     });
 
@@ -7924,7 +8268,7 @@ app.all('/api/shortcuts/run', async (req: Request, res: Response) => {
   }
   try {
     const parsed = parseShortcutRequestParams(req);
-    const workspaceId = resolveDefaultShortcutWorkspaceId(parsed.workspaceId, parsed.appId);
+    const workspaceId = await resolveDefaultShortcutWorkspaceId(parsed.workspaceId, parsed.appId);
     const result = await runWorkspaceShortcut(workspaceId, parsed);
     res.status(result.statusCode).json(result.payload);
   } catch (err) {
@@ -8061,6 +8405,10 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
+      await Promise.all([
+        sessionWriteChain.catch(() => undefined),
+        deploymentWriteChain.catch(() => undefined),
+      ]);
       await Promise.all([flushPersistedIndexNow(), flushDeploymentsIndexNow()]);
     } catch {
     }

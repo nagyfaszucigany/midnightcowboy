@@ -22,6 +22,9 @@ export function DeviceBridgeOverlay({ task }: DeviceBridgeOverlayProps) {
   const photoInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (photoInputRef.current) {
+      photoInputRef.current.value = '';
+    }
     if (!task) return;
     setPromptValue(task.defaultValue ?? '');
     setBusy(false);

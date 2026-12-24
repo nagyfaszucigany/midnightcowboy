@@ -137,6 +137,7 @@ export const FileTreeFolder = ({
   name,
   className,
   children,
+  onKeyDown,
   ...props
 }: FileTreeFolderProps) => {
   const { expandedPaths, togglePath, selectedPath, onSelect } =
@@ -152,6 +153,26 @@ export const FileTreeFolder = ({
     onSelect?.(path);
   }, [onSelect, path]);
 
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.target === e.currentTarget) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          togglePath(path);
+          onSelect?.(path);
+        } else if (e.key === "ArrowRight" && !isExpanded) {
+          e.preventDefault();
+          togglePath(path);
+        } else if (e.key === "ArrowLeft" && isExpanded) {
+          e.preventDefault();
+          togglePath(path);
+        }
+      }
+      onKeyDown?.(e);
+    },
+    [isExpanded, onKeyDown, onSelect, path, togglePath]
+  );
+
   const folderContextValue = useMemo(
     () => ({ isExpanded, name, path }),
     [isExpanded, name, path]
@@ -161,7 +182,9 @@ export const FileTreeFolder = ({
     <FileTreeFolderContext.Provider value={folderContextValue}>
       <Collapsible onOpenChange={handleOpenChange} open={isExpanded}>
         <div
+          aria-expanded={isExpanded}
           className={cn("", className)}
+          onKeyDown={handleKeyDown}
           role="treeitem"
           tabIndex={0}
           {...props}
@@ -174,6 +197,7 @@ export const FileTreeFolder = ({
           >
             <CollapsibleTrigger asChild>
               <button
+                aria-label={name}
                 className="flex shrink-0 cursor-pointer items-center border-none bg-transparent p-0"
                 type="button"
               >
@@ -243,6 +267,7 @@ export const FileTreeFile = ({
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
         onSelect?.(path);
       }
     },
@@ -267,7 +292,6 @@ export const FileTreeFile = ({
       >
         {children ?? (
           <>
-            {/* Spacer for alignment */}
             <span className="size-4 shrink-0" />
             <FileTreeIcon>
               {icon ?? <FileIcon className="size-4 text-muted-foreground" />}

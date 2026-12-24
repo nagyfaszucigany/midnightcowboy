@@ -319,6 +319,7 @@ export function FileTree({
   const [bookmarkFilesById, setBookmarkFilesById] = useState<
     Record<string, ExternalBookmarkFileItem[]>
   >({});
+  const [bookmarkTruncatedById, setBookmarkTruncatedById] = useState<Record<string, boolean>>({});
   const [bookmarkLoadingId, setBookmarkLoadingId] = useState<string | null>(null);
   const [bookmarkError, setBookmarkError] = useState<string>('');
   const filesAppInputRef = useRef<HTMLInputElement>(null);
@@ -624,15 +625,34 @@ export function FileTree({
       e.preventDefault();
       e.stopPropagation();
       closeMenu(true);
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (document.activeElement === duplicateMenuItemRef.current) {
-        deleteMenuItemRef.current?.focus();
-      } else {
-        duplicateMenuItemRef.current?.focus();
-      }
-    } else if (e.key === 'Tab') {
+      return;
+    }
+    if (e.key === 'Tab') {
       closeMenu(false);
+      return;
+    }
+    const menuItems = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+    );
+    if (menuItems.length === 0) return;
+    const currentIdx = menuItems.findIndex((item) => item === document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % menuItems.length : 0;
+      menuItems[nextIdx]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx =
+        currentIdx >= 0
+          ? (currentIdx - 1 + menuItems.length) % menuItems.length
+          : menuItems.length - 1;
+      menuItems[prevIdx]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      menuItems[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      menuItems[menuItems.length - 1]?.focus();
     }
   };
 
@@ -823,6 +843,7 @@ export function FileTree({
                     <input
                       ref={filesAppInputRef}
                       type="file"
+                      accept=".txt,.md,.markdown,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.html,.htm,.css,.json,.yml,.yaml,.toml,.xml,.svg,.csv,.sql,.sh,.bash,.env,.ini,.cfg,.conf,.zig,.fut,.rs,.go,.rb,.php,.java,.kt,.kts,.swift,.dart,.lua,.nix,.c,.h,.cpp,.hpp,text/*,application/json,application/javascript,application/xml"
                       multiple
                       onChange={async (e) => {
                         const selected = e.target.files;
@@ -834,9 +855,27 @@ export function FileTree({
                             if (file.size > 1024 * 1024) {
                               throw new Error(`A fájl túl nagy (${file.name}, max 1 MB).`);
                             }
+                            const isBinaryMime =
+                              Boolean(file.type) &&
+                              !file.type.startsWith('text/') &&
+                              file.type !== 'image/svg+xml' &&
+                              !/json|javascript|ecmascript|xml|yaml|x-sh|x-python|typescript|sql|toml|csv/.test(
+                                file.type,
+                              );
+                            if (isBinaryMime) {
+                              throw new Error(
+                                `Csak szöveges vagy forráskód fájlok importálhatók (${file.name}).`,
+                              );
+                            }
+                            const textContent = await file.text();
+                            if (textContent.includes('\0')) {
+                              throw new Error(
+                                `A bináris fájl nem szerkeszthető szövegként (${file.name}).`,
+                              );
+                            }
                             imported.push({
                               name: file.name,
-                              content: await file.text(),
+                              content: textContent,
                             });
                           }
                           await onImportFromFilesApp(imported);
@@ -916,7 +955,11 @@ export function FileTree({
                                 throw new Error('Nincs hozzáférési engedély a mappához.');
                               }
                               const listed = await listBookmarkFiles(bm.handle);
-                              setBookmarkFilesById((prev) => ({ ...prev, [bm.id]: listed }));
+                              setBookmarkFilesById((prev) => ({ ...prev, [bm.id]: listed.items }));
+                              setBookmarkTruncatedById((prev) => ({
+                                ...prev,
+                                [bm.id]: listed.truncated,
+                              }));
                             } catch (err) {
                               setBookmarkError(
                                 err instanceof Error
@@ -964,17 +1007,24 @@ export function FileTree({
                               Üres mappa
                             </p>
                           ) : (
-                            items.map((item) => (
-                              <button
-                                key={item.path}
-                                type="button"
-                                onClick={() => void onOpenExternalBookmarkFile?.(bm, item)}
-                                className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-[11px] text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
-                              >
-                                <FileTypeGlyph fileName={item.name} size={13} />
-                                <span className="truncate">{item.path}</span>
-                              </button>
-                            ))
+                            <>
+                              {items.map((item) => (
+                                <button
+                                  key={item.path}
+                                  type="button"
+                                  onClick={() => void onOpenExternalBookmarkFile?.(bm, item)}
+                                  className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-[11px] text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                                >
+                                  <FileTypeGlyph fileName={item.name} size={13} />
+                                  <span className="truncate">{item.path}</span>
+                                </button>
+                              ))}
+                              {bookmarkTruncatedById[bm.id] && (
+                                <p className="pt-1 text-[10px] text-[var(--ide-amber)]">
+                                  Csak az első 400 fájl látható.
+                                </p>
+                              )}
+                            </>
                           )}
                         </div>
                       )}

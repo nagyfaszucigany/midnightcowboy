@@ -115,6 +115,7 @@ export interface AgentFileEdit {
   content: string;
   applied?: boolean;
   previousContent?: string | null;
+  baseContent?: string | null;
   partial?: boolean;
 }
 
@@ -170,9 +171,9 @@ export interface UserSettingsState {
   agentAudio: boolean;
   agentPush: boolean;
   autoPreview: boolean;
-  forwardPorts: string;
-  fontSize: number;
-  indentSize: number;
+  forwardPorts: 'automatic' | 'manual' | 'off' | 'disabled';
+  fontSize: 12 | 13 | 14 | 16;
+  indentSize: 2 | 4;
   wordWrap: boolean;
   theme: 'Dark' | 'Light';
 }

@@ -381,11 +381,12 @@ export function AgentPane({
     Plan: null,
   });
 
-  const submittingLockRef = useRef(false);
+  const submittingChatIdsRef = useRef<Set<string>>(new Set());
   const draftsRef = useRef(draftsByChat);
   draftsRef.current = draftsByChat;
   const wasSendingRef = useRef(isSending);
-  const cancelledRecentlyRef = useRef(false);
+  const prevActiveChatIdRef = useRef(activeChat.id);
+  const cancelledChatIdsRef = useRef<Set<string>>(new Set());
 
   const currentDraft = draftsByChat[activeChat.id] ?? { text: '', revision: 0 };
   const inputValue = currentDraft.text;
@@ -395,15 +396,23 @@ export function AgentPane({
   }, [activeChat.id]);
 
   useEffect(() => {
+    const switchedChat = prevActiveChatIdRef.current !== activeChat.id;
+    prevActiveChatIdRef.current = activeChat.id;
+    if (switchedChat) {
+      wasSendingRef.current = isSending;
+      if (!isSending) {
+        cancelledChatIdsRef.current.delete(activeChat.id);
+      }
+      return;
+    }
     if (wasSendingRef.current && !isSending) {
-      setRequestMeta(null);
-      if (cancelledRecentlyRef.current) {
-        cancelledRecentlyRef.current = false;
+      setRequestMeta((prev) => (prev?.chatId === activeChat.id ? null : prev));
+      if (cancelledChatIdsRef.current.delete(activeChat.id)) {
         composerRef.current?.focus();
       }
     }
     wasSendingRef.current = isSending;
-  }, [isSending]);
+  }, [activeChat.id, isSending]);
 
   const closeModeMenu = useCallback((restoreFocus = false) => {
     setShowModeMenu(false);
@@ -447,12 +456,12 @@ export function AgentPane({
   const submitPrompt = useCallback(
     async (rawPrompt: string, clearComposerOnSuccess: boolean) => {
       const trimmed = rawPrompt.trim();
-      if (!trimmed || isSending || submittingLockRef.current) return;
-
       const targetChatId = activeChat.id;
+      if (!trimmed || isSending || submittingChatIdsRef.current.has(targetChatId)) return;
+
       const submittedRevision = draftsRef.current[targetChatId]?.revision ?? 0;
 
-      submittingLockRef.current = true;
+      submittingChatIdsRef.current.add(targetChatId);
       setRequestMeta({ chatId: targetChatId, mode, fastMode });
 
       try {
@@ -470,7 +479,7 @@ export function AgentPane({
         }
       } catch {
       } finally {
-        submittingLockRef.current = false;
+        submittingChatIdsRef.current.delete(targetChatId);
       }
     },
     [activeChat.id, fastMode, isSending, mode, onSendMessage],
@@ -483,7 +492,7 @@ export function AgentPane({
 
   const handleCancelClick = () => {
     if (!onCancelSend) return;
-    cancelledRecentlyRef.current = true;
+    cancelledChatIdsRef.current.add(activeChat.id);
     onCancelSend();
   };
 

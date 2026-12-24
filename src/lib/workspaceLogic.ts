@@ -384,6 +384,43 @@ function getMimeType(name: string): string {
       return 'application/json';
     case 'svg':
       return 'image/svg+xml';
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'gif':
+      return 'image/gif';
+    case 'webp':
+      return 'image/webp';
+    case 'ico':
+      return 'image/x-icon';
+    case 'bmp':
+      return 'image/bmp';
+    case 'avif':
+      return 'image/avif';
+    case 'woff':
+      return 'font/woff';
+    case 'woff2':
+      return 'font/woff2';
+    case 'ttf':
+      return 'font/ttf';
+    case 'otf':
+      return 'font/otf';
+    case 'pdf':
+      return 'application/pdf';
+    case 'wasm':
+      return 'application/wasm';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'wav':
+      return 'audio/wav';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'mp4':
+      return 'video/mp4';
+    case 'webm':
+      return 'video/webm';
     case 'xml':
       return 'application/xml';
     case 'vtt':
@@ -394,7 +431,7 @@ function getMimeType(name: string): string {
     case 'md':
       return 'text/plain';
     default:
-      return 'text/plain';
+      return 'application/octet-stream';
   }
 }
 
@@ -2430,7 +2467,7 @@ export function bundleWebPreviewHtml(
               documentBase,
               files,
               registerModuleReference,
-            );
+            ).replace(/<\/script/gi, '<\\/script');
             if (transformed !== innerCode) {
               patches.push({
                 start: token.contentStart,
@@ -2490,7 +2527,17 @@ export function bundleWebPreviewHtml(
       if (processedReferences.has(url)) continue;
       processedReferences.add(url);
 
-      if (reference.name.toLowerCase().endsWith('.json')) {
+      if (reference.name.toLowerCase().endsWith('.css')) {
+        const cssDataUrl = resolveAsset(
+          getWorkspaceFileUrl(reference.name),
+          PREVIEW_BASE_URL,
+        );
+        if (cssDataUrl) {
+          const cssLoaderCode =
+            `const l=document.createElement('link');l.rel='stylesheet';l.href=${JSON.stringify(cssDataUrl)};document.head.appendChild(l);export default l;`;
+          moduleImports[url] = textDataUrl(cssLoaderCode, 'text/javascript');
+        }
+      } else if (reference.name.toLowerCase().endsWith('.json')) {
         const file = getOwnFile(files, reference.name)!;
         moduleImports[url] = textDataUrl(file.content, 'application/json');
       } else {
@@ -3222,11 +3269,11 @@ export function executeShellCommand(
 
       case 'pwd':
         if (args.length) return shellFailure('pwd: unexpected operand', 2);
-        return shellSuccess('/home/runner/workspace\n');
+        return shellSuccess('/home/user/workspace\n');
 
       case 'whoami':
         if (args.length) return shellFailure('whoami: unexpected operand', 2);
-        return shellSuccess('runner\n');
+        return shellSuccess('user\n');
 
       case 'date':
         if (args.length) return shellFailure('date: unsupported operand', 2);
@@ -3247,7 +3294,8 @@ export function executeShellCommand(
 
         if (parsed.operands.length) {
           for (const target of parsed.operands) {
-            const trimmedTarget = target.trim().replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+            const cleanTarget = target.trim().replace(/^\.\/+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+            const trimmedTarget = cleanTarget === '.' ? '' : cleanTarget;
             const result = readFile(target);
 
             if (result.file && result.fileName) {
@@ -4279,9 +4327,9 @@ export function validateEnvVarKey(
     };
   }
 
-  const key = trimmed.toUpperCase().replace(/\s+/g, '_');
+  const key = trimmed.replace(/\s+/g, '_');
 
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
     return {
       ok: false,
       error:
@@ -4853,4 +4901,24 @@ export function parseBulkSecretsInput(
     formatted: formatBulkSecrets(entries, 'env'),
   };
 }
+
+function hashPreviewContent(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${input.length}:${(hash >>> 0).toString(36)}`;
+}
+
+export function computePreviewAssetSignature(
+  files: Record<string, WorkspaceFile>,
+): string {
+  return Object.keys(files)
+    .filter((name) => isPreviewAssetFile(name))
+    .sort()
+    .map((name) => `${name}:${hashPreviewContent(files[name]?.content ?? '')}`)
+    .join('|');
+}
+
 

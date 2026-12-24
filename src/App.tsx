@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FileTypeGlyph } from './components/FileIcons';
 import { FileTree } from './components/FileTree';
 import { DeviceBridgeOverlay } from './components/DeviceBridgeOverlay';
@@ -13,7 +13,7 @@ import {
 } from './components/Overlays';
 import { AgentPane } from './components/panes/AgentPane';
 import { CodeEditorPane } from './components/panes/CodeEditorPane';
-import { DatabasePane } from './components/panes/DatabaseAuthPanes';
+import { DatabasePane } from './components/panes/DatabasePane';
 import { GitPane } from './components/panes/GitPane';
 import {
   DeveloperPane,
@@ -87,6 +87,7 @@ import {
 } from './lib/workspaceApi';
 import {
   MAX_AGENT_FILES,
+  computePreviewAssetSignature,
   detectProjectRunCommand,
   executeShellCommand,
   getFileCategory,
@@ -94,11 +95,9 @@ import {
   getOwnFile,
   hasOwnFile,
   isLikelyWebProject,
-  isPreviewAssetFile,
   parseAgentFileEdits,
   prioritizeWorkspaceFilesForAgent,
   validateNewFileName,
-  type ShellExecutionResult,
 } from './lib/workspaceLogic';
 import {
   autoInstallWorkspaceImports,
@@ -241,7 +240,21 @@ const BINARY_SYNC_EXTS = new Set([
   '.sqlite3-journal',
 ]);
 
-const VALID_FORWARD_PORTS = new Set<string>(['automatic', 'manual', 'off', 'disabled']);
+const VALID_AGENT_ACTION_KINDS = new Set<AgentActionItem['kind']>([
+  'installRuntime',
+  'installPythonVersion',
+  'installNix',
+  'installPackages',
+  'runCommand',
+]);
+const VALID_PACKAGE_MANAGERS = new Set<NonNullable<AgentActionItem['manager']>>([
+  'pip',
+  'uv',
+  'npm',
+  'cargo',
+  'go',
+  'nix',
+]);
 const VALID_TEMPLATES = new Set<AppTemplateId>(APP_TEMPLATES.map((t) => t.id));
 const VALID_PANES = new Set<PaneType>([
   'agent',
@@ -330,6 +343,31 @@ function hashText(input: string): string {
 
 function escapePosixSingleQuote(input: string): string {
   return `'${input.replace(/'/g, `'\\''`)}'`;
+}
+
+function encodeUtf8Base64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+function buildSafeRemoteStopCommand(workspaceId: string, command: string): string {
+  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'default';
+  const pidFile = `/tmp/.ws_run_${safeId}.pid`;
+  const quotedPidFile = escapePosixSingleQuote(pidFile);
+  const cmdB64 = escapePosixSingleQuote(encodeUtf8Base64(command));
+  return [
+    `NEED=$(printf '%s' ${cmdB64} | base64 -d 2>/dev/null || true)`,
+    `PIDF=${quotedPidFile}`,
+    `RP=""`,
+    `if [ -s "$PIDF" ]; then RP=$(cat "$PIDF" 2>/dev/null || true); fi`,
+    `TARGETS=$(ps -eo pid=,ppid=,pgid=,args= 2>/dev/null | awk -v self="$$" -v needle="$NEED" -v rpid="$RP" '{pid=$1+0; ppid[pid]=$2+0; pg[pid]=$3+0; sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, ""); cmd[pid]=$0; pids[++n]=pid} END {cur=self+0; guard=0; while (cur>1 && guard<64) {excl[cur]=1; if (cur in ppid) cur=ppid[cur]; else break; guard++}; excl[1]=1; selfpg=pg[self+0]; rppg=(rpid+0 in pg ? pg[rpid+0] : 0); for (i=1;i<=n;i++) {p=pids[i]; if (p in excl) continue; if (selfpg>0 && pg[p]==selfpg) continue; hit=0; if (rpid+0>0 && (p==rpid+0 || ppid[p]==rpid+0 || (rppg>0 && pg[p]==rppg))) hit=1; if (!hit && needle!="" && index(cmd[p], needle)>0) hit=1; if (hit) print p}}')`,
+    `if [ -n "$TARGETS" ]; then kill -TERM $TARGETS >/dev/null 2>&1 || true; fi`,
+    `rm -f "$PIDF" >/dev/null 2>&1 || true`,
+  ].join('; ');
 }
 
 function toRemoteWorkspacePath(fileName: string): string {
@@ -450,7 +488,10 @@ function normalizeRemoteErrorIsNotFound(err: unknown): boolean {
     msg.includes('not found') ||
     msg.includes('no such file') ||
     msg.includes('enoent') ||
-    msg.includes('nem található')
+    msg.includes('nem található') ||
+    msg.includes('expired') ||
+    msg.includes('terminated') ||
+    msg.includes('no longer exists')
   );
 }
 
@@ -491,7 +532,10 @@ function readFilesStorage(
           name: entryKey,
           content: item.content,
           language: item.language,
-          category: item.category === 'packager' ? 'packager' : 'root',
+          category:
+            item.category === 'packager' || item.category === 'root'
+              ? item.category
+              : getFileCategory(entryKey),
           modifiedAt: isFiniteNumber(item.modifiedAt) ? item.modifiedAt : Date.now(),
         };
       }
@@ -524,14 +568,24 @@ function readSettingsStorage(key: string, fallback: UserSettingsState): UserSett
     if (!raw) return fallback;
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainRecord(parsed)) return fallback;
-    const fontSize =
-      typeof parsed.fontSize === 'number' && [12, 13, 14, 16].includes(parsed.fontSize)
+    const fontSize: UserSettingsState['fontSize'] =
+      parsed.fontSize === 12 ||
+      parsed.fontSize === 13 ||
+      parsed.fontSize === 14 ||
+      parsed.fontSize === 16
         ? parsed.fontSize
         : fallback.fontSize;
-    const forwardPorts =
-      typeof parsed.forwardPorts === 'string' && VALID_FORWARD_PORTS.has(parsed.forwardPorts)
+    const forwardPorts: UserSettingsState['forwardPorts'] =
+      parsed.forwardPorts === 'automatic' ||
+      parsed.forwardPorts === 'manual' ||
+      parsed.forwardPorts === 'off' ||
+      parsed.forwardPorts === 'disabled'
         ? parsed.forwardPorts
         : fallback.forwardPorts;
+    const indentSize: UserSettingsState['indentSize'] =
+      parsed.indentSize === 2 || parsed.indentSize === 4
+        ? parsed.indentSize
+        : fallback.indentSize;
     return {
       agentPosition:
         parsed.agentPosition === 'rightSidebar' || parsed.agentPosition === 'leftSidebar'
@@ -543,10 +597,7 @@ function readSettingsStorage(key: string, fallback: UserSettingsState): UserSett
         typeof parsed.autoPreview === 'boolean' ? parsed.autoPreview : fallback.autoPreview,
       forwardPorts,
       fontSize,
-      indentSize:
-        parsed.indentSize === 2 || parsed.indentSize === 4
-          ? parsed.indentSize
-          : fallback.indentSize,
+      indentSize,
       wordWrap: typeof parsed.wordWrap === 'boolean' ? parsed.wordWrap : fallback.wordWrap,
       theme: parsed.theme === 'Dark' || parsed.theme === 'Light' ? parsed.theme : fallback.theme,
     };
@@ -598,19 +649,53 @@ function isAgentFileEdit(v: unknown): v is AgentFileEdit {
     typeof v.fileName === 'string' &&
     typeof v.content === 'string' &&
     (v.applied === undefined || typeof v.applied === 'boolean') &&
+    (v.partial === undefined || typeof v.partial === 'boolean') &&
     (v.previousContent === undefined ||
       v.previousContent === null ||
-      typeof v.previousContent === 'string')
+      typeof v.previousContent === 'string') &&
+    (v.baseContent === undefined ||
+      v.baseContent === null ||
+      typeof v.baseContent === 'string')
   );
 }
 
 function isAgentActionItem(v: unknown): v is AgentActionItem {
-  return (
-    isPlainRecord(v) &&
-    typeof v.id === 'string' &&
-    typeof v.kind === 'string' &&
-    typeof v.label === 'string'
-  );
+  if (!isPlainRecord(v)) return false;
+  if (typeof v.id !== 'string' || !v.id) return false;
+  if (
+    typeof v.kind !== 'string' ||
+    !VALID_AGENT_ACTION_KINDS.has(v.kind as AgentActionItem['kind'])
+  ) {
+    return false;
+  }
+  if (typeof v.label !== 'string') return false;
+  if (v.runtime !== undefined && typeof v.runtime !== 'string') return false;
+  if (v.pythonVersion !== undefined && typeof v.pythonVersion !== 'string') return false;
+  if (
+    v.manager !== undefined &&
+    (typeof v.manager !== 'string' ||
+      !VALID_PACKAGE_MANAGERS.has(v.manager as NonNullable<AgentActionItem['manager']>))
+  ) {
+    return false;
+  }
+  if (
+    v.packages !== undefined &&
+    (!Array.isArray(v.packages) || !v.packages.every((p) => typeof p === 'string'))
+  ) {
+    return false;
+  }
+  if (v.command !== undefined && typeof v.command !== 'string') return false;
+  if (
+    v.status !== undefined &&
+    v.status !== 'idle' &&
+    v.status !== 'running' &&
+    v.status !== 'success' &&
+    v.status !== 'error'
+  ) {
+    return false;
+  }
+  if (v.output !== undefined && typeof v.output !== 'string') return false;
+  return true;
 }
 
 function isAgentMessage(v: unknown): v is AgentMessage {
@@ -901,7 +986,33 @@ function loadAppSnapshot(appId: string, appRecord?: WorkspaceAppRecord | null): 
   };
 }
 
+const deletedStorageKeys = new Set<string>();
+const debouncedPersistCancellers = new Set<(appId: string) => void>();
+
+function isAppScopedStorageKey(key: string, appId: string): boolean {
+  return APP_SCOPED_FIELDS.some((field) => getAppStorageKey(appId, field) === key);
+}
+
+function unblockAppStorage(appId: string): void {
+  for (const field of APP_SCOPED_FIELDS) {
+    deletedStorageKeys.delete(getAppStorageKey(appId, field));
+  }
+}
+
+function cancelAndBlockAppStorage(appId: string): void {
+  for (const field of APP_SCOPED_FIELDS) {
+    deletedStorageKeys.add(getAppStorageKey(appId, field));
+  }
+  for (const cancel of Array.from(debouncedPersistCancellers)) {
+    try {
+      cancel(appId);
+    } catch {
+    }
+  }
+}
+
 function persistAppSnapshotSync(appId: string, snapshot: AppSnapshotData): boolean {
+  unblockAppStorage(appId);
   const entries: Array<[string, string | null]> = [
     [getAppStorageKey(appId, 'files'), JSON.stringify(snapshot.files)],
     [getAppStorageKey(appId, 'secrets'), JSON.stringify(snapshot.secrets)],
@@ -949,6 +1060,7 @@ function persistAppSnapshotSync(appId: string, snapshot: AppSnapshotData): boole
 }
 
 function removeAppStorageKeys(appId: string): { ok: boolean; failedKeys: string[] } {
+  cancelAndBlockAppStorage(appId);
   const failedKeys: string[] = [];
   for (const field of APP_SCOPED_FIELDS) {
     const key = getAppStorageKey(appId, field);
@@ -1010,9 +1122,28 @@ function useDebouncedPersist<T>(
   const lastValueRef = useRef(value);
   const pendingRef = useRef<{ key: string; value: T; timer: number; idleId: number | null } | null>(null);
   const errorCallbackRef = useRef(onQuotaError);
-  errorCallbackRef.current = onQuotaError;
+
+  useLayoutEffect(() => {
+    errorCallbackRef.current = onQuotaError;
+  });
+
+  const cancelPending = useCallback(() => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    pendingRef.current = null;
+    window.clearTimeout(pending.timer);
+    if (
+      pending.idleId !== null &&
+      typeof window.cancelIdleCallback === 'function'
+    ) {
+      window.cancelIdleCallback(pending.idleId);
+    }
+  }, []);
 
   const commitValue = useCallback((targetKey: string, targetValue: T): boolean => {
+    if (deletedStorageKeys.has(targetKey)) {
+      return true;
+    }
     try {
       window.localStorage.setItem(targetKey, JSON.stringify(targetValue));
       return true;
@@ -1029,16 +1160,22 @@ function useDebouncedPersist<T>(
   const flushPending = useCallback(() => {
     const pending = pendingRef.current;
     if (!pending) return;
-    pendingRef.current = null;
-    window.clearTimeout(pending.timer);
-    if (
-      pending.idleId !== null &&
-      typeof window.cancelIdleCallback === 'function'
-    ) {
-      window.cancelIdleCallback(pending.idleId);
-    }
+    cancelPending();
     commitValue(pending.key, pending.value);
-  }, [commitValue]);
+  }, [cancelPending, commitValue]);
+
+  useEffect(() => {
+    const cancelForApp = (appId: string) => {
+      const pending = pendingRef.current;
+      if (pending && isAppScopedStorageKey(pending.key, appId)) {
+        cancelPending();
+      }
+    };
+    debouncedPersistCancellers.add(cancelForApp);
+    return () => {
+      debouncedPersistCancellers.delete(cancelForApp);
+    };
+  }, [cancelPending]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -1059,16 +1196,9 @@ function useDebouncedPersist<T>(
     }
     lastValueRef.current = value;
 
-    const existing = pendingRef.current;
-    if (existing) {
-      window.clearTimeout(existing.timer);
-      if (
-        existing.idleId !== null &&
-        typeof window.cancelIdleCallback === 'function'
-      ) {
-        window.cancelIdleCallback(existing.idleId);
-      }
-      pendingRef.current = null;
+    cancelPending();
+    if (deletedStorageKeys.has(key)) {
+      return;
     }
 
     const scheduledKey = key;
@@ -1093,7 +1223,7 @@ function useDebouncedPersist<T>(
     }, delayMs);
 
     pendingRef.current = { key: scheduledKey, value: scheduledValue, timer, idleId: null };
-  }, [key, value, delayMs, enabled, commitValue, flushPending]);
+  }, [key, value, delayMs, enabled, cancelPending, commitValue, flushPending]);
 
   useEffect(() => {
     const unregister = registerDebouncedPersistFlusher(flushPending);
@@ -1220,6 +1350,7 @@ interface RunSessionState {
   commandSent: boolean;
   lastServerActivityAt: number;
   activePidToken: string;
+  detectedPorts: Set<number>;
 }
 
 interface AutoInstallState {
@@ -1229,12 +1360,6 @@ interface AutoInstallState {
   busy: boolean;
   queued: boolean;
   inFlight: Promise<void> | null;
-}
-
-type StoredEditWithNull = AgentFileEdit & { previousContent?: string | null };
-
-function normalizeAgentEditForState(edit: AgentFileEdit): StoredEditWithNull {
-  return edit as StoredEditWithNull;
 }
 
 function extractPortMatchesFromText(text: string): number[] {
@@ -1264,8 +1389,11 @@ function persistChatMessageForInactiveApp(
   if (!knownApps.some((a) => a.id === originAppId)) {
     return false;
   }
+  const storageKey = getAppStorageKey(originAppId, 'chats');
+  if (deletedStorageKeys.has(storageKey)) {
+    return false;
+  }
   try {
-    const storageKey = getAppStorageKey(originAppId, 'chats');
     const originChats = readArrayStorage(storageKey, [], isChatSession);
     let changed = false;
     const updatedOrigin = originChats.map((c) => {
@@ -1290,8 +1418,9 @@ function updateWorkflowForInactiveApp(
   onError: (msg: string) => void,
 ): void {
   if (!knownApps.some((a) => a.id === originAppId)) return;
+  const key = getAppStorageKey(originAppId, 'workflows');
+  if (deletedStorageKeys.has(key)) return;
   try {
-    const key = getAppStorageKey(originAppId, 'workflows');
     const originWorkflows = readArrayStorage(key, [], isWorkflowItem);
     const updated = originWorkflows.map((w) => (w.id === workflowId ? updater(w) : w));
     window.localStorage.setItem(key, JSON.stringify(updated));
@@ -1348,7 +1477,7 @@ function applyEditedFileToMap(
   chats: ChatSession[],
   messageId: string,
   editIndex: number,
-  updater: (edit: StoredEditWithNull) => StoredEditWithNull,
+  updater: (edit: AgentFileEdit) => AgentFileEdit,
 ): ChatSession[] {
   let anyChatChanged = false;
   const nextChats = chats.map((chat) => {
@@ -1359,7 +1488,7 @@ function applyEditedFileToMap(
       }
       chatChanged = true;
       const nextEdits = msg.fileEdits.map((fe, idx) =>
-        idx === editIndex ? (updater(fe as StoredEditWithNull) as AgentFileEdit) : fe,
+        idx === editIndex ? updater(fe) : fe,
       );
       return { ...msg, fileEdits: nextEdits };
     });
@@ -1402,26 +1531,24 @@ export default function App() {
   const [storageWarning, setStorageWarning] = useState<string>('');
   const handleStorageError = useCallback((msg: string) => setStorageWarning(msg), []);
 
-  const initialBootstrapRef = useRef<{
+  const [initialBootstrap] = useState<{
     apps: WorkspaceAppRecord[];
     needsRegistryPersist: boolean;
     activeAppId: string;
     viewMode: 'home' | 'ide';
     snapshot: AppSnapshotData;
-  } | null>(null);
-  if (!initialBootstrapRef.current) {
+  }>(() => {
     const registry = readAppsRegistry();
     const initialActiveId = readInitialActiveAppId(registry.apps);
     const activeRecord = registry.apps.find((a) => a.id === initialActiveId) ?? null;
-    initialBootstrapRef.current = {
+    return {
       apps: registry.apps,
       needsRegistryPersist: registry.needsPersist,
       activeAppId: initialActiveId,
       viewMode: readInitialViewMode(),
       snapshot: loadAppSnapshot(initialActiveId, activeRecord),
     };
-  }
-  const initialBootstrap = initialBootstrapRef.current;
+  });
   const initialSnapshot = initialBootstrap.snapshot;
 
   const [apps, setApps] = useState<WorkspaceAppRecord[]>(() => initialBootstrap.apps);
@@ -1468,7 +1595,7 @@ export default function App() {
   );
   const [sandboxId, setSandboxId] = useState<string | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<
-    'checking' | 'unconfigured' | 'connecting' | 'ready' | 'error'
+    'idle' | 'checking' | 'unconfigured' | 'connecting' | 'ready' | 'error'
   >('checking');
   const [isRunningScript, setIsRunningScript] = useState<boolean>(false);
   const [autoInstallBanner, setAutoInstallBanner] = useState<{
@@ -1521,10 +1648,10 @@ export default function App() {
   const [shortcutRefreshNonce, setShortcutRefreshNonce] = useState<number>(0);
 
   const mountedRef = useRef<boolean>(true);
+  const isDesktopRef = useRef<boolean>(isDesktop);
+  const deviceOverlayQueueRef = useRef<DeviceOverlayTask[]>(deviceOverlayQueue);
   const folderBookmarksRef = useRef<ExternalFolderBookmark[]>(folderBookmarks);
-  folderBookmarksRef.current = folderBookmarks;
   const externalLinkedFilesRef = useRef(externalLinkedFiles);
-  externalLinkedFilesRef.current = externalLinkedFiles;
   const externalSyncTimersRef = useRef<Map<string, number>>(new Map());
   const urlShortcutTriggeredRef = useRef<boolean>(false);
   const autoInstallRef = useRef<AutoInstallState>({
@@ -1567,6 +1694,10 @@ export default function App() {
   const runningWorkflowKeysRef = useRef<Set<string>>(new Set());
   const runningAgentActionKeysRef = useRef<Set<string>>(new Set());
   const deletingAppIdsRef = useRef<Set<string>>(new Set());
+  const applyingEditKeysRef = useRef<Set<string>>(new Set());
+  const switchWorkspaceAppStateRef = useRef<
+    ((targetId: string, openIntoIde: boolean) => void) | null
+  >(null);
   const fileEditBaseMapRef = useRef<Map<string, string | null>>(new Map());
   const genericEditorTargetRef = useRef<Map<string, string>>(new Map());
   const lastPreviewSignatureRef = useRef<string | null>(null);
@@ -1581,37 +1712,44 @@ export default function App() {
   }>({ contentHash: '', packages: [], directories: [], signature: '' });
 
   const appsRef = useRef<WorkspaceAppRecord[]>(apps);
-  appsRef.current = apps;
   const activeAppIdRef = useRef(activeAppId);
-  activeAppIdRef.current = activeAppId;
   const viewModeRef = useRef(viewMode);
-  viewModeRef.current = viewMode;
   const filesRef = useRef(files);
-  filesRef.current = files;
   const secretsRef = useRef(secrets);
-  secretsRef.current = secrets;
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
   const workspaceIdRef = useRef(workspaceId);
-  workspaceIdRef.current = workspaceId;
   const e2bConfiguredRef = useRef(e2bConfigured);
-  e2bConfiguredRef.current = e2bConfigured;
   const sandboxStatusRef = useRef(sandboxStatus);
-  sandboxStatusRef.current = sandboxStatus;
   const previewPortRef = useRef(previewPort);
-  previewPortRef.current = previewPort;
   const previewSourceModeRef = useRef(previewSourceMode);
-  previewSourceModeRef.current = previewSourceMode;
   const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
-  activeTabIdRef.current = activeTabId;
   const activeFileNameRef = useRef(activeFileName);
-  activeFileNameRef.current = activeFileName;
   const activeChatIdRef = useRef(activeChatId);
-  activeChatIdRef.current = activeChatId;
   const isRunningRef = useRef(isRunning);
-  isRunningRef.current = isRunning;
+
+  useLayoutEffect(() => {
+    isDesktopRef.current = isDesktop;
+    deviceOverlayQueueRef.current = deviceOverlayQueue;
+    folderBookmarksRef.current = folderBookmarks;
+    externalLinkedFilesRef.current = externalLinkedFiles;
+    appsRef.current = apps;
+    activeAppIdRef.current = activeAppId;
+    viewModeRef.current = viewMode;
+    filesRef.current = files;
+    secretsRef.current = secrets;
+    settingsRef.current = settings;
+    workspaceIdRef.current = workspaceId;
+    e2bConfiguredRef.current = e2bConfigured;
+    sandboxStatusRef.current = sandboxStatus;
+    previewPortRef.current = previewPort;
+    previewSourceModeRef.current = previewSourceMode;
+    tabsRef.current = tabs;
+    activeTabIdRef.current = activeTabId;
+    activeFileNameRef.current = activeFileName;
+    activeChatIdRef.current = activeChatId;
+    isRunningRef.current = isRunning;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1648,6 +1786,19 @@ export default function App() {
     });
   }, []);
 
+  const clearDeviceOverlayQueue = useCallback((reason: string) => {
+    const pending = deviceOverlayQueueRef.current;
+    if (pending.length === 0) return;
+    deviceOverlayQueueRef.current = [];
+    setDeviceOverlayQueue([]);
+    for (const task of pending) {
+      try {
+        task.reject(new Error(reason));
+      } catch {
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (viewMode !== 'ide' || !workspaceId || sandboxStatus !== 'ready') {
       return;
@@ -1662,13 +1813,18 @@ export default function App() {
       task: Omit<DeviceOverlayTask, 'resolve' | 'reject'>,
     ): Promise<unknown> => {
       return new Promise((resolve, reject) => {
+        let settled = false;
         const queuedTask: DeviceOverlayTask = {
           ...task,
           resolve: (val) => {
+            if (settled) return;
+            settled = true;
             setDeviceOverlayQueue((prev) => prev.filter((item) => item.requestId !== task.requestId));
             resolve(val);
           },
           reject: (err) => {
+            if (settled) return;
+            settled = true;
             setDeviceOverlayQueue((prev) => prev.filter((item) => item.requestId !== task.requestId));
             reject(err);
           },
@@ -1677,12 +1833,16 @@ export default function App() {
       });
     };
 
+    let reconnectAttempts = 0;
+    const maxDeviceReconnects = 6;
+
     const connectDeviceWs = () => {
       if (cancelled) return;
       const socket = new WebSocket(buildWorkspaceWsUrl(targetWsId, 'device'));
       ws = socket;
 
       socket.onopen = () => {
+        reconnectAttempts = 0;
         if (pingTimer !== null) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
           if (socket.readyState === WebSocket.OPEN) {
@@ -1693,19 +1853,20 @@ export default function App() {
 
       socket.onmessage = (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as {
-            type?: string;
-            requestId?: string;
-            module?: string;
-            method?: string;
-            args?: Record<string, unknown>;
-          };
-          if (msg.type !== 'rpc_request' || typeof msg.requestId !== 'string') return;
+          const parsed: unknown = JSON.parse(String(event.data));
+          if (!isPlainRecord(parsed)) return;
+          if (
+            parsed.type !== 'rpc_request' ||
+            typeof parsed.requestId !== 'string' ||
+            !parsed.requestId
+          ) {
+            return;
+          }
           const rpcReq: DeviceRpcRequest = {
-            requestId: msg.requestId,
-            module: String(msg.module ?? ''),
-            method: String(msg.method ?? ''),
-            args: msg.args && typeof msg.args === 'object' ? msg.args : {},
+            requestId: parsed.requestId,
+            module: typeof parsed.module === 'string' ? parsed.module : String(parsed.module ?? ''),
+            method: typeof parsed.method === 'string' ? parsed.method : String(parsed.method ?? ''),
+            args: isPlainRecord(parsed.args) ? parsed.args : {},
           };
           void executeDeviceRpc(rpcReq, openOverlayForRpc)
             .then((result) => {
@@ -1741,8 +1902,17 @@ export default function App() {
           window.clearInterval(pingTimer);
           pingTimer = null;
         }
-        if (!cancelled && viewModeRef.current === 'ide' && workspaceIdRef.current === targetWsId) {
-          reconnectTimer = window.setTimeout(connectDeviceWs, 2000);
+        if (
+          !cancelled &&
+          viewModeRef.current === 'ide' &&
+          workspaceIdRef.current === targetWsId &&
+          sandboxStatusRef.current === 'ready' &&
+          !userPausedRef.current.has(targetWsId) &&
+          reconnectAttempts < maxDeviceReconnects
+        ) {
+          reconnectAttempts += 1;
+          const delayMs = Math.min(30_000, 1500 * Math.pow(2, reconnectAttempts - 1));
+          reconnectTimer = window.setTimeout(connectDeviceWs, delayMs);
         }
       };
     };
@@ -1751,6 +1921,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      clearDeviceOverlayQueue('Az eszköz-híd kapcsolat megszakadt.');
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (ws) {
@@ -1760,7 +1931,7 @@ export default function App() {
         }
       }
     };
-  }, [sandboxStatus, viewMode, workspaceId]);
+  }, [clearDeviceOverlayQueue, sandboxStatus, viewMode, workspaceId]);
 
   useEffect(() => {
     if (initialBootstrap.needsRegistryPersist) {
@@ -2163,6 +2334,64 @@ export default function App() {
     [],
   );
 
+  const closeTabsBatch = useCallback(
+    (tabIds: string[], allowCloseLast = false, knownFiles?: Record<string, WorkspaceFile>) => {
+      if (tabIds.length === 0) return;
+      const toRemove = new Set(tabIds);
+      const prev = tabsRef.current;
+      const remaining = prev.filter((t) => !toRemove.has(t.id));
+      if (remaining.length === 0 && !allowCloseLast) {
+        return;
+      }
+      const finalTabs: OpenTab[] =
+        remaining.length > 0
+          ? remaining
+          : [{ id: 'tab-agent', pane: 'agent', title: 'Ügynök', timestamp: Date.now() }];
+
+      tabsRef.current = finalTabs;
+      setTabs(finalTabs);
+
+      const curActiveId = activeTabIdRef.current;
+      const availableFiles = knownFiles ?? filesRef.current;
+      if (!toRemove.has(curActiveId) && finalTabs.some((t) => t.id === curActiveId)) {
+        if (knownFiles && !hasOwnFile(availableFiles, activeFileNameRef.current)) {
+          const activeExistingTab = finalTabs.find((t) => t.id === curActiveId);
+          const nextFile =
+            activeExistingTab?.fileName && hasOwnFile(availableFiles, activeExistingTab.fileName)
+              ? activeExistingTab.fileName
+              : resolveInitialActiveFile(availableFiles, finalTabs, curActiveId);
+          activeFileNameRef.current = nextFile;
+          setActiveFileName(nextFile);
+        }
+        return;
+      }
+
+      const removedIdx = prev.findIndex((t) => t.id === curActiveId);
+      const nextIdx = removedIdx === -1 ? 0 : Math.min(removedIdx, finalTabs.length - 1);
+      const nextTab = finalTabs[nextIdx] ?? finalTabs[0];
+      const nextTabId = nextTab?.id ?? '';
+      activeTabIdRef.current = nextTabId;
+      setActiveTabId(nextTabId);
+
+      if (nextTab?.fileName && hasOwnFile(availableFiles, nextTab.fileName)) {
+        activeFileNameRef.current = nextTab.fileName;
+        setActiveFileName(nextTab.fileName);
+      } else if (!hasOwnFile(availableFiles, activeFileNameRef.current)) {
+        const fallbackFile = resolveInitialActiveFile(availableFiles, finalTabs, nextTabId);
+        activeFileNameRef.current = fallbackFile;
+        setActiveFileName(fallbackFile);
+      }
+    },
+    [],
+  );
+
+  const closeTab = useCallback(
+    (tabId: string, allowCloseLast = false) => {
+      closeTabsBatch([tabId], allowCloseLast);
+    },
+    [closeTabsBatch],
+  );
+
   const syncRemoteWorkspaceFiles = useCallback(
     async (
       wsId: string,
@@ -2202,32 +2431,44 @@ export default function App() {
           return null;
         }
 
-        const nonDirEntries = entries.filter((e) => !e.is_directory);
-        if (nonDirEntries.length === 0) {
-          if (options?.allowSeedLocal) {
-            const localEntries = Object.values(filesRef.current);
-            const batchSize = 8;
-            const uploadErrors: string[] = [];
-            for (let i = 0; i < localEntries.length; i += batchSize) {
-              const batch = localEntries.slice(i, i + batchSize);
-              const results = await Promise.allSettled(
-                batch.map((f) =>
-                  writeRemoteFile(wsId, toRemoteWorkspacePath(f.name), f.content),
-                ),
-              );
-              results.forEach((res, idx) => {
-                if (res.status === 'rejected') {
-                  uploadErrors.push(batch[idx]?.name ?? 'fájl');
-                }
-              });
+        const uploadSeedFiles = async (localEntries: WorkspaceFile[]) => {
+          if (localEntries.length === 0) return;
+          const batchSize = 8;
+          const uploadErrors: string[] = [];
+          for (let i = 0; i < localEntries.length; i += batchSize) {
+            if (
+              !mountedRef.current ||
+              syncGenRef.current !== syncGen ||
+              activeAppIdRef.current !== originAppId ||
+              workspaceIdRef.current !== wsId
+            ) {
+              return;
             }
-            if (uploadErrors.length > 0 && workspaceIdRef.current === wsId && mountedRef.current) {
-              setWorkspaceError(
-                `Nem sikerült feltölteni a következő helyi fájlokat: ${uploadErrors.slice(0, 5).join(', ')}`,
-              );
-            }
-            return filesRef.current;
+            const batch = localEntries.slice(i, i + batchSize);
+            const results = await Promise.allSettled(
+              batch.map((f) =>
+                writeRemoteFile(wsId, toRemoteWorkspacePath(f.name), f.content),
+              ),
+            );
+            results.forEach((res, idx) => {
+              const fileEntry = batch[idx];
+              if (res.status === 'rejected') {
+                uploadErrors.push(fileEntry?.name ?? 'fájl');
+              } else if (fileEntry) {
+                remoteFileMetaRef.current.delete(`${wsId}::${fileEntry.name}`);
+              }
+            });
           }
+          if (uploadErrors.length > 0 && workspaceIdRef.current === wsId && mountedRef.current) {
+            setWorkspaceError(
+              `Nem sikerült feltölteni a következő helyi fájlokat: ${uploadErrors.slice(0, 5).join(', ')}`,
+            );
+          }
+        };
+
+        const nonDirEntries = entries.filter((e) => !e.is_directory);
+        if (options?.allowSeedLocal && nonDirEntries.length === 0) {
+          await uploadSeedFiles(Object.values(filesRef.current));
           return filesRef.current;
         }
 
@@ -2242,7 +2483,8 @@ export default function App() {
           }
         }
 
-        if (candidates.length === 0) {
+        if (options?.allowSeedLocal && candidates.length === 0) {
+          await uploadSeedFiles(Object.values(filesRef.current));
           return filesRef.current;
         }
 
@@ -2353,17 +2595,36 @@ export default function App() {
           }
         }
 
+        const seedFilesToUpload: WorkspaceFile[] = [];
         for (const [name, latestFile] of Object.entries(latestFiles)) {
           const queueKey = `${wsId}::${name}`;
           const prevGen = preSyncGens.get(queueKey) ?? 0;
           const curGen = fileWriteGenRef.current.get(queueKey) ?? 0;
           const pending = pendingWritesRef.current.get(queueKey);
-          if (
+          const hasLocalInFlight =
             curGen !== prevGen ||
-            (pending && pending.workspaceId === wsId) ||
-            inFlightWritesRef.current.has(queueKey)
-          ) {
+            Boolean(pending && pending.workspaceId === wsId) ||
+            inFlightWritesRef.current.has(queueKey);
+          if (hasLocalInFlight) {
             merged[name] = latestFile;
+          } else if (options?.allowSeedLocal) {
+            const remoteMatch = getOwnFile(merged, name);
+            if (!remoteMatch || remoteMatch.content !== latestFile.content) {
+              merged[name] = latestFile;
+              seedFilesToUpload.push(latestFile);
+            }
+          }
+        }
+
+        if (seedFilesToUpload.length > 0) {
+          await uploadSeedFiles(seedFilesToUpload);
+          if (
+            !mountedRef.current ||
+            syncGenRef.current !== syncGen ||
+            activeAppIdRef.current !== originAppId ||
+            workspaceIdRef.current !== wsId
+          ) {
+            return null;
           }
         }
 
@@ -2405,25 +2666,16 @@ export default function App() {
             if (!isRunningRef.current) return merged;
             return prev;
           });
-          setTabs((prevTabs) => {
-            const filtered = prevTabs.filter((t) => {
-              if (t.pane !== 'codeEditor' || !t.fileName) return true;
-              return hasOwnFile(merged, t.fileName);
-            });
-            if (filtered.length > 0) return filtered;
-            return [{ id: 'tab-agent', pane: 'agent', title: 'Ügynök', timestamp: Date.now() }];
-          });
-          setActiveFileName((prev) =>
-            hasOwnFile(merged, prev)
-              ? prev
-              : hasOwnFile(merged, 'index.html')
-                ? 'index.html'
-                : hasOwnFile(merged, 'main.py')
-                  ? 'main.py'
-                  : hasOwnFile(merged, 'README.md')
-                    ? 'README.md'
-                    : (Object.keys(merged)[0] ?? ''),
-          );
+          const deletedTabIds = tabsRef.current
+            .filter((t) => t.pane === 'codeEditor' && (!t.fileName || !hasOwnFile(merged, t.fileName)))
+            .map((t) => t.id);
+          if (deletedTabIds.length > 0) {
+            closeTabsBatch(deletedTabIds, true, merged);
+          } else if (!hasOwnFile(merged, activeFileNameRef.current)) {
+            const nextActive = resolveInitialActiveFile(merged, tabsRef.current, activeTabIdRef.current);
+            activeFileNameRef.current = nextActive;
+            setActiveFileName(nextActive);
+          }
         }
         if (failedNames.size > 0) {
           setWorkspaceError(
@@ -2437,7 +2689,7 @@ export default function App() {
         }
       }
     },
-    [flushPendingRemoteWrites],
+    [closeTabsBatch, flushPendingRemoteWrites],
   );
 
   const triggerWorkspaceFileSync = useCallback(
@@ -2460,8 +2712,11 @@ export default function App() {
     [syncRemoteWorkspaceFiles],
   );
 
+  const lastRefreshedPreviewKeyRef = useRef<string>('');
+
   const refreshPreviewInfo = useCallback(async (wsId: string, port: number) => {
     const reqGen = ++previewGenRef.current;
+    const previewKey = `${wsId}:${port}`;
     try {
       const info = await fetchWorkspacePreview(wsId, port);
       if (
@@ -2472,6 +2727,7 @@ export default function App() {
       ) {
         return;
       }
+      lastRefreshedPreviewKeyRef.current = previewKey;
       setLivePreviewInfo({
         url: info.url,
         proxyUrl: info.proxy_url ?? `/preview-proxy/${encodeURIComponent(wsId)}/${port}/`,
@@ -2482,6 +2738,9 @@ export default function App() {
         previewGenRef.current === reqGen &&
         workspaceIdRef.current === wsId
       ) {
+        if (lastRefreshedPreviewKeyRef.current === previewKey) {
+          lastRefreshedPreviewKeyRef.current = '';
+        }
         setLivePreviewInfo(null);
       }
     }
@@ -2630,6 +2889,9 @@ export default function App() {
         : { ...knownFiles, 'main.py': mainFile };
       if (mountedRef.current && workspaceIdRef.current === wsId) {
         setFiles((prev) => (hasOwnFile(prev, 'main.py') ? prev : { ...prev, 'main.py': mainFile }));
+        setActiveFileName((prevName) =>
+          prevName && hasOwnFile(merged, prevName) ? prevName : 'main.py',
+        );
       }
       return { ok: true, files: merged };
     },
@@ -2721,13 +2983,38 @@ export default function App() {
         setWorkspaceError('');
       }
       try {
-        const session = await createOrConnectWorkspace(
-          forceNew
-            ? { app_id: originAppId, label: appLabel }
-            : targetId
-              ? { workspace_id: targetId, app_id: originAppId, label: appLabel }
-              : { app_id: originAppId, label: appLabel },
-        );
+        let session: Awaited<ReturnType<typeof createOrConnectWorkspace>>;
+        try {
+          session = await createOrConnectWorkspace(
+            forceNew
+              ? { app_id: originAppId, label: appLabel }
+              : targetId
+                ? { workspace_id: targetId, app_id: originAppId, label: appLabel }
+                : { app_id: originAppId, label: appLabel },
+          );
+        } catch (firstErr) {
+          if (targetId && !forceNew && normalizeRemoteErrorIsNotFound(firstErr)) {
+            if (
+              !mountedRef.current ||
+              connectGenRef.current !== connGen ||
+              activeAppIdRef.current !== originAppId
+            ) {
+              return false;
+            }
+            workspaceIdRef.current = null;
+            setWorkspaceId(null);
+            try {
+              window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
+            } catch {
+            }
+            setApps((prev) =>
+              prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
+            );
+            session = await createOrConnectWorkspace({ app_id: originAppId, label: appLabel });
+          } else {
+            throw firstErr;
+          }
+        }
         if (!mountedRef.current || connectGenRef.current !== connGen || activeAppIdRef.current !== originAppId) {
           return false;
         }
@@ -2850,7 +3137,10 @@ export default function App() {
       syncRemoteWorkspaceFiles,
     ],
   );
-  connectWorkspaceRef.current = connectWorkspace;
+
+  useLayoutEffect(() => {
+    connectWorkspaceRef.current = connectWorkspace;
+  });
 
   const buildPersistedEditorState = useCallback((): PersistedEditorState => {
     return {
@@ -2952,6 +3242,8 @@ export default function App() {
         setWorkspaceId(null);
         workspaceIdRef.current = null;
         remoteFileMetaRef.current.clear();
+        lastRefreshedPreviewKeyRef.current = '';
+        genericEditorTargetRef.current.clear();
         setSandboxId(null);
         setLivePreviewInfo(null);
         setOpenPorts([]);
@@ -2960,7 +3252,7 @@ export default function App() {
         setNixInstalled(false);
         setPythonVersions([]);
         setNixPackages([]);
-        setSandboxStatus(e2bConfiguredRef.current ? 'checking' : 'unconfigured');
+        setSandboxStatus(e2bConfiguredRef.current ? 'idle' : 'unconfigured');
       }
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Nem sikerült leállítani a sandboxot.');
@@ -3087,9 +3379,11 @@ export default function App() {
     };
   }, []);
 
-  const lastRefreshedPreviewKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!workspaceId || sandboxStatus !== 'ready') return;
+    if (!workspaceId || sandboxStatus !== 'ready') {
+      lastRefreshedPreviewKeyRef.current = '';
+      return;
+    }
     const key = `${workspaceId}:${previewPort}`;
     if (lastRefreshedPreviewKeyRef.current === key) return;
     lastRefreshedPreviewKeyRef.current = key;
@@ -3106,7 +3400,9 @@ export default function App() {
       viewMode !== 'ide' ||
       !workspaceId ||
       sandboxStatus === 'unconfigured' ||
-      sandboxStatus === 'error'
+      sandboxStatus === 'error' ||
+      sandboxStatus === 'connecting' ||
+      sandboxStatus === 'idle'
     ) {
       return;
     }
@@ -3118,6 +3414,7 @@ export default function App() {
     const keepAlive = (force = false) => {
       if (document.visibilityState === 'hidden') return;
       if (viewModeRef.current !== 'ide') return;
+      if (sandboxStatusRef.current === 'connecting') return;
       if (userPausedRef.current.has(targetWsId)) return;
       if (inFlight) return;
       if (workspaceIdRef.current !== targetWsId) return;
@@ -3132,7 +3429,9 @@ export default function App() {
           if (userPausedRef.current.has(targetWsId)) return;
           const normalized = String(res.status || '').toLowerCase();
           if (normalized === 'paused' || normalized === 'starting') {
-            void connectWorkspaceRef.current?.(targetWsId, false, true);
+            if (sandboxStatusRef.current !== 'connecting') {
+              void connectWorkspaceRef.current?.(targetWsId, false, true);
+            }
           } else if (
             normalized === 'stopped' ||
             normalized === 'killed' ||
@@ -3175,19 +3474,15 @@ export default function App() {
   }, [sandboxStatus, viewMode, workspaceId]);
 
   const previewAssetSignature = useMemo(
-    () =>
-      Object.keys(files)
-        .filter((name) => isPreviewAssetFile(name))
-        .sort()
-        .map((name) => `${name}:${hashText(files[name]?.content ?? '')}`)
-        .join('|'),
+    () => computePreviewAssetSignature(files),
     [files],
   );
-  if (lastPreviewSignatureRef.current === null) {
-    lastPreviewSignatureRef.current = previewAssetSignature;
-  }
 
   useEffect(() => {
+    if (lastPreviewSignatureRef.current === null) {
+      lastPreviewSignatureRef.current = previewAssetSignature;
+      return;
+    }
     if (!settings.autoPreview || !isRunning) return;
     if (previewAssetSignature === lastPreviewSignatureRef.current) return;
 
@@ -3253,19 +3548,25 @@ export default function App() {
     [tabs, activeTabId],
   );
 
+  const visibleDesktopMainPane = useMemo(() => {
+    if (!isDesktop) return activeTab?.pane;
+    if (activeTab && activeTab.pane !== 'agent') return activeTab.pane;
+    return tabs.find((t) => t.pane !== 'agent')?.pane ?? activeTab?.pane;
+  }, [activeTab, isDesktop, tabs]);
+
   useEffect(() => {
     if (!workspaceId || sandboxStatus !== 'ready') return;
-    if (activeTab?.pane === 'codeEditor' || activeTab?.pane === 'git') {
+    if (visibleDesktopMainPane === 'codeEditor' || visibleDesktopMainPane === 'git') {
       triggerWorkspaceFileSync(false);
     }
-  }, [activeTab?.pane, workspaceId, sandboxStatus, triggerWorkspaceFileSync]);
+  }, [visibleDesktopMainPane, workspaceId, sandboxStatus, triggerWorkspaceFileSync]);
 
   useEffect(() => {
     if (
       viewMode !== 'ide' ||
       !workspaceId ||
       sandboxStatus !== 'ready' ||
-      (!isRunning && !isRunningScript && activeTab?.pane !== 'preview' && !pipActive)
+      (!isRunning && !isRunningScript && visibleDesktopMainPane !== 'preview' && !pipActive)
     ) {
       return;
     }
@@ -3275,25 +3576,21 @@ export default function App() {
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [activeTab?.pane, isRunning, isRunningScript, pipActive, sandboxStatus, scanWorkspacePorts, viewMode, workspaceId]);
+  }, [visibleDesktopMainPane, isRunning, isRunningScript, pipActive, sandboxStatus, scanWorkspacePorts, viewMode, workspaceId]);
 
   const pythonFilesHash = useMemo(() => computePythonFilesHash(files), [files]);
 
   const pythonImportsInfo = useMemo(() => {
     if (!pythonFilesHash) {
-      cachedPythonScanRef.current = {
+      return {
         contentHash: '',
-        packages: [],
-        directories: [],
+        packages: [] as string[],
+        directories: [] as string[],
         signature: '',
       };
-      return cachedPythonScanRef.current;
-    }
-    if (cachedPythonScanRef.current.contentHash === pythonFilesHash) {
-      return cachedPythonScanRef.current;
     }
     const pyFiles: Record<string, WorkspaceFile> = {};
-    for (const [name, file] of Object.entries(filesRef.current)) {
+    for (const [name, file] of Object.entries(files)) {
       if (name.endsWith('.py')) {
         pyFiles[name] = file;
       }
@@ -3305,14 +3602,17 @@ export default function App() {
       sortedPkgs.length > 0 || sortedDirs.length > 0
         ? `${sortedPkgs.join(',')}||${sortedDirs.join(',')}`
         : '';
-    cachedPythonScanRef.current = {
+    return {
       contentHash: pythonFilesHash,
       packages: sortedPkgs,
       directories: sortedDirs,
       signature,
     };
-    return cachedPythonScanRef.current;
-  }, [pythonFilesHash]);
+  }, [files, pythonFilesHash]);
+
+  useEffect(() => {
+    cachedPythonScanRef.current = pythonImportsInfo;
+  }, [pythonImportsInfo]);
 
   const runBackgroundPythonAutoInstall = useCallback(
     async (wsId: string, forceRetry = false): Promise<void> => {
@@ -3524,13 +3824,18 @@ export default function App() {
     runBackgroundPythonAutoInstall,
   ]);
 
-  const fallbackChatRef = useRef<ChatSession | null>(null);
-  if (!fallbackChatRef.current) {
-    fallbackChatRef.current = createInitialChat();
-  }
+  useEffect(() => {
+    if (chats.length === 0) {
+      const initial = createInitialChat();
+      setChats([initial]);
+      setActiveChatId(initial.id);
+    } else if (!chats.some((c) => c.id === activeChatId)) {
+      setActiveChatId(chats[0]!.id);
+    }
+  }, [activeChatId, chats]);
 
   const activeChat = useMemo(
-    () => chats.find((c) => c.id === activeChatId) ?? chats[0] ?? fallbackChatRef.current!,
+    () => chats.find((c) => c.id === activeChatId) ?? chats[0] ?? null,
     [chats, activeChatId],
   );
 
@@ -3548,25 +3853,38 @@ export default function App() {
     return /mac|iphone|ipad|ipod/i.test(platform) ? '⌘K' : 'Ctrl K';
   }, []);
 
-  const openPane = useCallback((pane: PaneType, fileName?: string) => {
-    if (pane === 'codeEditor') {
-      if (!fileName || !hasOwnFile(filesRef.current, fileName)) {
+  const openPane = useCallback(
+    (pane: PaneType, fileName?: string, allowPendingFile = false) => {
+      if (pane === 'codeEditor') {
+        if (!fileName || (!allowPendingFile && !hasOwnFile(filesRef.current, fileName))) {
+          return;
+        }
+      }
+      const id = pane === 'codeEditor' && fileName ? `tab-file-${fileName}` : `tab-${pane}`;
+      const title = pane === 'codeEditor' && fileName ? fileName : PANE_TITLES[pane];
+      if (pane === 'codeEditor' && fileName) {
+        activeFileNameRef.current = fileName;
+        setActiveFileName(fileName);
+      }
+      const prevTabs = tabsRef.current;
+      const nextTabs = prevTabs.some((t) => t.id === id)
+        ? prevTabs
+        : [...prevTabs, { id, pane, title, fileName, timestamp: Date.now() }];
+      if (nextTabs !== prevTabs) {
+        tabsRef.current = nextTabs;
+        setTabs(nextTabs);
+      }
+      if (pane === 'agent' && isDesktopRef.current && nextTabs.some((t) => t.pane !== 'agent')) {
         return;
       }
-    }
-    const id = pane === 'codeEditor' && fileName ? `tab-file-${fileName}` : `tab-${pane}`;
-    const title = pane === 'codeEditor' && fileName ? fileName : PANE_TITLES[pane];
-    if (pane === 'codeEditor' && fileName) {
-      setActiveFileName(fileName);
-    }
-    setTabs((prev) => {
-      if (prev.some((t) => t.id === id)) return prev;
-      return [...prev, { id, pane, title, fileName, timestamp: Date.now() }];
-    });
-    setActiveTabId(id);
-  }, []);
+      activeTabIdRef.current = id;
+      setActiveTabId(id);
+    },
+    [],
+  );
 
   const pendingUrlShortcutRef = useRef<{
+    targetAppId: string;
     shortcutAction: string;
     openTarget: string;
     script: string;
@@ -3583,14 +3901,21 @@ export default function App() {
     if (!shortcutAction && openTarget !== 'shortcuts' && openTarget !== 'workflows') {
       return;
     }
+    const requestedWorkspaceId = (params.get('workspaceId') ?? '').trim();
+    const matchedApp = requestedWorkspaceId
+      ? appsRef.current.find(
+          (a) => a.cloudWorkspaceId === requestedWorkspaceId || a.id === requestedWorkspaceId,
+        ) ?? null
+      : null;
+    const targetAppId = matchedApp ? matchedApp.id : activeAppIdRef.current;
     const script = (params.get('script') ?? '').trim();
     const code = params.get('code') ?? '';
     const argsRaw = params.get('args');
     let parsedArgs: string[] = [];
     if (argsRaw) {
       try {
-        const j = JSON.parse(argsRaw);
-        if (Array.isArray(j)) parsedArgs = j.map((x) => String(x));
+        const j: unknown = JSON.parse(argsRaw);
+        if (Array.isArray(j)) parsedArgs = j.map((x: unknown) => String(x));
         else parsedArgs = [argsRaw];
       } catch {
         parsedArgs = argsRaw
@@ -3601,6 +3926,7 @@ export default function App() {
     }
     const background = params.get('background') === '1' || params.get('background') === 'true';
     pendingUrlShortcutRef.current = {
+      targetAppId,
       shortcutAction,
       openTarget,
       script,
@@ -3608,7 +3934,11 @@ export default function App() {
       args: parsedArgs,
       background,
     };
-    setViewMode('ide');
+    if (matchedApp && matchedApp.id !== activeAppIdRef.current) {
+      switchWorkspaceAppStateRef.current?.(matchedApp.id, true);
+    } else {
+      setViewMode('ide');
+    }
     openPane('workflows');
     const cleanedUrl = `${window.location.pathname}${window.location.hash}`;
     window.history.replaceState(null, '', cleanedUrl || '/');
@@ -3617,18 +3947,27 @@ export default function App() {
   useEffect(() => {
     const pending = pendingUrlShortcutRef.current;
     if (!pending || urlShortcutTriggeredRef.current) return;
+    if (activeAppId !== pending.targetAppId) return;
     if (!workspaceId || sandboxStatus !== 'ready') return;
+    const originAppId = pending.targetAppId;
+    const originWsId = workspaceId;
     urlShortcutTriggeredRef.current = true;
     pendingUrlShortcutRef.current = null;
     if (pending.shortcutAction === 'run' && (pending.script || pending.code)) {
-      void runWorkspaceShortcutRemote(workspaceId, {
+      void runWorkspaceShortcutRemote(originWsId, {
         script: pending.script || undefined,
         code: pending.code || undefined,
         args: pending.args,
         background: pending.background,
       })
         .then((job) => {
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current ||
+            activeAppIdRef.current !== originAppId ||
+            workspaceIdRef.current !== originWsId
+          ) {
+            return;
+          }
           setShortcutRefreshNonce((n) => n + 1);
           const outText = (job.output || job.stdout || job.stderr || '').trim();
           setShellLines((prev) =>
@@ -3640,61 +3979,27 @@ export default function App() {
           );
         })
         .catch((err) => {
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current ||
+            activeAppIdRef.current !== originAppId ||
+            workspaceIdRef.current !== originWsId
+          ) {
+            return;
+          }
           setWorkspaceError(
             err instanceof Error ? err.message : 'Shortcuts szkript indítása sikertelen.',
           );
         });
     }
-  }, [sandboxStatus, workspaceId]);
+  }, [activeAppId, sandboxStatus, workspaceId]);
 
   const openFile = useCallback(
-    (fileName: string) => {
-      if (!hasOwnFile(filesRef.current, fileName)) return;
-      openPane('codeEditor', fileName);
+    (fileName: string, allowPendingFile = false) => {
+      if (!allowPendingFile && !hasOwnFile(filesRef.current, fileName)) return;
+      openPane('codeEditor', fileName, allowPendingFile);
       setShowFileDrawer(false);
     },
     [openPane],
-  );
-
-  const closeTabsBatch = useCallback(
-    (tabIds: string[], allowCloseLast = false) => {
-      if (tabIds.length === 0) return;
-      const toRemove = new Set(tabIds);
-      setTabs((prev) => {
-        const remaining = prev.filter((t) => !toRemove.has(t.id));
-        if (remaining.length === 0 && !allowCloseLast) {
-          return prev;
-        }
-        const finalTabs =
-          remaining.length > 0
-            ? remaining
-            : [{ id: 'tab-agent', pane: 'agent' as const, title: 'Ügynök', timestamp: Date.now() }];
-
-        setActiveTabId((curActiveId) => {
-          if (!toRemove.has(curActiveId) && finalTabs.some((t) => t.id === curActiveId)) {
-            return curActiveId;
-          }
-          const removedIdx = prev.findIndex((t) => t.id === curActiveId);
-          const nextIdx = removedIdx === -1 ? 0 : Math.min(removedIdx, finalTabs.length - 1);
-          const nextTab = finalTabs[nextIdx] ?? finalTabs[0];
-          if (nextTab?.fileName && hasOwnFile(filesRef.current, nextTab.fileName)) {
-            setActiveFileName(nextTab.fileName);
-          }
-          return nextTab?.id ?? '';
-        });
-
-        return finalTabs;
-      });
-    },
-    [],
-  );
-
-  const closeTab = useCallback(
-    (tabId: string, allowCloseLast = false) => {
-      closeTabsBatch([tabId], allowCloseLast);
-    },
-    [closeTabsBatch],
   );
 
   const openShellTab = useCallback(
@@ -3894,11 +4199,16 @@ export default function App() {
           session.retries = 0;
           appendRunOutput(session, msg.type, msg.data);
 
-          session.urlScanBuffer = (session.urlScanBuffer + msg.data).slice(-512);
-          const detectedPorts = extractPortMatchesFromText(session.urlScanBuffer);
-          if (detectedPorts.length > 0) {
+          const combinedUrlText = session.urlScanBuffer + msg.data;
+          session.urlScanBuffer = combinedUrlText.slice(-96);
+          const detectedMatches = extractPortMatchesFromText(combinedUrlText);
+          const newPorts = detectedMatches.filter((p) => !session.detectedPorts.has(p));
+          if (newPorts.length > 0) {
+            for (const p of newPorts) {
+              session.detectedPorts.add(p);
+            }
             if (settingsRef.current.forwardPorts === 'automatic') {
-              setPreviewPort(detectedPorts[0]!);
+              setPreviewPort(newPorts[0]!);
             }
             void scanWorkspacePorts(wsId);
           }
@@ -4004,9 +4314,12 @@ export default function App() {
     ],
   );
 
-  const handleRunShellCommand = useCallback(
-    (rawCmd: string) => {
-      const res = executeShellCommand(rawCmd, { files: filesRef.current, secrets: secretsRef.current });
+  const applyLocalShellExecution = useCallback(
+    (
+      rawCmd: string,
+      res: ReturnType<typeof executeShellCommand>,
+      appendEmptyOutput = true,
+    ) => {
       if (res.clear) {
         setShellLines(['Munkaterület terminál törölve.']);
         return;
@@ -4133,10 +4446,11 @@ export default function App() {
             delete editorViewStateRef.current.scrollByFile[delName];
           }
           if (tabsToClose.length > 0) {
-            closeTabsBatch(tabsToClose, true);
-          }
-          if (deletedSet.has(activeFileNameRef.current)) {
-            setActiveFileName(Object.keys(nextFiles)[0] ?? '');
+            closeTabsBatch(tabsToClose, true, nextFiles);
+          } else if (deletedSet.has(activeFileNameRef.current)) {
+            const nextActive = Object.keys(nextFiles)[0] ?? '';
+            activeFileNameRef.current = nextActive;
+            setActiveFileName(nextActive);
           }
         }
       }
@@ -4147,11 +4461,21 @@ export default function App() {
         setPreviewRevision((r) => r + 1);
       }
 
-      setShellLines((prev) =>
-        [...prev, `$ ${rawCmd}`, ...res.output].slice(-MAX_SHELL_LINES),
-      );
+      if (appendEmptyOutput || res.output.length > 0) {
+        setShellLines((prev) =>
+          [...prev, `$ ${rawCmd}`, ...res.output].slice(-MAX_SHELL_LINES),
+        );
+      }
     },
     [bumpFileGeneration, cancelPendingWriteForFile, closeTabsBatch, enqueueFileOperation],
+  );
+
+  const handleRunShellCommand = useCallback(
+    (rawCmd: string) => {
+      const res = executeShellCommand(rawCmd, { files: filesRef.current, secrets: secretsRef.current });
+      applyLocalShellExecution(rawCmd, res, true);
+    },
+    [applyLocalShellExecution],
   );
 
   const handleStartRun = useCallback(async (): Promise<void> => {
@@ -4239,7 +4563,8 @@ export default function App() {
           existing.workspaceId === activeWsId &&
           !existing.exited &&
           !existing.stopping &&
-          existing.opened
+          existing.opened &&
+          existing.command === runCommand
         ) {
           if (
             !existing.socket ||
@@ -4259,7 +4584,22 @@ export default function App() {
           }
           return;
         }
+        const prevWsId = existing.workspaceId;
+        const prevCmd = existing.command;
+        const prevSocket = existing.socket;
+        if (prevSocket && prevSocket.readyState === WebSocket.OPEN) {
+          try {
+            prevSocket.send(JSON.stringify({ type: 'cancel' }));
+          } catch {
+          }
+        }
         stopRunSessionLocally(existing, true);
+        if (prevWsId && prevCmd && existing.opened && !existing.exited) {
+          await runWorkspaceCommandRemote(prevWsId, buildSafeRemoteStopCommand(prevWsId, prevCmd)).catch(
+            () => undefined,
+          );
+          if (activeAppIdRef.current !== originAppId || workspaceIdRef.current !== activeWsId) return;
+        }
       }
 
       const newSession: RunSessionState = {
@@ -4281,6 +4621,7 @@ export default function App() {
         commandSent: false,
         lastServerActivityAt: Date.now(),
         activePidToken: generateUniqueId('run'),
+        detectedPorts: new Set<number>(),
       };
       runSessionRef.current = newSession;
       setIsRunningScript(true);
@@ -4341,8 +4682,8 @@ export default function App() {
 
     let stopFailed = false;
     const activeWsId = session.workspaceId;
-    if (activeWsId && session.command) {
-      const stopCmd = `pgrep -f -- ${escapePosixSingleQuote(session.command)} >/dev/null 2>&1 && pkill -TERM -f -- ${escapePosixSingleQuote(session.command)} || true`;
+    if (activeWsId && session.command && !session.exited) {
+      const stopCmd = buildSafeRemoteStopCommand(activeWsId, session.command);
       try {
         const res = await runWorkspaceCommandRemote(activeWsId, stopCmd);
         if (res.exit_code !== 0) {
@@ -4371,12 +4712,12 @@ export default function App() {
   }, [stopRunSessionLocally]);
 
   const handleToggleRun = useCallback((): void => {
-    if (isRunningScript || (!workspaceId && isRunning)) {
+    if (isRunningScript || isRunning) {
       void handleStopRun();
     } else {
       void handleStartRun();
     }
-  }, [handleStartRun, handleStopRun, isRunning, isRunningScript, workspaceId]);
+  }, [handleStartRun, handleStopRun, isRunning, isRunningScript]);
 
   useEffect(() => {
     if (!isRunningScript) return;
@@ -4487,6 +4828,7 @@ export default function App() {
         return validation;
       }
       const cleaned = validation.fileName;
+      const originAppId = activeAppIdRef.current;
       const newFile: WorkspaceFile = {
         name: cleaned,
         content: '',
@@ -4494,9 +4836,12 @@ export default function App() {
         category: getFileCategory(cleaned),
         modifiedAt: Date.now(),
       };
+      const nextFilesSnapshot = { ...filesRef.current, [cleaned]: newFile };
+      filesRef.current = nextFilesSnapshot;
       setFiles((prev) => ({ ...prev, [cleaned]: newFile }));
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
+        cancelPendingWriteForFile(activeWsId, cleaned);
         const gen = bumpFileGeneration(activeWsId, cleaned);
         void enqueueFileOperation(activeWsId, cleaned, async () => {
           const queueKey = `${activeWsId}::${cleaned}`;
@@ -4504,13 +4849,21 @@ export default function App() {
           try {
             await writeRemoteFile(activeWsId, toRemoteWorkspacePath(cleaned), '');
           } catch (err) {
-            if (mountedRef.current && workspaceIdRef.current === activeWsId) {
+            if (
+              mountedRef.current &&
+              activeAppIdRef.current === originAppId &&
+              workspaceIdRef.current === activeWsId &&
+              (fileWriteGenRef.current.get(queueKey) ?? 0) === gen
+            ) {
+              const rolledBack = { ...filesRef.current };
+              delete rolledBack[cleaned];
               setFiles((prev) => {
                 if (!hasOwnFile(prev, cleaned)) return prev;
                 const copy = { ...prev };
                 delete copy[cleaned];
                 return copy;
               });
+              closeTabsBatch([`tab-file-${cleaned}`], true, rolledBack);
               setWorkspaceError(
                 err instanceof Error
                   ? err.message
@@ -4520,15 +4873,16 @@ export default function App() {
           }
         });
       }
-      openPane('codeEditor', cleaned);
+      openPane('codeEditor', cleaned, true);
       setShowFileDrawer(false);
       return { ok: true };
     },
-    [bumpFileGeneration, enqueueFileOperation, openPane],
+    [bumpFileGeneration, cancelPendingWriteForFile, closeTabsBatch, enqueueFileOperation, openPane],
   );
 
   const handleDuplicateFile = useCallback(
     (fileName: string) => {
+      const originAppId = activeAppIdRef.current;
       const src = getOwnFile(filesRef.current, fileName);
       if (!src) return;
       const { dir, base } = getBasenameAndDir(fileName);
@@ -4551,6 +4905,10 @@ export default function App() {
           } catch {
           }
         }
+        if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
+        for (const k of Object.keys(filesRef.current)) {
+          existingNames.add(k);
+        }
         let copyName = makeCandidate('.copy');
         let n = 2;
         while (existingNames.has(copyName)) {
@@ -4564,12 +4922,20 @@ export default function App() {
           modifiedAt: Date.now(),
         };
         if (activeWsId) {
+          cancelPendingWriteForFile(activeWsId, copyName);
+          const gen = bumpFileGeneration(activeWsId, copyName);
           try {
-            await enqueueFileOperation(activeWsId, copyName, () =>
-              writeRemoteFile(activeWsId, toRemoteWorkspacePath(copyName), src.content),
-            );
+            await enqueueFileOperation(activeWsId, copyName, async () => {
+              const queueKey = `${activeWsId}::${copyName}`;
+              if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+              await writeRemoteFile(activeWsId, toRemoteWorkspacePath(copyName), src.content);
+            });
           } catch (err) {
-            if (mountedRef.current && workspaceIdRef.current === activeWsId) {
+            if (
+              mountedRef.current &&
+              activeAppIdRef.current === originAppId &&
+              workspaceIdRef.current === activeWsId
+            ) {
               setWorkspaceError(
                 err instanceof Error
                   ? err.message
@@ -4579,13 +4945,13 @@ export default function App() {
             return;
           }
         }
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
         setFiles((prev) => ({ ...prev, [copyName]: newFile }));
-        openPane('codeEditor', copyName);
+        openPane('codeEditor', copyName, true);
       };
       void createWithList();
     },
-    [enqueueFileOperation, openPane],
+    [bumpFileGeneration, cancelPendingWriteForFile, enqueueFileOperation, openPane],
   );
 
   const handleDeleteFile = useCallback(
@@ -4626,6 +4992,9 @@ export default function App() {
 
         delete editorViewStateRef.current.cursorByFile[fileName];
         delete editorViewStateRef.current.scrollByFile[fileName];
+        const nextFiles = { ...filesRef.current };
+        delete nextFiles[fileName];
+        filesRef.current = nextFiles;
         setFiles((prev) => {
           if (!hasOwnFile(prev, fileName)) return prev;
           const next = { ...prev };
@@ -4637,19 +5006,11 @@ export default function App() {
           .filter((t) => t.pane === 'codeEditor' && t.fileName === fileName)
           .map((t) => t.id);
         if (matchingTabIds.length > 0) {
-          closeTabsBatch(matchingTabIds, true);
-        }
-
-        if (activeFileNameRef.current === fileName) {
-          const remainingTabs = tabsRef.current.filter((t) => !matchingTabIds.includes(t.id));
-          const activeRemaining = remainingTabs.find((t) => t.id === activeTabIdRef.current) ?? remainingTabs[0];
-          const tabFile = activeRemaining?.fileName;
-          if (tabFile && tabFile !== fileName && hasOwnFile(filesRef.current, tabFile)) {
-            setActiveFileName(tabFile);
-          } else {
-            const fallback = Object.keys(filesRef.current).find((k) => k !== fileName) ?? '';
-            setActiveFileName(fallback);
-          }
+          closeTabsBatch(matchingTabIds, true, nextFiles);
+        } else if (activeFileNameRef.current === fileName) {
+          const nextActive = resolveInitialActiveFile(nextFiles, tabsRef.current, activeTabIdRef.current);
+          activeFileNameRef.current = nextActive;
+          setActiveFileName(nextActive);
         }
       };
 
@@ -4873,11 +5234,7 @@ export default function App() {
         files: filesRef.current,
         secrets: secretsRef.current,
       });
-      if (res.output.length > 0) {
-        setShellLines((prev) =>
-          [...prev, `$ ${target.command}`, ...res.output].slice(-MAX_SHELL_LINES),
-        );
-      }
+      applyLocalShellExecution(target.command, res, false);
       const outputText = (res.output.join('\n') || 'Kész.').slice(-MAX_WORKFLOW_OUTPUT_CHARS);
 
       setWorkflows((prev) =>
@@ -4894,6 +5251,7 @@ export default function App() {
       );
     },
     [
+      applyLocalShellExecution,
       flushPendingRemoteWrites,
       handleStorageError,
       scanWorkspacePorts,
@@ -4947,7 +5305,26 @@ export default function App() {
       const priorHistory = activeChat.messages
         .filter((m) => m && m.role !== 'error')
         .slice(-10)
-        .map((m) => ({ role: m.role, text: m.text }));
+        .map((m) => {
+          const summaryParts: string[] = [];
+          if (m.fileEdits && m.fileEdits.length > 0) {
+            const editDesc = m.fileEdits
+              .map((fe) => `${fe.fileName} (${fe.applied ? 'alkalmazva' : 'alkalmazatlan'})`)
+              .join(', ');
+            summaryParts.push(`[Fájlmódosítások: ${editDesc}]`);
+          }
+          if (m.actions && m.actions.length > 0) {
+            const actionDesc = m.actions
+              .map((act) => `${act.label}: ${act.status ?? 'pending'}`)
+              .join(', ');
+            summaryParts.push(`[Műveletek: ${actionDesc}]`);
+          }
+          const combinedText =
+            summaryParts.length > 0
+              ? `${m.text}\n${summaryParts.join('\n')}`.trim()
+              : m.text;
+          return { role: m.role, text: combinedText };
+        });
 
       const originFilesSnapshot = { ...filesRef.current };
       const originActiveFile = activeFileNameRef.current;
@@ -5095,10 +5472,19 @@ export default function App() {
         }
 
         const parsed = parseAgentFileEdits(responseText);
-        for (const edit of parsed.edits) {
+        const assistantMsgId = generateUniqueId('msg');
+        const enrichedEdits: AgentFileEdit[] = parsed.edits.map((edit, editIdx) => {
           const baseFile = getOwnFile(originFilesSnapshot, edit.fileName);
-          fileEditBaseMapRef.current.set(`${originAppId}::${edit.fileName}`, baseFile ? baseFile.content : null);
-        }
+          const capturedBase = baseFile ? baseFile.content : null;
+          fileEditBaseMapRef.current.set(
+            `${originAppId}::${assistantMsgId}::${editIdx}::${edit.fileName}`,
+            capturedBase,
+          );
+          return {
+            ...edit,
+            baseContent: capturedBase,
+          };
+        });
 
         const toolStepsText =
           validToolActions.length > 0
@@ -5108,7 +5494,7 @@ export default function App() {
             : '';
 
         const assistantMsg: AgentMessage = {
-          id: generateUniqueId('msg'),
+          id: assistantMsgId,
           role: 'assistant',
           text:
             (parsed.cleanText ||
@@ -5118,10 +5504,13 @@ export default function App() {
                   ? 'A munkaterület módosításai elkészültek.'
                   : 'Javasolt munkaterület-módosítások:')) + toolStepsText,
           timestamp: Date.now(),
-          fileEdits: parsed.edits.length > 0 ? parsed.edits : undefined,
+          fileEdits: enrichedEdits.length > 0 ? enrichedEdits : undefined,
           actions: parsed.actions.length > 0 ? parsed.actions : undefined,
         };
 
+        if (!appsRef.current.some((a) => a.id === originAppId)) {
+          return true;
+        }
         const stillSameApp = activeAppIdRef.current === originAppId;
         if (stillSameApp && mountedRef.current) {
           setChats((prev) =>
@@ -5159,6 +5548,9 @@ export default function App() {
         }
         return true;
       } catch (err) {
+        if (!appsRef.current.some((a) => a.id === originAppId)) {
+          return false;
+        }
         const reason = controller.signal.reason;
         const message =
           reason === 'timeout'
@@ -5227,20 +5619,25 @@ export default function App() {
     (messageId: string, edit: AgentFileEdit, editIndex: number) => {
       if (edit.applied) return;
       const originAppId = activeAppIdRef.current;
+      const lockKey = `${originAppId}::${messageId}::${editIndex}`;
+      if (applyingEditKeysRef.current.has(lockKey)) return;
       const activeWsId = workspaceIdRef.current;
       const existingFile = getOwnFile(filesRef.current, edit.fileName);
       const currentContent = existingFile ? existingFile.content : null;
-      const baseKey = `${originAppId}::${edit.fileName}`;
-      if (fileEditBaseMapRef.current.has(baseKey)) {
-        const expectedBase = fileEditBaseMapRef.current.get(baseKey);
-        if (expectedBase !== undefined && expectedBase !== currentContent) {
-          setWorkspaceError(
-            `A(z) ${edit.fileName} fájl módosult a javaslat óta. Kérj új javaslatot az ügynöktől a felülírás elkerüléséhez.`,
-          );
-          return;
-        }
+      const baseKey = `${originAppId}::${messageId}::${editIndex}::${edit.fileName}`;
+      const hasStoredBase = edit.baseContent !== undefined || fileEditBaseMapRef.current.has(baseKey);
+      const expectedBase =
+        edit.baseContent !== undefined
+          ? edit.baseContent
+          : fileEditBaseMapRef.current.get(baseKey);
+      if (hasStoredBase && expectedBase !== currentContent) {
+        setWorkspaceError(
+          `A(z) ${edit.fileName} fájl módosult a javaslat óta. Kérj új javaslatot az ügynöktől a felülírás elkerüléséhez.`,
+        );
+        return;
       }
 
+      applyingEditKeysRef.current.add(lockKey);
       const previousContent: string | null = existingFile ? existingFile.content : null;
       const updatedFile: WorkspaceFile = {
         name: edit.fileName,
@@ -5251,48 +5648,40 @@ export default function App() {
       };
 
       const commit = async () => {
-        if (activeWsId) {
-          cancelPendingWriteForFile(activeWsId, edit.fileName);
-          bumpFileGeneration(activeWsId, edit.fileName);
-          try {
-            await enqueueFileOperation(activeWsId, edit.fileName, () =>
-              writeRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName), edit.content),
-            );
-          } catch (err) {
-            if (mountedRef.current && workspaceIdRef.current === activeWsId) {
-              setWorkspaceError(
-                err instanceof Error
-                  ? err.message
-                  : `Nem sikerült alkalmazni a módosítást: ${edit.fileName}`,
-              );
+        try {
+          if (activeWsId) {
+            cancelPendingWriteForFile(activeWsId, edit.fileName);
+            const gen = bumpFileGeneration(activeWsId, edit.fileName);
+            try {
+              await enqueueFileOperation(activeWsId, edit.fileName, async () => {
+                const queueKey = `${activeWsId}::${edit.fileName}`;
+                if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+                await writeRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName), edit.content);
+              });
+            } catch (err) {
+              if (mountedRef.current && workspaceIdRef.current === activeWsId) {
+                setWorkspaceError(
+                  err instanceof Error
+                    ? err.message
+                    : `Nem sikerült alkalmazni a módosítást: ${edit.fileName}`,
+                );
+              }
+              return;
             }
-            return;
           }
-        }
 
-        if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
+          if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
 
-        fileEditBaseMapRef.current.set(baseKey, edit.content);
-        const nextFiles = { ...filesRef.current, [edit.fileName]: updatedFile };
-        setFiles(nextFiles);
-        setChats((prev) =>
-          applyEditedFileToMap(prev, messageId, editIndex, (fe) =>
-            normalizeAgentEditForState({
+          setFiles((prev) => ({ ...prev, [edit.fileName]: updatedFile }));
+          setChats((prev) =>
+            applyEditedFileToMap(prev, messageId, editIndex, (fe) => ({
               ...fe,
               applied: true,
-              previousContent: previousContent as string | undefined,
-            }),
-          ),
-        );
-
-        if (settingsRef.current.autoPreview && isRunningRef.current && isPreviewAssetFile(edit.fileName)) {
-          lastPreviewSignatureRef.current = Object.keys(nextFiles)
-            .filter((name) => isPreviewAssetFile(name))
-            .sort()
-            .map((name) => `${name}:${hashText(nextFiles[name]?.content ?? '')}`)
-            .join('|');
-          setCommittedPreviewFiles(nextFiles);
-          setPreviewRevision((r) => r + 1);
+              previousContent,
+            })),
+          );
+        } finally {
+          applyingEditKeysRef.current.delete(lockKey);
         }
       };
 
@@ -5303,9 +5692,10 @@ export default function App() {
 
   const handleUndoAgentEdit = useCallback(
     (messageId: string, edit: AgentFileEdit, editIndex: number) => {
-      const typedEdit = edit as StoredEditWithNull;
-      if (typedEdit.previousContent === undefined) return;
+      if (edit.previousContent === undefined) return;
       const originAppId = activeAppIdRef.current;
+      const lockKey = `${originAppId}::${messageId}::${editIndex}`;
+      if (applyingEditKeysRef.current.has(lockKey)) return;
       const activeWsId = workspaceIdRef.current;
       const existing = getOwnFile(filesRef.current, edit.fileName);
       if (existing && existing.content !== edit.content) {
@@ -5315,80 +5705,94 @@ export default function App() {
         return;
       }
 
-      const shouldDelete = typedEdit.previousContent === null;
-      const restoredContent = typedEdit.previousContent ?? '';
+      applyingEditKeysRef.current.add(lockKey);
+      const shouldDelete = edit.previousContent === null;
+      const restoredContent = edit.previousContent ?? '';
 
       const commitUndo = async () => {
-        if (activeWsId) {
-          cancelPendingWriteForFile(activeWsId, edit.fileName);
-          bumpFileGeneration(activeWsId, edit.fileName);
-          try {
-            if (shouldDelete) {
-              await enqueueFileOperation(activeWsId, edit.fileName, () =>
-                deleteRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName)),
-              );
-            } else {
-              await enqueueFileOperation(activeWsId, edit.fileName, () =>
-                writeRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName), restoredContent),
-              );
+        try {
+          if (activeWsId) {
+            cancelPendingWriteForFile(activeWsId, edit.fileName);
+            const gen = bumpFileGeneration(activeWsId, edit.fileName);
+            try {
+              if (shouldDelete) {
+                await enqueueFileOperation(activeWsId, edit.fileName, async () => {
+                  const queueKey = `${activeWsId}::${edit.fileName}`;
+                  if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+                  await deleteRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName));
+                });
+              } else {
+                await enqueueFileOperation(activeWsId, edit.fileName, async () => {
+                  const queueKey = `${activeWsId}::${edit.fileName}`;
+                  if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+                  await writeRemoteFile(activeWsId, toRemoteWorkspacePath(edit.fileName), restoredContent);
+                });
+              }
+            } catch (err) {
+              if (mountedRef.current && workspaceIdRef.current === activeWsId) {
+                setWorkspaceError(
+                  err instanceof Error
+                    ? err.message
+                    : `Nem sikerült visszavonni a módosítást: ${edit.fileName}`,
+                );
+              }
+              return;
             }
-          } catch (err) {
-            if (mountedRef.current && workspaceIdRef.current === activeWsId) {
-              setWorkspaceError(
-                err instanceof Error
-                  ? err.message
-                  : `Nem sikerült visszavonni a módosítást: ${edit.fileName}`,
-              );
-            }
-            return;
           }
-        }
 
-        if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
+          if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
 
-        let nextFiles: Record<string, WorkspaceFile>;
-        if (shouldDelete) {
-          nextFiles = { ...filesRef.current };
-          delete nextFiles[edit.fileName];
-          delete editorViewStateRef.current.cursorByFile[edit.fileName];
-          delete editorViewStateRef.current.scrollByFile[edit.fileName];
-          setFiles(nextFiles);
-          const matchingTabs = tabsRef.current
-            .filter((t) => t.pane === 'codeEditor' && t.fileName === edit.fileName)
-            .map((t) => t.id);
-          if (matchingTabs.length > 0) closeTabsBatch(matchingTabs, true);
-        } else {
-          const restoredFile: WorkspaceFile = {
-            name: edit.fileName,
-            content: restoredContent,
-            language: existing?.language ?? getLanguageForFile(edit.fileName),
-            category: existing?.category ?? getFileCategory(edit.fileName),
-            modifiedAt: Date.now(),
-          };
-          nextFiles = { ...filesRef.current, [edit.fileName]: restoredFile };
-          setFiles(nextFiles);
-        }
+          if (shouldDelete) {
+            delete editorViewStateRef.current.cursorByFile[edit.fileName];
+            delete editorViewStateRef.current.scrollByFile[edit.fileName];
+            const snapshotWithoutFile = { ...filesRef.current };
+            delete snapshotWithoutFile[edit.fileName];
+            setFiles((prev) => {
+              if (!hasOwnFile(prev, edit.fileName)) return prev;
+              const copy = { ...prev };
+              delete copy[edit.fileName];
+              return copy;
+            });
+            const matchingTabs = tabsRef.current
+              .filter((t) => t.pane === 'codeEditor' && t.fileName === edit.fileName)
+              .map((t) => t.id);
+            if (matchingTabs.length > 0) {
+              closeTabsBatch(matchingTabs, true, snapshotWithoutFile);
+            } else if (activeFileNameRef.current === edit.fileName) {
+              const fallbackFile = resolveInitialActiveFile(
+                snapshotWithoutFile,
+                tabsRef.current,
+                activeTabIdRef.current,
+              );
+              activeFileNameRef.current = fallbackFile;
+              setActiveFileName(fallbackFile);
+            }
+          } else {
+            const restoredFile: WorkspaceFile = {
+              name: edit.fileName,
+              content: restoredContent,
+              language: existing?.language ?? getLanguageForFile(edit.fileName),
+              category: existing?.category ?? getFileCategory(edit.fileName),
+              modifiedAt: Date.now(),
+            };
+            setFiles((prev) => ({ ...prev, [edit.fileName]: restoredFile }));
+          }
 
-        fileEditBaseMapRef.current.set(
-          `${originAppId}::${edit.fileName}`,
-          shouldDelete ? null : restoredContent,
-        );
-        setChats((prev) =>
-          applyEditedFileToMap(prev, messageId, editIndex, (fe) => ({
-            ...fe,
-            applied: false,
-            previousContent: undefined,
-          })),
-        );
-
-        if (settingsRef.current.autoPreview && isRunningRef.current && isPreviewAssetFile(edit.fileName)) {
-          lastPreviewSignatureRef.current = Object.keys(nextFiles)
-            .filter((name) => isPreviewAssetFile(name))
-            .sort()
-            .map((name) => `${name}:${hashText(nextFiles[name]?.content ?? '')}`)
-            .join('|');
-          setCommittedPreviewFiles(nextFiles);
-          setPreviewRevision((r) => r + 1);
+          if (edit.baseContent === undefined) {
+            fileEditBaseMapRef.current.set(
+              `${originAppId}::${messageId}::${editIndex}::${edit.fileName}`,
+              shouldDelete ? null : restoredContent,
+            );
+          }
+          setChats((prev) =>
+            applyEditedFileToMap(prev, messageId, editIndex, (fe) => ({
+              ...fe,
+              applied: false,
+              previousContent: undefined,
+            })),
+          );
+        } finally {
+          applyingEditKeysRef.current.delete(lockKey);
         }
       };
 
@@ -5560,6 +5964,7 @@ export default function App() {
     (targetId: string, openIntoIde: boolean, providedSnapshot?: AppSnapshotData) => {
       const currentId = activeAppIdRef.current;
       if (currentId !== targetId) {
+        clearDeviceOverlayQueue('Alkalmazásváltás miatt megszakítva.');
         const currentSnap = captureCurrentSnapshot();
         const savedOk = persistAppSnapshotSync(currentId, currentSnap);
         if (!savedOk) {
@@ -5591,19 +5996,32 @@ export default function App() {
           stopRunSessionLocally(prevRun, true);
         }
 
+        for (const timer of externalSyncTimersRef.current.values()) {
+          window.clearTimeout(timer);
+        }
+        externalSyncTimersRef.current.clear();
+        setExternalLinkedFiles({});
+
         const targetRecord = appsRef.current.find((a) => a.id === targetId) ?? null;
         const snap = providedSnapshot ?? loadAppSnapshot(targetId, targetRecord);
+        const nextChatId = snap.activeChatId || snap.chats[0]?.id || '';
         activeAppIdRef.current = targetId;
         setActiveAppId(targetId);
+        filesRef.current = snap.files;
         setFiles(snap.files);
         setCommittedPreviewFiles(snap.files);
+        secretsRef.current = snap.secrets;
         setSecrets(snap.secrets);
         setWorkflows(snap.workflows);
         setChats(snap.chats);
-        setActiveChatId(snap.activeChatId || snap.chats[0]?.id || '');
+        activeChatIdRef.current = nextChatId;
+        setActiveChatId(nextChatId);
         setDeployments(snap.deployments);
+        tabsRef.current = snap.tabs;
         setTabs(snap.tabs);
+        activeTabIdRef.current = snap.activeTabId;
         setActiveTabId(snap.activeTabId);
+        activeFileNameRef.current = snap.activeFileName;
         setActiveFileName(snap.activeFileName);
         setWorkspaceId(snap.cloudWorkspaceId);
         workspaceIdRef.current = snap.cloudWorkspaceId;
@@ -5614,6 +6032,7 @@ export default function App() {
         fileEditBaseMapRef.current.clear();
         remoteFileMetaRef.current.clear();
         lastRefreshedPreviewKeyRef.current = '';
+        lastPreviewSignatureRef.current = null;
         setPreviewPort(snap.previewPort);
         previewPortRef.current = snap.previewPort;
         setPreviewSourceMode(snap.previewSourceMode);
@@ -5670,6 +6089,7 @@ export default function App() {
     [
       buildPersistedEditorState,
       captureCurrentSnapshot,
+      clearDeviceOverlayQueue,
       enqueueEditorStateSave,
       flushPendingRemoteWrites,
       handleStorageError,
@@ -5678,7 +6098,12 @@ export default function App() {
     ],
   );
 
+  useLayoutEffect(() => {
+    switchWorkspaceAppStateRef.current = switchWorkspaceAppState;
+  });
+
   const handleGoHome = useCallback(() => {
+    clearDeviceOverlayQueue('Főoldalra lépés miatt megszakítva.');
     const currentId = activeAppIdRef.current;
     const savedOk = persistAppSnapshotSync(currentId, captureCurrentSnapshot());
     if (!savedOk) {
@@ -5699,6 +6124,7 @@ export default function App() {
   }, [
     buildPersistedEditorState,
     captureCurrentSnapshot,
+    clearDeviceOverlayQueue,
     enqueueEditorStateSave,
     flushPendingRemoteWrites,
     handleStorageError,
@@ -5804,6 +6230,47 @@ export default function App() {
       if (!victim) return;
       deletingAppIdsRef.current.add(appId);
 
+      const abortAndCleanupAppOperations = () => {
+        const prefix = `${appId}::`;
+        for (const [key, controller] of Object.entries(abortControllersRef.current)) {
+          if (key.startsWith(prefix)) {
+            controller.abort('cancelled');
+            delete abortControllersRef.current[key];
+          }
+        }
+        for (const key of Array.from(sendingKeysRef.current)) {
+          if (key.startsWith(prefix)) {
+            sendingKeysRef.current.delete(key);
+          }
+        }
+        for (const key of Array.from(runningWorkflowKeysRef.current)) {
+          if (key.startsWith(prefix)) {
+            runningWorkflowKeysRef.current.delete(key);
+          }
+        }
+        for (const key of Array.from(runningAgentActionKeysRef.current)) {
+          if (key.startsWith(prefix)) {
+            runningAgentActionKeysRef.current.delete(key);
+          }
+        }
+        for (const key of Array.from(fileEditBaseMapRef.current.keys())) {
+          if (key.startsWith(prefix)) {
+            fileEditBaseMapRef.current.delete(key);
+          }
+        }
+        setSendingChatIds((prev) => {
+          const hasMatching = Object.keys(prev).some((k) => k.startsWith(prefix));
+          if (!hasMatching) return prev;
+          const next = { ...prev };
+          for (const k of Object.keys(next)) {
+            if (k.startsWith(prefix)) {
+              delete next[k];
+            }
+          }
+          return next;
+        });
+      };
+
       const finalizeLocalDelete = () => {
         deletingAppIdsRef.current.delete(appId);
         if (!mountedRef.current) return;
@@ -5811,27 +6278,32 @@ export default function App() {
         if (latestApps.length <= 1) return;
         const remaining = latestApps.filter((a) => a.id !== appId);
         if (remaining.length === 0) return;
+        abortAndCleanupAppOperations();
+        cancelAndBlockAppStorage(appId);
+        appsRef.current = remaining;
+        setApps(remaining);
         if (appId === activeAppIdRef.current && remaining[0]) {
           switchWorkspaceAppState(remaining[0].id, false);
         }
-        appsRef.current = remaining;
-        setApps(remaining);
         const removed = removeAppStorageKeys(appId);
         if (!removed.ok) {
           handleStorageError('Az app törölve lett, de néhány tárhelykulcs nem távolítható el.');
         }
       };
 
+      abortAndCleanupAppOperations();
       if (victim.cloudWorkspaceId) {
         void terminateWorkspaceSession(victim.cloudWorkspaceId)
-          .then(finalizeLocalDelete)
+          .then(() => {
+            finalizeLocalDelete();
+          })
           .catch((err: unknown) => {
-            deletingAppIdsRef.current.delete(appId);
-            if (mountedRef.current) {
+            finalizeLocalDelete();
+            if (!normalizeRemoteErrorIsNotFound(err) && mountedRef.current) {
               setWorkspaceError(
                 err instanceof Error
-                  ? err.message
-                  : 'Nem sikerült törölni a távoli sandbox munkamenetet.',
+                  ? `Az app törölve lett helyben, de a távoli sandbox leállítása hibát jelzett: ${err.message}`
+                  : 'Az app törölve lett helyben, de a távoli sandbox leállítása nem volt megerősíthető.',
               );
             }
           });
@@ -5842,18 +6314,14 @@ export default function App() {
     [handleStorageError, switchWorkspaceAppState],
   );
 
+  const closeCommandPalette = useCallback(() => setShowCommandPalette(false), []);
+  const closeAppSwitcher = useCallback(() => setShowAppSwitcher(false), []);
+  const closeChatsDrawer = useCallback(() => setShowChatsDrawer(false), []);
+  const closeQuickActionDrawer = useCallback(() => setQuickActionDrawer(null), []);
+
   const toolNavItems = useMemo(
     () => buildToolNavItems(settings.agentPosition),
     [settings.agentPosition],
-  );
-
-  const fileIndexKey = useMemo(
-    () =>
-      Object.keys(files)
-        .sort()
-        .map((n) => `${n}:${files[n]?.language ?? ''}`)
-        .join('|'),
-    [files],
   );
 
   const paletteItems = useMemo<PaletteItem[]>(() => {
@@ -5872,18 +6340,18 @@ export default function App() {
       kind: 'pane',
       pane: item.pane,
     }));
-    const fileItems: PaletteItem[] = Object.keys(filesRef.current)
+    const fileItems: PaletteItem[] = Object.keys(files)
       .sort()
       .map((name) => ({
         id: `cmd-file-${name}`,
         label: name,
-        description: `${filesRef.current[name]?.language ?? 'Szöveg'} fájl`,
+        description: `${files[name]?.language ?? 'Szöveg'} fájl`,
         kind: 'file',
         pane: 'codeEditor',
         fileName: name,
       }));
     return [...navItems, ...paneItems, ...fileItems];
-  }, [fileIndexKey, toolNavItems]);
+  }, [files, toolNavItems]);
 
   const orderedTabs = useMemo(() => {
     const agentTabs = tabs.filter((t) => t.pane === 'agent');
@@ -5893,14 +6361,40 @@ export default function App() {
       : [...agentTabs, ...otherTabs];
   }, [settings.agentPosition, tabs]);
 
+  const nonAgentTabs = useMemo(
+    () => orderedTabs.filter((t) => t.pane !== 'agent'),
+    [orderedTabs],
+  );
+
+  const agentTab = useMemo<OpenTab>(
+    () =>
+      orderedTabs.find((t) => t.pane === 'agent') ?? {
+        id: 'tab-agent',
+        pane: 'agent',
+        title: 'Ügynök',
+        timestamp: 0,
+      },
+    [orderedTabs],
+  );
+
+  const desktopActiveMainTab = useMemo(
+    () =>
+      activeTab && activeTab.pane !== 'agent'
+        ? activeTab
+        : nonAgentTabs[0] ?? null,
+    [activeTab, nonAgentTabs],
+  );
+
   const renderPane = (
     tab: OpenTab,
     onBackMobile?: () => void,
-    previewSuppressIframe = false,
   ) => {
     const { pane, fileName: fileTarget, id: tabId } = tab;
     switch (pane) {
       case 'agent': {
+        if (!activeChat) {
+          return null;
+        }
         const sendKey = `${activeAppId}::${activeChat.id}`;
         return (
           <AgentPane
@@ -6009,7 +6503,10 @@ export default function App() {
             isRunning={isRunning}
             previewRevision={previewRevision}
             pipActive={pipActive}
-            suppressIframe={previewSuppressIframe}
+            suppressIframe={
+              pipActive &&
+              (!workspaceId || sandboxStatus !== 'ready' || previewSourceMode === 'static')
+            }
             workspaceId={workspaceId}
             liveUrl={livePreviewInfo?.url ?? null}
             proxyUrl={livePreviewInfo?.proxyUrl ?? null}
@@ -6709,89 +7206,146 @@ export default function App() {
 
       <main
         id="main-workspace"
-        className="flex flex-1 min-h-0 w-full flex-col overflow-hidden bg-[var(--ide-bg-primary)]"
+        className={`flex flex-1 min-h-0 w-full overflow-hidden bg-[var(--ide-bg-primary)] ${
+          isDesktop ? 'flex-row' : 'flex-col'
+        }`}
       >
-        <div
-          className={
-            isDesktop
-              ? 'flex items-center gap-1 overflow-x-auto border-b border-[var(--ide-border)] bg-[var(--ide-bg-tertiary)] px-2 py-1.5 shrink-0'
-              : 'hidden'
-          }
-        >
-          {orderedTabs.map((tab) => {
-            const isActive = tab.id === activeTab?.id;
-            const displayTitle = tab.title || tab.fileName || PANE_TITLES[tab.pane];
-            return (
-              <div
-                key={tab.id}
-                ref={(el) => {
-                  if (el) {
-                    tabButtonRefs.current[tab.id] = el;
-                  } else {
-                    delete tabButtonRefs.current[tab.id];
-                  }
-                }}
-                className={`group flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium shrink-0 ${
-                  isActive
-                    ? 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]'
-                    : 'border-transparent text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]'
-                }`}
-              >
+        {isDesktop ? (
+          <>
+            <aside
+              aria-label="Ügynök oldalsáv"
+              className={`h-full w-[380px] xl:w-[420px] shrink-0 overflow-hidden bg-[var(--ide-bg-primary)] border-[var(--ide-border)] ${
+                settings.agentPosition === 'rightSidebar'
+                  ? 'order-last border-l'
+                  : 'order-first border-r'
+              }`}
+            >
+              <div key={agentTab.id} className="h-full w-full">
+                {renderPane(agentTab)}
+              </div>
+            </aside>
+
+            <div className="flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden">
+              <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--ide-border)] bg-[var(--ide-bg-tertiary)] px-2 py-1.5 shrink-0">
+                {nonAgentTabs.map((tab) => {
+                  const isActive = tab.id === desktopActiveMainTab?.id;
+                  const displayTitle = tab.title || tab.fileName || PANE_TITLES[tab.pane];
+                  return (
+                    <div
+                      key={tab.id}
+                      ref={(el) => {
+                        if (el) {
+                          tabButtonRefs.current[tab.id] = el;
+                        } else {
+                          delete tabButtonRefs.current[tab.id];
+                        }
+                      }}
+                      className={`group flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium shrink-0 ${
+                        isActive
+                          ? 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]'
+                          : 'border-transparent text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTabId(tab.id);
+                          if (tab.fileName && hasOwnFile(files, tab.fileName)) {
+                            setActiveFileName(tab.fileName);
+                          }
+                        }}
+                        className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        {tab.fileName ? (
+                          <FileTypeGlyph fileName={tab.fileName} size={14} />
+                        ) : null}
+                        <span>{displayTitle}</span>
+                      </button>
+                      {tabs.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`${displayTitle} bezárása`}
+                          onClick={() => closeTab(tab.id)}
+                          className="flex h-5 w-5 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer"
+                        >
+                          <SvgIcon d={ICONS.close} size={11} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveTabId(tab.id);
-                    if (tab.fileName && hasOwnFile(files, tab.fileName)) {
-                      setActiveFileName(tab.fileName);
-                    }
-                  }}
-                  className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  onClick={() => setQuickActionDrawer('newTab')}
+                  aria-label="Új eszközlap megnyitása"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
                 >
-                  {tab.fileName ? (
-                    <FileTypeGlyph fileName={tab.fileName} size={14} />
-                  ) : tab.pane === 'agent' ? (
-                    <AgentIcon size={14} />
-                  ) : null}
-                  <span>{displayTitle}</span>
+                  <SvgIcon d={ICONS.plus} size={14} />
                 </button>
-                {tabs.length > 1 && (
-                  <button
-                    type="button"
-                    aria-label={`${displayTitle} bezárása`}
-                    onClick={() => closeTab(tab.id)}
-                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer"
-                  >
-                    <SvgIcon d={ICONS.close} size={11} />
-                  </button>
+              </div>
+
+              <div className="flex-1 min-h-0 w-full overflow-hidden">
+                {nonAgentTabs.length > 0 ? (
+                  nonAgentTabs.map((tab) => {
+                    const isTabActive = tab.id === desktopActiveMainTab?.id;
+                    return (
+                      <div
+                        key={tab.id}
+                        aria-hidden={!isTabActive}
+                        className={isTabActive ? 'h-full w-full pane-enter' : 'hidden'}
+                      >
+                        {renderPane(tab)}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--ide-text-muted)]">
+                    <p>Nincs nyitott munkaterület-lap. Nyiss meg egy fájlt vagy eszközt.</p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowFileDrawer(true)}
+                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                      >
+                        Fájlok megnyitása
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPane('preview')}
+                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                      >
+                        Előnézet
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPane('shell')}
+                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+                      >
+                        Terminál
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => setQuickActionDrawer('newTab')}
-            aria-label="Új eszközlap megnyitása"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
-          >
-            <SvgIcon d={ICONS.plus} size={14} />
-          </button>
-        </div>
-
-        <div className="flex-1 min-h-0 w-full overflow-hidden">
-          {activeTab && (
-            <div
-              key={activeTab.id}
-              className="h-full w-full pane-enter"
-            >
-              {renderPane(
-                activeTab,
-                isDesktop ? undefined : () => openPane('agent'),
-                false,
-              )}
             </div>
-          )}
-        </div>
+          </>
+        ) : (
+          <div className="flex-1 min-h-0 w-full overflow-hidden">
+            {orderedTabs.map((tab) => {
+              const isTabActive = tab.id === activeTab?.id;
+              return (
+                <div
+                  key={tab.id}
+                  aria-hidden={!isTabActive}
+                  className={isTabActive ? 'h-full w-full pane-enter' : 'hidden'}
+                >
+                  {renderPane(tab, () => openPane('agent'))}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </main>
 
       {!isDesktop && (
@@ -6911,8 +7465,20 @@ export default function App() {
               if (!granted) {
                 throw new Error('Olvasási/írási engedély megtagadva ehhez a külső mappához.');
               }
+              const currentFilesSnapshot = filesRef.current;
+              const otherFiles: Record<string, WorkspaceFile> = {};
+              const rawCandidate = item.path.replace(/^\/+/, '');
+              for (const [k, v] of Object.entries(currentFilesSnapshot)) {
+                if (k !== rawCandidate) otherFiles[k] = v;
+              }
+              const validation = validateNewFileName(rawCandidate, otherFiles);
+              if (!validation.ok) {
+                throw new Error(validation.error);
+              }
+              const candidate = validation.fileName;
+              const originAppId = activeAppIdRef.current;
               const text = await readExternalBookmarkFileText(item.handle);
-              const candidate = item.path.replace(/^\/+/, '');
+              if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
               const wsFile: WorkspaceFile = {
                 name: candidate,
                 content: text,
@@ -6920,6 +7486,17 @@ export default function App() {
                 category: getFileCategory(candidate),
                 modifiedAt: Date.now(),
               };
+              const activeWsId = workspaceIdRef.current;
+              if (activeWsId) {
+                cancelPendingWriteForFile(activeWsId, candidate);
+                const gen = bumpFileGeneration(activeWsId, candidate);
+                await enqueueFileOperation(activeWsId, candidate, async () => {
+                  const queueKey = `${activeWsId}::${candidate}`;
+                  if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+                  await writeRemoteFile(activeWsId, toRemoteWorkspacePath(candidate), text);
+                });
+              }
+              if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
               setFiles((prev) => ({ ...prev, [candidate]: wsFile }));
               setExternalLinkedFiles((prev) => ({
                 ...prev,
@@ -6929,13 +7506,7 @@ export default function App() {
                   relPath: item.path,
                 },
               }));
-              const activeWsId = workspaceIdRef.current;
-              if (activeWsId) {
-                await enqueueFileOperation(activeWsId, candidate, () =>
-                  writeRemoteFile(activeWsId, toRemoteWorkspacePath(candidate), text),
-                );
-              }
-              openFile(candidate);
+              openFile(candidate, true);
               setShowFileDrawer(false);
             }}
             onSaveBackExternalFile={async (fileName) => {
@@ -6954,29 +7525,51 @@ export default function App() {
             }}
             onImportFromFilesApp={async (imported) => {
               if (imported.length === 0) return;
+              const originAppId = activeAppIdRef.current;
               const activeWsId = workspaceIdRef.current;
               const updates: Record<string, WorkspaceFile> = {};
+              const invalidErrors: string[] = [];
               let lastName = '';
+              const existingSnapshot: Record<string, WorkspaceFile> = { ...filesRef.current };
               for (const item of imported) {
-                const cleaned = item.name.replace(/^\/+/, '').trim();
-                if (!cleaned) continue;
-                updates[cleaned] = {
+                const trimmedCandidate = item.name.replace(/^\/+/, '').trim();
+                const conflictCheckMap: Record<string, WorkspaceFile> = {};
+                for (const [k, v] of Object.entries(existingSnapshot)) {
+                  if (k !== trimmedCandidate) conflictCheckMap[k] = v;
+                }
+                const validation = validateNewFileName(trimmedCandidate, conflictCheckMap);
+                if (!validation.ok) {
+                  invalidErrors.push(`${item.name || 'névtelen'}: ${validation.error}`);
+                  continue;
+                }
+                const cleaned = validation.fileName;
+                const nextFile: WorkspaceFile = {
                   name: cleaned,
                   content: item.content,
                   language: getLanguageForFile(cleaned),
                   category: getFileCategory(cleaned),
                   modifiedAt: Date.now(),
                 };
+                updates[cleaned] = nextFile;
+                existingSnapshot[cleaned] = nextFile;
                 lastName = cleaned;
                 if (activeWsId) {
-                  await enqueueFileOperation(activeWsId, cleaned, () =>
-                    writeRemoteFile(activeWsId, toRemoteWorkspacePath(cleaned), item.content),
-                  );
+                  cancelPendingWriteForFile(activeWsId, cleaned);
+                  const gen = bumpFileGeneration(activeWsId, cleaned);
+                  await enqueueFileOperation(activeWsId, cleaned, async () => {
+                    const queueKey = `${activeWsId}::${cleaned}`;
+                    if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== gen) return;
+                    await writeRemoteFile(activeWsId, toRemoteWorkspacePath(cleaned), item.content);
+                  });
                 }
+              }
+              if (!mountedRef.current || activeAppIdRef.current !== originAppId) return;
+              if (invalidErrors.length > 0) {
+                setWorkspaceError(`Néhány importált fájl kihagyva: ${invalidErrors.slice(0, 3).join(' ')}`);
               }
               if (!lastName) return;
               setFiles((prev) => ({ ...prev, ...updates }));
-              openFile(lastName);
+              openFile(lastName, true);
               setShowFileDrawer(false);
             }}
             onExportFile={async (fileName) => {
@@ -6991,7 +7584,7 @@ export default function App() {
       <CommandPalette
         open={showCommandPalette}
         items={paletteItems}
-        onClose={() => setShowCommandPalette(false)}
+        onClose={closeCommandPalette}
         onSelect={(item) => {
           if (item.kind === 'action' && item.id === 'cmd-home-apps') handleGoHome();
           else if (item.kind === 'file' && item.fileName) openFile(item.fileName);
@@ -7015,22 +7608,22 @@ export default function App() {
         onOpenFiles={() => setShowFileDrawer(true)}
         onOpenSearch={() => setShowCommandPalette(true)}
         onOpenHome={handleGoHome}
-        onClose={() => setShowAppSwitcher(false)}
+        onClose={closeAppSwitcher}
       />
 
       <ChatsDrawer
         open={showChatsDrawer}
         chats={chats}
-        activeChatId={activeChat.id}
+        activeChatId={activeChat?.id ?? ''}
         onSelectChat={setActiveChatId}
         onDeleteChat={handleDeleteChat}
         onNewChat={handleNewChat}
-        onClose={() => setShowChatsDrawer(false)}
+        onClose={closeChatsDrawer}
       />
 
       <QuickActionDrawer
         action={quickActionDrawer}
-        onClose={() => setQuickActionDrawer(null)}
+        onClose={closeQuickActionDrawer}
         onConfigureDatabase={() => {
           openPane('database');
         }}

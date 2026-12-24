@@ -20,6 +20,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
 } from "react";
@@ -55,6 +56,10 @@ export const WebPreview = ({
 }: WebPreviewProps) => {
   const [url, setUrl] = useState(defaultUrl);
   const [consoleOpen, setConsoleOpen] = useState(false);
+
+  useEffect(() => {
+    setUrl(defaultUrl);
+  }, [defaultUrl]);
 
   const handleUrlChange = useCallback(
     (newUrl: string) => {
@@ -148,7 +153,6 @@ export const WebPreviewUrl = ({
   const [prevUrl, setPrevUrl] = useState(url);
   const [inputValue, setInputValue] = useState(url);
 
-  // Sync input value with context URL when it changes externally (derived state pattern)
   if (url !== prevUrl) {
     setPrevUrl(url);
     setInputValue(url);
@@ -262,7 +266,7 @@ export const WebPreviewConsole = ({
           {logs.length === 0 ? (
             <p className="text-xs text-muted-foreground">{emptyMessage}</p>
           ) : (
-            logs.map((log) => (
+            logs.map((log, index) => (
               <div
                 className={cn(
                   "text-xs",
@@ -270,7 +274,7 @@ export const WebPreviewConsole = ({
                   log.level === "warn" && "text-yellow-600",
                   log.level === "log" && "text-foreground"
                 )}
-                key={`${log.timestamp.getTime()}-${log.level}-${log.message}`}
+                key={`${log.timestamp.getTime()}-${log.level}-${index}`}
               >
                 <span className="text-muted-foreground">
                   {log.timestamp.toLocaleTimeString()}

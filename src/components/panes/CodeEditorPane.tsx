@@ -578,7 +578,10 @@ export function CodeEditorPane({
     (init) => createInitialHistoryState(init.fileName, init.rawContent),
   );
 
-  const [trackedFileName, setTrackedFileName] = useState(file.name);
+  const latestFileContentRef = useRef(file.content);
+  latestFileContentRef.current = file.content;
+  const latestFileNameRef = useRef(file.name);
+  latestFileNameRef.current = file.name;
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [showFind, setShowFind] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -625,8 +628,8 @@ export function CodeEditorPane({
     pendingRestoreRef.current = null;
   }, []);
 
-  if (trackedFileName !== file.name) {
-    setTrackedFileName(file.name);
+  useLayoutEffect(() => {
+    const rawContent = latestFileContentRef.current;
     setCursorPos({ line: 1, col: 1 });
     setActiveMatchState(null);
     setShowMenu(false);
@@ -636,13 +639,13 @@ export function CodeEditorPane({
     setComposingValue(null);
     isComposingRef.current = false;
     lastGutterRangeRef.current = { start: 0, end: 0 };
-    lastCommittedRawRef.current = file.content;
+    lastCommittedRawRef.current = rawContent;
     dispatchHistory({
       type: 'RESET_FOR_FILE',
       fileName: file.name,
-      rawContent: file.content,
+      rawContent,
     });
-  }
+  }, [file.name]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -693,10 +696,10 @@ export function CodeEditorPane({
 
   useEffect(() => {
     if (file.name !== history.fileName) return;
+    if (isComposingRef.current) return;
     if (file.content !== lastCommittedRawRef.current) {
       lastCommittedRawRef.current = file.content;
       setComposingValue(null);
-      isComposingRef.current = false;
       dispatchHistory({ type: 'EXTERNAL_SYNC', rawContent: file.content });
     }
   }, [file.name, file.content, history.fileName]);
@@ -713,7 +716,9 @@ export function CodeEditorPane({
     : totalLines;
   const endLineIdx = Math.min(totalLines, startLineIdx + visibleLineCount);
 
-  lastGutterRangeRef.current = { start: startLineIdx, end: endLineIdx };
+  useLayoutEffect(() => {
+    lastGutterRangeRef.current = { start: startLineIdx, end: endLineIdx };
+  }, [startLineIdx, endLineIdx]);
 
   const syncGutterScroll = useCallback(
     (forceRangeCheck = true) => {
@@ -752,7 +757,7 @@ export function CodeEditorPane({
         }
       }
     },
-    [lineHeightPx, totalLines, viewportHeight],
+    [file.name, lineHeightPx, totalLines, viewportHeight],
   );
 
   useEffect(() => {
@@ -1382,7 +1387,7 @@ export function CodeEditorPane({
         if (
           !isMountedRef.current ||
           requestNonce !== copyNonceRef.current ||
-          targetFile !== trackedFileName
+          targetFile !== latestFileNameRef.current
         ) {
           return;
         }
@@ -1391,14 +1396,14 @@ export function CodeEditorPane({
         if (
           !isMountedRef.current ||
           requestNonce !== copyNonceRef.current ||
-          targetFile !== trackedFileName
+          targetFile !== latestFileNameRef.current
         ) {
           return;
         }
         showNotice('A vágólapra másolás sikertelen', true);
       }
     },
-    [file.name, showNotice, trackedFileName],
+    [file.name, showNotice],
   );
 
   const handlePopoverKeyDown = useCallback(
