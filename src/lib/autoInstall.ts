@@ -4,7 +4,66 @@ import type { WorkspaceFile } from '../types/workspace';
 const PYTHON_STDLIB = new Set([
   '__future__',
   '__main__',
+  '_abc',
+  '_ast',
+  '_bisect',
+  '_blake2',
+  '_codecs',
+  '_collections',
+  '_collections_abc',
+  '_compat_pickle',
+  '_compression',
+  '_contextvars',
+  '_csv',
+  '_ctypes',
+  '_datetime',
+  '_decimal',
+  '_elementtree',
+  '_functools',
+  '_hashlib',
+  '_heapq',
+  '_imp',
+  '_io',
+  '_json',
+  '_locale',
+  '_lsprof',
+  '_lzma',
+  '_markupbase',
+  '_md5',
+  '_operator',
+  '_osx_support',
+  '_pickle',
+  '_posixsubprocess',
+  '_py_abc',
+  '_pydecimal',
+  '_pyio',
+  '_queue',
+  '_random',
+  '_sha1',
+  '_sha256',
+  '_sha3',
+  '_sha512',
+  '_signal',
+  '_sitebuiltins',
+  '_socket',
+  '_sqlite3',
+  '_sre',
+  '_ssl',
+  '_stat',
+  '_statistics',
+  '_string',
+  '_strptime',
+  '_struct',
+  '_symtable',
   '_thread',
+  '_threading_local',
+  '_tkinter',
+  '_tracemalloc',
+  '_typing',
+  '_uuid',
+  '_warnings',
+  '_weakref',
+  '_weakrefset',
   'abc',
   'aifc',
   'argparse',
@@ -34,6 +93,7 @@ const PYTHON_STDLIB = new Set([
   'collections',
   'colorsys',
   'compileall',
+  'compression',
   'concurrent',
   'configparser',
   'contextlib',
@@ -67,6 +127,7 @@ const PYTHON_STDLIB = new Set([
   'ftplib',
   'functools',
   'gc',
+  'genericpath',
   'getopt',
   'getpass',
   'gettext',
@@ -107,7 +168,9 @@ const PYTHON_STDLIB = new Set([
   'netrc',
   'nis',
   'nntplib',
+  'ntpath',
   'numbers',
+  'opcode',
   'operator',
   'optparse',
   'os',
@@ -158,6 +221,9 @@ const PYTHON_STDLIB = new Set([
   'socketserver',
   'spwd',
   'sqlite3',
+  'sre_compile',
+  'sre_constants',
+  'sre_parse',
   'ssl',
   'stat',
   'statistics',
@@ -217,6 +283,7 @@ const PYTHON_STDLIB = new Set([
 
 const PYTHON_IMPORT_TO_DISTRIBUTION: Record<string, string> = {
   PIL: 'pillow',
+  'PIL.Image': 'pillow',
   cv2: 'opencv-python-headless',
   bs4: 'beautifulsoup4',
   yaml: 'pyyaml',
@@ -262,6 +329,13 @@ const PYTHON_IMPORT_TO_DISTRIBUTION: Record<string, string> = {
   googleapiclient: 'google-api-python-client',
   google_auth_oauthlib: 'google-auth-oauthlib',
   google: 'google-api-python-client',
+  'google.genai': 'google-genai',
+  'google.generativeai': 'google-generativeai',
+  'google.auth': 'google-auth',
+  'google.cloud.storage': 'google-cloud-storage',
+  'google.cloud.bigquery': 'google-cloud-bigquery',
+  'google.cloud.firestore': 'google-cloud-firestore',
+  'google.oauth2': 'google-auth',
   google_genai: 'google-genai',
   genai: 'google-genai',
   websocket: 'websocket-client',
@@ -347,6 +421,8 @@ const PYTHON_IMPORT_TO_DISTRIBUTION: Record<string, string> = {
   toml: 'toml',
   tomlkit: 'tomlkit',
   ruamel: 'ruamel.yaml',
+  'ruamel.yaml': 'ruamel.yaml',
+  'zope.interface': 'zope.interface',
   pygments: 'pygments',
   markupsafe: 'markupsafe',
   itsdangerous: 'itsdangerous',
@@ -930,15 +1006,16 @@ const PYTHON_IMPORT_TO_DISTRIBUTION: Record<string, string> = {
 };
 
 const MODULE_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const IMPORT_LINE_REGEX =
-  /^\s*(?:import\s+([A-Za-z_][A-Za-z0-9_.]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)*)|from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b)/;
-const DYNAMIC_IMPORT_REGEX = /\bimport_module\(\s*['"]([A-Za-z_][A-Za-z0-9_.]*)['"]\s*\)/g;
-const REQUIRE_REGEX = /\b__import__\(\s*['"]([A-Za-z_][A-Za-z0-9_.]*)['"]\s*\)/g;
+const DOTTED_MODULE_REGEX = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 
 export interface PythonImportScanResult {
   modules: string[];
   packages: string[];
   directories: string[];
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 export function normalizePythonModuleName(raw: string): string {
@@ -949,77 +1026,363 @@ export function normalizePythonModuleName(raw: string): string {
   return root;
 }
 
+function getDottedPrefixMatches(dotted: string): string[] {
+  const parts = dotted.split('.');
+  const candidates: string[] = [];
+  for (let i = parts.length; i >= 1; i -= 1) {
+    candidates.push(parts.slice(0, i).join('.'));
+  }
+  return candidates;
+}
+
 export function mapPythonModuleToPackage(moduleName: string): string {
-  const root = normalizePythonModuleName(moduleName);
-  if (!root) return '';
-  if (PYTHON_STDLIB.has(root)) return '';
-  const mapped = PYTHON_IMPORT_TO_DISTRIBUTION[root];
-  if (mapped) return mapped;
+  const trimmed = moduleName.trim();
+  if (!trimmed) return '';
+  if (!DOTTED_MODULE_REGEX.test(trimmed)) return '';
+  const root = trimmed.split('.')[0] ?? '';
+  if (!MODULE_NAME_REGEX.test(root) || PYTHON_STDLIB.has(root)) return '';
+  for (const candidate of getDottedPrefixMatches(trimmed)) {
+    if (Object.prototype.hasOwnProperty.call(PYTHON_IMPORT_TO_DISTRIBUTION, candidate)) {
+      return PYTHON_IMPORT_TO_DISTRIBUTION[candidate]!;
+    }
+  }
   return root.toLowerCase().replace(/_/g, '-');
 }
 
-export function extractPythonImportsFromSource(source: string): string[] {
-  const found = new Set<string>();
-  const lines = source.split(/\r?\n/);
-  let inTripleSingle = false;
-  let inTripleDouble = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (!inTripleSingle && !inTripleDouble) {
-      if (trimmed.startsWith('#')) continue;
-      const match = line.match(IMPORT_LINE_REGEX);
-      if (match) {
-        const fromModule = match[2];
-        if (fromModule) {
-          const normalized = normalizePythonModuleName(fromModule);
-          if (normalized) found.add(normalized);
-        } else if (match[1]) {
-          const segments = match[1].split(',');
-          for (const segment of segments) {
-            const namePart = segment.trim().split(/\s+as\s+/)[0] ?? '';
-            const normalized = normalizePythonModuleName(namePart);
-            if (normalized) found.add(normalized);
-          }
+interface PythonToken {
+  kind: 'ident' | 'string' | 'punct' | 'stmtEnd';
+  value: string;
+}
+
+function tokenizePythonSource(source: string): PythonToken[] {
+  const tokens: PythonToken[] = [];
+  let i = 0;
+  let parenDepth = 0;
+  const len = source.length;
+
+  const isIdentStart = (ch: string) => /[A-Za-z_]/.test(ch);
+  const isIdentPart = (ch: string) => /[A-Za-z0-9_]/.test(ch);
+
+  const readString = (quote: string, triple: boolean, isRaw: boolean): string => {
+    let out = '';
+    while (i < len) {
+      if (triple) {
+        if (source.slice(i, i + 3) === quote.repeat(3)) {
+          i += 3;
+          return out;
         }
-      }
-    }
-    let cursor = 0;
-    while (cursor < line.length) {
-      if (inTripleDouble) {
-        const closeIdx = line.indexOf('"""', cursor);
-        if (closeIdx === -1) break;
-        inTripleDouble = false;
-        cursor = closeIdx + 3;
-      } else if (inTripleSingle) {
-        const closeIdx = line.indexOf("'''", cursor);
-        if (closeIdx === -1) break;
-        inTripleSingle = false;
-        cursor = closeIdx + 3;
+        if (source[i] === '\\' && !isRaw && i + 1 < len) {
+          out += source[i]! + source[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (source[i] === '\\' && isRaw && i + 1 < len) {
+          out += source[i]! + source[i + 1]!;
+          i += 2;
+          continue;
+        }
+        out += source[i]!;
+        i += 1;
       } else {
-        const nextDouble = line.indexOf('"""', cursor);
-        const nextSingle = line.indexOf("'''", cursor);
-        if (nextDouble === -1 && nextSingle === -1) break;
-        if (nextDouble !== -1 && (nextSingle === -1 || nextDouble < nextSingle)) {
-          inTripleDouble = true;
-          cursor = nextDouble + 3;
-        } else {
-          inTripleSingle = true;
-          cursor = nextSingle + 3;
+        const ch = source[i]!;
+        if (ch === '\n' || ch === '\r') {
+          return out;
         }
+        if (ch === quote) {
+          i += 1;
+          return out;
+        }
+        if (ch === '\\' && i + 1 < len) {
+          if (source[i + 1] === '\n') {
+            i += 2;
+            continue;
+          }
+          if (source[i + 1] === '\r' && source[i + 2] === '\n') {
+            i += 3;
+            continue;
+          }
+          if (isRaw) {
+            out += '\\' + source[i + 1]!;
+          } else {
+            const esc = source[i + 1]!;
+            out += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc;
+          }
+          i += 2;
+          continue;
+        }
+        out += ch;
+        i += 1;
+      }
+    }
+    return out;
+  };
+
+  while (i < len) {
+    const ch = source[i]!;
+
+    if (ch === ' ' || ch === '\t' || ch === '\f') {
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (source[i + 1] === '\r' && source[i + 2] === '\n') {
+        i += 3;
+        continue;
+      }
+      if (source[i + 1] === '\n' || source[i + 1] === '\r') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '#') {
+      while (i < len && source[i] !== '\n' && source[i] !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && source[i + 1] === '\n') {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      if (parenDepth === 0) {
+        tokens.push({ kind: 'stmtEnd', value: '\n' });
+      }
+      continue;
+    }
+
+    if (ch === ';') {
+      i += 1;
+      if (parenDepth === 0) {
+        tokens.push({ kind: 'stmtEnd', value: ';' });
+      }
+      continue;
+    }
+
+    const prefixMatch = source.slice(i).match(/^([rRuUbBfF]{1,2})("""|'''|"|')/);
+    if (prefixMatch) {
+      const prefix = prefixMatch[1]!.toLowerCase();
+      const delim = prefixMatch[2]!;
+      const triple = delim.length === 3;
+      i += prefixMatch[0].length;
+      const val = readString(delim[0]!, triple, prefix.includes('r'));
+      tokens.push({ kind: 'string', value: val });
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      const triple = source.slice(i, i + 3) === ch.repeat(3);
+      i += triple ? 3 : 1;
+      const val = readString(ch, triple, false);
+      tokens.push({ kind: 'string', value: val });
+      continue;
+    }
+
+    if (ch === '(' || ch === '[' || ch === '{') {
+      parenDepth += 1;
+      tokens.push({ kind: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+
+    if (ch === ')' || ch === ']' || ch === '}') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      tokens.push({ kind: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(source[i]!)) {
+        i += 1;
+      }
+      tokens.push({ kind: 'ident', value: source.slice(start, i) });
+      continue;
+    }
+
+    if (ch === ':' && parenDepth === 0) {
+      tokens.push({ kind: 'punct', value: ':' });
+      i += 1;
+      continue;
+    }
+
+    tokens.push({ kind: 'punct', value: ch });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function splitTopLevelStatements(tokens: PythonToken[]): PythonToken[][] {
+  const statements: PythonToken[][] = [];
+  let current: PythonToken[] = [];
+
+  for (const tok of tokens) {
+    if (tok.kind === 'stmtEnd') {
+      if (current.length > 0) {
+        statements.push(current);
+        current = [];
+      }
+      continue;
+    }
+    current.push(tok);
+  }
+  if (current.length > 0) {
+    statements.push(current);
+  }
+
+  const expanded: PythonToken[][] = [];
+  for (const stmt of statements) {
+    let start = 0;
+    let depth = 0;
+    for (let idx = 0; idx < stmt.length; idx += 1) {
+      const val = stmt[idx]!.value;
+      if (val === '(' || val === '[' || val === '{') depth += 1;
+      else if (val === ')' || val === ']' || val === '}') depth = Math.max(0, depth - 1);
+      else if (
+        depth === 0 &&
+        stmt[idx]!.kind === 'punct' &&
+        val === ':' &&
+        idx + 1 < stmt.length &&
+        stmt[idx + 1]!.kind === 'ident' &&
+        (stmt[idx + 1]!.value === 'import' || stmt[idx + 1]!.value === 'from')
+      ) {
+        if (idx > start) {
+          expanded.push(stmt.slice(start, idx));
+        }
+        start = idx + 1;
+      }
+    }
+    if (start < stmt.length) {
+      expanded.push(stmt.slice(start));
+    }
+  }
+
+  return expanded;
+}
+
+function collectPythonImportTargets(source: string): { roots: string[]; fullSpecifiers: string[] } {
+  const tokens = tokenizePythonSource(source);
+  const statements = splitTopLevelStatements(tokens);
+  const roots = new Set<string>();
+  const fullSpecifiers = new Set<string>();
+
+  const readDotted = (stmt: PythonToken[], startIdx: number): { name: string; nextIdx: number } => {
+    const parts: string[] = [];
+    let idx = startIdx;
+    while (idx < stmt.length && stmt[idx]!.kind === 'ident') {
+      parts.push(stmt[idx]!.value);
+      idx += 1;
+      if (idx < stmt.length && stmt[idx]!.kind === 'punct' && stmt[idx]!.value === '.') {
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    return { name: parts.join('.'), nextIdx: idx };
+  };
+
+  for (const stmt of statements) {
+    const first = stmt[0];
+    if (!first || first.kind !== 'ident') continue;
+
+    if (first.value === 'import') {
+      let idx = 1;
+      while (idx < stmt.length) {
+        if (stmt[idx]!.kind === 'punct' && stmt[idx]!.value === '.') {
+          break;
+        }
+        const { name, nextIdx } = readDotted(stmt, idx);
+        if (name) {
+          const root = normalizePythonModuleName(name);
+          if (root) roots.add(root);
+          fullSpecifiers.add(name);
+        }
+        idx = nextIdx;
+        if (idx < stmt.length && stmt[idx]!.kind === 'ident' && stmt[idx]!.value === 'as') {
+          idx += 2;
+        }
+        while (idx < stmt.length && !(stmt[idx]!.kind === 'punct' && stmt[idx]!.value === ',')) {
+          idx += 1;
+        }
+        if (idx < stmt.length && stmt[idx]!.value === ',') {
+          idx += 1;
+        }
+      }
+      continue;
+    }
+
+    if (first.value === 'from') {
+      const second = stmt[1];
+      if (!second || (second.kind === 'punct' && second.value === '.')) {
+        continue;
+      }
+      const { name: baseName, nextIdx } = readDotted(stmt, 1);
+      if (!baseName) continue;
+      if (nextIdx >= stmt.length || stmt[nextIdx]!.kind !== 'ident' || stmt[nextIdx]!.value !== 'import') {
+        continue;
+      }
+      const root = normalizePythonModuleName(baseName);
+      if (root) roots.add(root);
+      fullSpecifiers.add(baseName);
+
+      let cursor = nextIdx + 1;
+      if (cursor < stmt.length && stmt[cursor]!.kind === 'punct' && stmt[cursor]!.value === '(') {
+        cursor += 1;
+      }
+      while (cursor < stmt.length) {
+        const tok = stmt[cursor]!;
+        if (tok.kind === 'punct' && tok.value === ')') break;
+        if (tok.kind === 'ident') {
+          const candidate = `${baseName}.${tok.value}`;
+          if (Object.prototype.hasOwnProperty.call(PYTHON_IMPORT_TO_DISTRIBUTION, candidate)) {
+            fullSpecifiers.add(candidate);
+          }
+          cursor += 1;
+          if (cursor < stmt.length && stmt[cursor]!.kind === 'ident' && stmt[cursor]!.value === 'as') {
+            cursor += 2;
+          }
+          continue;
+        }
+        cursor += 1;
       }
     }
   }
-  for (const regex of [DYNAMIC_IMPORT_REGEX, REQUIRE_REGEX]) {
-    regex.lastIndex = 0;
-    let match = regex.exec(source);
-    while (match) {
-      const normalized = normalizePythonModuleName(match[1] ?? '');
-      if (normalized) found.add(normalized);
-      match = regex.exec(source);
+
+  for (let i = 0; i + 2 < tokens.length; i += 1) {
+    const t0 = tokens[i]!;
+    if (
+      t0.kind === 'ident' &&
+      (t0.value === '__import__' || t0.value === 'import_module') &&
+      tokens[i + 1]!.kind === 'punct' &&
+      tokens[i + 1]!.value === '(' &&
+      tokens[i + 2]!.kind === 'string'
+    ) {
+      const arg = tokens[i + 2]!.value.trim();
+      if (DOTTED_MODULE_REGEX.test(arg)) {
+        const root = normalizePythonModuleName(arg);
+        if (root) roots.add(root);
+        fullSpecifiers.add(arg);
+      }
     }
   }
-  return Array.from(found);
+
+  return {
+    roots: Array.from(roots),
+    fullSpecifiers: Array.from(fullSpecifiers),
+  };
+}
+
+export function extractPythonImportsFromSource(source: string): string[] {
+  return collectPythonImportTargets(source).roots;
 }
 
 export function scanWorkspacePythonImports(
@@ -1028,34 +1391,45 @@ export function scanWorkspacePythonImports(
   const modules = new Set<string>();
   const directories = new Set<string>();
   const localModuleNames = new Set<string>();
+  const pythonTopLevelDirs = new Set<string>();
 
   for (const fileName of Object.keys(files)) {
     const normalizedPath = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
     const segments = normalizedPath.split('/').filter(Boolean);
+    const isPy = (segments[segments.length - 1] ?? '').toLowerCase().endsWith('.py');
     if (segments.length > 1) {
       directories.add(segments.slice(0, -1).join('/'));
-      localModuleNames.add(segments[0] ?? '');
+      if (isPy && segments[0]) {
+        pythonTopLevelDirs.add(segments[0]);
+      }
     }
     const base = segments[segments.length - 1] ?? '';
-    if (base.toLowerCase().endsWith('.py')) {
+    if (isPy) {
       localModuleNames.add(base.slice(0, -3));
     }
   }
 
+  for (const dirName of pythonTopLevelDirs) {
+    localModuleNames.add(dirName);
+  }
+
+  const packages = new Set<string>();
+
   for (const file of Object.values(files)) {
     const fileName = file.name.replace(/\\/g, '/');
     if (!fileName.toLowerCase().endsWith('.py')) continue;
-    for (const moduleName of extractPythonImportsFromSource(file.content)) {
+    const extracted = collectPythonImportTargets(file.content);
+    for (const moduleName of extracted.roots) {
       if (localModuleNames.has(moduleName)) continue;
       if (PYTHON_STDLIB.has(moduleName)) continue;
       modules.add(moduleName);
     }
-  }
-
-  const packages = new Set<string>();
-  for (const moduleName of modules) {
-    const pkg = mapPythonModuleToPackage(moduleName);
-    if (pkg) packages.add(pkg);
+    for (const spec of extracted.fullSpecifiers) {
+      const root = normalizePythonModuleName(spec);
+      if (!root || localModuleNames.has(root) || PYTHON_STDLIB.has(root)) continue;
+      const pkg = mapPythonModuleToPackage(spec);
+      if (pkg) packages.add(pkg);
+    }
   }
 
   return {
@@ -1066,9 +1440,10 @@ export function scanWorkspacePythonImports(
 }
 
 export function chunkPackageList(packages: string[], chunkSize = 20): string[][] {
+  const safeSize = Number.isFinite(chunkSize) && chunkSize >= 1 ? Math.floor(chunkSize) : 1;
   const chunks: string[][] = [];
-  for (let i = 0; i < packages.length; i += chunkSize) {
-    chunks.push(packages.slice(i, i + chunkSize));
+  for (let i = 0; i < packages.length; i += safeSize) {
+    chunks.push(packages.slice(i, i + safeSize));
   }
   return chunks;
 }
@@ -1088,20 +1463,41 @@ export async function ensureWorkspaceDirectories(
   workspaceId: string,
   directories: string[],
 ): Promise<string[]> {
-  const created: string[] = [];
+  const uniqueTargets: string[] = [];
+  const seen = new Set<string>();
   for (const dir of directories) {
     const cleaned = dir.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
-    if (!cleaned || cleaned.includes('..')) continue;
-    const safe = cleaned.replace(/[^A-Za-z0-9._/-]/g, '');
-    if (!safe) continue;
-    const target = `${WORKSPACE_ROOT_PATH}/${safe}`;
+    if (!cleaned) continue;
+    const segments = cleaned.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..' || seg.includes('\0'))) {
+      continue;
+    }
+    const target = `${WORKSPACE_ROOT_PATH}/${segments.join('/')}`;
+    if (!seen.has(target)) {
+      seen.add(target);
+      uniqueTargets.push(target);
+    }
+  }
+
+  if (uniqueTargets.length === 0) return [];
+
+  const created: string[] = [];
+  const batches = chunkPackageList(uniqueTargets, 40);
+  for (const batch of batches) {
+    const quoted = batch.map((target) => shellQuote(target)).join(' ');
     const res = await runWorkspaceCommandRemote(
       workspaceId,
-      `mkdir -p -- ${JSON.stringify(target)}`,
+      `mkdir -p -- ${quoted}`,
     ).catch(() => null);
-    if (res && res.exit_code === 0) created.push(target);
+    if (res && res.exit_code === 0) {
+      created.push(...batch);
+    }
   }
   return created;
+}
+
+function normalizeDistName(name: string): string {
+  return name.trim().toLowerCase().replace(/[-_.]+/g, '-');
 }
 
 export async function autoInstallWorkspaceImports(
@@ -1120,36 +1516,54 @@ export async function autoInstallWorkspaceImports(
   result.directories = await ensureWorkspaceDirectories(workspaceId, scan.directories);
   await runWorkspaceCommandRemote(
     workspaceId,
-    `mkdir -p -- ${WORKSPACE_ROOT_PATH}`,
+    `mkdir -p -- ${shellQuote(WORKSPACE_ROOT_PATH)}`,
   ).catch(() => undefined);
 
   if (scan.packages.length === 0) return result;
 
-  const ignoreRes = await runWorkspaceCommandRemote(
-    workspaceId,
-    `cd ${WORKSPACE_ROOT_PATH} && touch .gitignore && (grep -qxF ".workspace-installed-packages" .gitignore || printf '\\n.workspace-installed-packages\\n' >> .gitignore)`,
-  ).catch(() => null);
-  if (ignoreRes && ignoreRes.exit_code !== 0) {
-    await runWorkspaceCommandRemote(
-      workspaceId,
-      `cd ${WORKSPACE_ROOT_PATH} && printf '.workspace-installed-packages\\n' >> .gitignore`,
-    ).catch(() => undefined);
-  }
+  const ignoreCmd = [
+    `cd ${shellQuote(WORKSPACE_ROOT_PATH)}`,
+    'touch .gitignore',
+    '(grep -qxF ".workspace-installed-packages" .gitignore || printf "\\n.workspace-installed-packages\\n" >> .gitignore)',
+  ].join(' && ');
+  await runWorkspaceCommandRemote(workspaceId, ignoreCmd).catch(() => undefined);
 
-  const markerRead = await runWorkspaceCommandRemote(
-    workspaceId,
-    `cat ${PACKAGE_MARKER_FILE} 2>/dev/null || true`,
-  ).catch(() => ({ stdout: '', stderr: '', exit_code: 1 }));
-  const alreadyInstalled = new Set(
-    markerRead.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim().toLowerCase())
-      .filter(Boolean),
-  );
+  const inspectCmd = [
+    'python3 -c "import importlib.metadata as m, re, sys; print(\'PYVER:\' + str(sys.version_info[0]) + \'.\' + str(sys.version_info[1])); [print(\'DIST:\' + re.sub(r\'[-_.]+\', \'-\', d.metadata[\'Name\']).lower()) for d in m.distributions() if d.metadata.get(\'Name\')]" 2>/dev/null || true',
+    `cat ${shellQuote(PACKAGE_MARKER_FILE)} 2>/dev/null || true`,
+  ].join('; ');
+
+  const probe = await runWorkspaceCommandRemote(workspaceId, inspectCmd).catch(() => ({
+    stdout: '',
+    stderr: '',
+    exit_code: 1,
+  }));
+
+  let pyVer = 'unknown';
+  const liveInstalledDists = new Set<string>();
+  const markerLines = new Set<string>();
+
+  for (const rawLine of probe.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('PYVER:')) {
+      pyVer = line.slice(6).trim() || 'unknown';
+    } else if (line.startsWith('DIST:')) {
+      liveInstalledDists.add(normalizeDistName(line.slice(5)));
+    } else {
+      markerLines.add(line.toLowerCase());
+    }
+  }
 
   const pending: string[] = [];
   for (const pkg of scan.packages) {
-    if (alreadyInstalled.has(pkg.toLowerCase())) {
+    const norm = normalizeDistName(pkg);
+    const taggedKey = pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase();
+    const isPresentLive = liveInstalledDists.size > 0 && liveInstalledDists.has(norm);
+    const isPresentInMarker =
+      markerLines.has(taggedKey) &&
+      (liveInstalledDists.size === 0 || liveInstalledDists.has(norm));
+    if (isPresentLive || isPresentInMarker) {
       result.skippedPackages.push(pkg);
     } else {
       pending.push(pkg);
@@ -1173,6 +1587,7 @@ export async function autoInstallWorkspaceImports(
       batchOk = false;
     }
     if (batchOk) continue;
+
     try {
       const uvRes = await installWorkspacePackages(workspaceId, 'uv', batch);
       const uvOutput = `${uvRes.stdout}\n${uvRes.stderr}`.trim();
@@ -1182,38 +1597,46 @@ export async function autoInstallWorkspaceImports(
         continue;
       }
     } catch {
-      result.failedPackages.push(...[]);
     }
+
     for (const pkg of batch) {
       let installed = false;
+      const pkgErrors: string[] = [];
       for (const manager of ['pip', 'uv'] as const) {
-        const single = await installWorkspacePackages(workspaceId, manager, [pkg]).catch(
-          () => null,
-        );
-        if (single && single.exit_code === 0) {
-          installed = true;
-          break;
+        try {
+          const single = await installWorkspacePackages(workspaceId, manager, [pkg]);
+          const singleOut = `${single.stdout}\n${single.stderr}`.trim();
+          if (singleOut) pkgErrors.push(`[${manager}:${pkg}] ${singleOut.slice(-1000)}`);
+          if (single.exit_code === 0) {
+            installed = true;
+            break;
+          }
+        } catch (err) {
+          pkgErrors.push(
+            `[${manager}:${pkg}] ${err instanceof Error ? err.message : 'install failed'}`,
+          );
         }
       }
       if (installed) {
         result.installedPackages.push(pkg);
       } else {
         result.failedPackages.push(pkg);
+        if (pkgErrors.length > 0) {
+          result.outputs.push(pkgErrors.join('\n').slice(-4000));
+        }
       }
     }
   }
 
   if (result.installedPackages.length > 0) {
-    const record = Array.from(
-      new Set([
-        ...alreadyInstalled,
-        ...result.installedPackages.map((pkg) => pkg.toLowerCase()),
-      ]),
-    ).sort();
-    const lines = record.map((pkg) => `${pkg}\\n`).join('');
+    const taggedInstalled = result.installedPackages.map((pkg) =>
+      pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase(),
+    );
+    const record = Array.from(new Set([...markerLines, ...taggedInstalled])).sort();
+    const b64 = btoa(record.join('\n') + '\n');
     await runWorkspaceCommandRemote(
       workspaceId,
-      `printf '${lines}' > ${PACKAGE_MARKER_FILE}`,
+      `printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(PACKAGE_MARKER_FILE)}`,
     ).catch(() => undefined);
   }
 

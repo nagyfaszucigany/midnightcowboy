@@ -122,23 +122,58 @@ export interface WorkspaceExecResponse {
   exit_code: number;
 }
 
+export class WorkspaceApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'WorkspaceApiError';
+    this.status = status;
+  }
+}
+
+function tryParseJson(raw: string): { ok: true; value: unknown } | { ok: false } {
+  if (!raw.trim()) {
+    return { ok: true, value: undefined };
+  }
+  try {
+    return { ok: true, value: JSON.parse(raw) };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   const raw = await res.text();
-  let parsed: unknown = null;
-  try {
-    parsed = raw ? JSON.parse(raw) : null;
-  } catch {
-    parsed = null;
-  }
+  const parsedResult = tryParseJson(raw);
   if (!res.ok) {
-    const errObj = parsed as { error?: string; detail?: string } | null;
-    throw new Error(
+    const errObj =
+      parsedResult.ok && parsedResult.value && typeof parsedResult.value === 'object'
+        ? (parsedResult.value as { error?: string; detail?: string })
+        : null;
+    throw new WorkspaceApiError(
       errObj?.error ||
         errObj?.detail ||
         `Request failed (${res.status} ${res.statusText})`.trim(),
+      res.status,
     );
   }
-  return parsed as T;
+  if (!parsedResult.ok) {
+    throw new WorkspaceApiError(
+      `Invalid JSON response (${res.status} ${res.statusText})`.trim(),
+      res.status,
+    );
+  }
+  if (parsedResult.value === undefined) {
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    throw new WorkspaceApiError(
+      `Empty JSON response (${res.status} ${res.statusText})`.trim(),
+      res.status,
+    );
+  }
+  return parsedResult.value as T;
 }
 
 export async function fetchWorkspaceConfig(): Promise<WorkspaceConfigResponse> {
@@ -512,7 +547,6 @@ export interface LiveDeploymentRecord {
   slug: string;
   url: string;
   directUrl: string;
-  access: 'Public' | 'Private';
   deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
   buildCommand: string;
   runCommand: string;
@@ -522,7 +556,6 @@ export interface LiveDeploymentRecord {
   buildLog: string;
   status: 'Live' | 'Stopped' | 'Failed' | 'Superseded';
   publishedAt: number;
-  accessToken?: string;
 }
 
 export interface WorkspaceDatabaseStatus {
@@ -561,7 +594,6 @@ export async function publishWorkspaceDeployment(
   workspaceId: string,
   payload: {
     domain: string;
-    access: 'Public' | 'Private';
     deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
     buildCommand: string;
     runCommand: string;
@@ -582,17 +614,15 @@ export async function publishWorkspaceDeployment(
     },
   );
   const raw = await res.text();
-  let parsed: unknown = null;
-  try {
-    parsed = raw ? JSON.parse(raw) : null;
-  } catch {
-    parsed = null;
-  }
-  const obj = parsed as {
-    ok?: boolean;
-    error?: string;
-    deployment?: LiveDeploymentRecord;
-  } | null;
+  const parsedResult = tryParseJson(raw);
+  const obj =
+    parsedResult.ok && parsedResult.value && typeof parsedResult.value === 'object'
+      ? (parsedResult.value as {
+          ok?: boolean;
+          error?: string;
+          deployment?: LiveDeploymentRecord;
+        })
+      : null;
   if (obj?.deployment) {
     return {
       ok: Boolean(obj.ok),
@@ -601,7 +631,16 @@ export async function publishWorkspaceDeployment(
     };
   }
   if (!res.ok) {
-    throw new Error(obj?.error || `Deployment failed (${res.status})`);
+    throw new WorkspaceApiError(
+      obj?.error || `Deployment failed (${res.status} ${res.statusText})`.trim(),
+      res.status,
+    );
+  }
+  if (!parsedResult.ok || !obj) {
+    throw new WorkspaceApiError(
+      `Invalid deployment response (${res.status} ${res.statusText})`.trim(),
+      res.status,
+    );
   }
   return obj as {
     ok: boolean;
@@ -683,7 +722,7 @@ export async function runWorkspaceDatabaseQueryRemote(
 
 export function buildWorkspaceWsUrl(
   workspaceId: string,
-  channel: 'terminal' | 'run',
+  channel: 'terminal' | 'run' | 'device',
 ): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/ws/workspaces/${encodeURIComponent(workspaceId)}/${channel}`;
@@ -800,7 +839,8 @@ export async function fetchGitLog(
   workspaceId: string,
   limit = 40,
 ): Promise<{ commits: GitCommitEntry[] }> {
-  const res = await fetch(`${gitBase(workspaceId)}/log?limit=${limit}`);
+  const qs = new URLSearchParams({ limit: String(limit) });
+  const res = await fetch(`${gitBase(workspaceId)}/log?${qs.toString()}`);
   return parseJsonResponse(res);
 }
 
@@ -952,3 +992,72 @@ export async function gitStashAction(
   });
   return parseJsonResponse(res);
 }
+
+export interface ShortcutInputFilePayload {
+  name: string;
+  content: string;
+  encoding?: 'utf8' | 'base64';
+}
+
+export interface ShortcutJobEntry {
+  jobId: string;
+  workspaceId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  script: string | null;
+  hasInlineCode: boolean;
+  args: string[];
+  inputFiles: string[];
+  createdAt: number;
+  finishedAt: number | null;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  output: string;
+  background: boolean;
+  statusUrl: string;
+  timedOutWaiting?: boolean;
+}
+
+export async function runWorkspaceShortcutRemote(
+  workspaceId: string,
+  params: {
+    script?: string;
+    code?: string;
+    args?: string[];
+    stdin?: string;
+    files?: ShortcutInputFilePayload[];
+    background?: boolean;
+    timeoutMs?: number;
+  },
+): Promise<ShortcutJobEntry> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/shortcuts/run`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+  );
+  return parseJsonResponse(res);
+}
+
+export async function fetchShortcutJobsRemote(
+  workspaceId: string,
+): Promise<{ jobs: ShortcutJobEntry[] }> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/shortcuts/jobs`,
+  );
+  return parseJsonResponse(res);
+}
+
+export async function cancelShortcutJobRemote(
+  workspaceId: string,
+  jobId: string,
+): Promise<ShortcutJobEntry> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/shortcuts/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+  return parseJsonResponse(res);
+}
+

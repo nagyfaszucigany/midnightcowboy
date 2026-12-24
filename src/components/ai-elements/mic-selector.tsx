@@ -228,7 +228,6 @@ export const MicSelectorTrigger = ({
       resizeObserver.observe(ref.current);
     }
 
-    // Clean up the observer when component unmounts
     return () => {
       resizeObserver.disconnect();
     };

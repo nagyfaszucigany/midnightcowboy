@@ -53,6 +53,14 @@ const FILE_LANGUAGES = new Map<string, string>([
   ['dart', 'Dart'],
   ['lua', 'Lua'],
   ['nix', 'Nix'],
+  ['zig', 'Zig'],
+  ['fut', 'Futhark'],
+  ['csv', 'CSV'],
+  ['graphql', 'GraphQL'],
+  ['gql', 'GraphQL'],
+  ['proto', 'Protobuf'],
+  ['wasm', 'WebAssembly'],
+  ['pyi', 'Python'],
   ['xml', 'XML'],
   ['svg', 'XML'],
   ['txt', 'Text'],
@@ -73,19 +81,41 @@ export function getOwnFile(
   return hasOwnFile(files, name) ? files![name] : undefined;
 }
 
+const PACKAGER_FILES = new Set([
+  'pyproject.toml',
+  'uv.lock',
+  'requirements.txt',
+  'package.json',
+  'package-lock.json',
+  'Cargo.toml',
+  'Cargo.lock',
+  'go.mod',
+  'go.sum',
+]);
+
 export function getFileCategory(fileName: string): 'root' | 'packager' {
-  return fileName === 'pyproject.toml' || fileName === 'uv.lock'
-    ? 'packager'
-    : 'root';
+  const base = fileName.replace(/\\/g, '/').split('/').pop() ?? fileName;
+  return PACKAGER_FILES.has(base) ? 'packager' : 'root';
 }
 
 export function isPreviewAssetFile(fileName: string): boolean {
   const lower = fileName.toLowerCase();
   return (
     PREVIEW_ASSET_FILES.has(lower) ||
+    lower.endsWith('.html') ||
+    lower.endsWith('.htm') ||
     lower.endsWith('.css') ||
     lower.endsWith('.js') ||
-    lower.endsWith('.mjs')
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.cjs') ||
+    lower.endsWith('.json') ||
+    lower.endsWith('.svg') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.gif') ||
+    lower.endsWith('.webp') ||
+    lower.endsWith('.ico')
   );
 }
 
@@ -101,11 +131,14 @@ function validateFileNameSyntax(rawName: string): FileNameValidation {
     };
   }
 
-  const fileName = rawName
-    .trim()
+  const trimmedRaw = rawName.trim();
+  if (trimmedRaw.endsWith('/')) {
+    return { ok: false, error: 'A fájlnév nem végződhet "/" jellel.' };
+  }
+
+  const fileName = trimmedRaw
     .replace(/^\.\//, '')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '');
+    .replace(/^\/+/, '');
 
   if (!fileName) {
     return { ok: false, error: 'Adj meg egy érvényes fájlnevet.' };
@@ -148,16 +181,15 @@ export function validateNewFileName(
   const result = validateFileNameSyntax(rawName);
   if (!result.ok) return result;
 
-  const lower = result.fileName.toLowerCase();
+  const target = result.fileName;
 
   for (const existing of Object.keys(existingFiles)) {
-    const existingLower = existing.toLowerCase();
-    if (existingLower === lower) {
+    if (existing === target) {
       return { ok: false, error: `A(z) „${existing}” már létezik.` };
     }
     if (
-      existingLower.startsWith(`${lower}/`) ||
-      lower.startsWith(`${existingLower}/`)
+      existing.startsWith(`${target}/`) ||
+      target.startsWith(`${existing}/`)
     ) {
       return {
         ok: false,
@@ -238,21 +270,20 @@ export function prioritizeWorkspaceFilesForAgent(
 }
 
 export function getLanguageForFile(fileName: string): string {
-  const lower = fileName.toLowerCase();
+  const normalized = fileName.replace(/\\/g, '/').trim();
+  const baseName = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
 
-  if (lower === 'dockerfile') return 'Dockerfile';
-  if (lower === '.replit') return 'TOML';
-  if (lower === '.env' || lower.startsWith('.env.')) return 'Env';
-  if (lower === '.gitignore' || lower.startsWith('.prettierignore')) {
-    return lower === '.gitignore' || lower === '.prettierignore'
-      ? 'Ignore'
-      : 'Text';
+  if (baseName === 'dockerfile' || baseName.startsWith('dockerfile.')) return 'Dockerfile';
+  if (baseName === '.replit') return 'TOML';
+  if (baseName === '.env' || baseName.startsWith('.env.')) return 'Env';
+  if (baseName === '.gitignore' || baseName === '.prettierignore') {
+    return 'Ignore';
   }
 
-  const lastDot = lower.lastIndexOf('.');
+  const lastDot = baseName.lastIndexOf('.');
   if (lastDot <= 0) return 'Text';
 
-  return FILE_LANGUAGES.get(lower.slice(lastDot + 1)) ?? 'Text';
+  return FILE_LANGUAGES.get(baseName.slice(lastDot + 1)) ?? 'Text';
 }
 
 export function computeCursorPosition(
@@ -267,13 +298,29 @@ export function computeCursorPosition(
   let lineStart = 0;
 
   for (let index = 0; index < position; index += 1) {
-    if (content.charCodeAt(index) === 10) {
+    const code = content.charCodeAt(index);
+    if (code === 13) {
+      if (index + 1 < position && content.charCodeAt(index + 1) === 10) {
+        index += 1;
+      }
+      line += 1;
+      lineStart = index + 1;
+    } else if (code === 10) {
       line += 1;
       lineStart = index + 1;
     }
   }
 
-  return { line, col: position - lineStart + 1 };
+  let col = 1;
+  let cursor = lineStart;
+  while (cursor < position) {
+    const cp = content.codePointAt(cursor);
+    if (cp === undefined) break;
+    cursor += cp > 0xffff ? 2 : 1;
+    col += 1;
+  }
+
+  return { line, col };
 }
 
 const PREVIEW_ORIGIN = 'https://workspace-preview.invalid';
@@ -524,8 +571,16 @@ function tokenizeJavaScript(source: string): JavaScriptToken[] {
       }
 
       if (character === '/' && source[index + 1] === '/') {
-        const newline = source.indexOf('\n', index + 2);
-        index = newline === -1 ? source.length : newline;
+        index += 2;
+        while (
+          index < source.length &&
+          source[index] !== '\n' &&
+          source[index] !== '\r' &&
+          source[index] !== '\u2028' &&
+          source[index] !== '\u2029'
+        ) {
+          index += 1;
+        }
         continue;
       }
 
@@ -551,10 +606,13 @@ function tokenizeJavaScript(source: string): JavaScriptToken[] {
 
       if (character === '`') {
         const start = index;
+        const rawStart = index + 1;
         scanTemplate();
+        const rawBody = source.slice(rawStart, index - 1);
+        const isPlainTemplate = !/(?<!\\)\$\{/.test(rawBody);
         tokens.push({
-          kind: 'literal',
-          value: '',
+          kind: isPlainTemplate ? 'string' : 'literal',
+          value: isPlainTemplate ? rawBody : '',
           start,
           end: index,
         });
@@ -1160,7 +1218,8 @@ function makeConsoleBridgeScript(
   var own = function (object, key) {
     return Object.prototype.hasOwnProperty.call(object, key);
   };
-  var inspect = function (value, seen) {
+  var inspect = function (value, seen, depth) {
+    var currentDepth = depth || 0;
     try {
       if (value === undefined) return 'undefined';
       if (value === null) return 'null';
@@ -1187,24 +1246,31 @@ function makeConsoleBridgeScript(
       if (tag === '[object Date]') {
         return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
       }
+      if (currentDepth >= 4) return Array.isArray(value) ? '[Array]' : '[Object]';
       if (seen.has(value)) return '[Circular]';
       seen.add(value);
       try {
         if (Array.isArray(value)) {
-          return '[' + value.map(function (entry) {
-            return inspect(entry, seen);
-          }).join(', ') + ']';
+          var slice = value.slice(0, 50);
+          var arrOut = slice.map(function (entry) {
+            return inspect(entry, seen, currentDepth + 1);
+          }).join(', ');
+          if (value.length > 50) arrOut += ', ... (' + (value.length - 50) + ' more)';
+          return '[' + arrOut + ']';
         }
         var keys = Object.keys(value);
-        return '{' + keys.map(function (key) {
+        var shownKeys = keys.slice(0, 50);
+        var objOut = shownKeys.map(function (key) {
           var entry;
           try {
-            entry = inspect(value[key], seen);
+            entry = inspect(value[key], seen, currentDepth + 1);
           } catch (_) {
             entry = '[Uninspectable]';
           }
           return JSON.stringify(key) + ': ' + entry;
-        }).join(', ') + '}';
+        }).join(', ');
+        if (keys.length > 50) objOut += ', ... (' + (keys.length - 50) + ' more)';
+        return '{' + objOut + '}';
       } finally {
         seen.delete(value);
       }
@@ -1217,7 +1283,7 @@ function makeConsoleBridgeScript(
     if (!values.length) return '';
     if (typeof values[0] !== 'string') {
       return values.map(function (value) {
-        return inspect(value, new Set());
+        return inspect(value, new Set(), 0);
       }).join(' ');
     }
     var next = 1;
@@ -1234,13 +1300,13 @@ function makeConsoleBridgeScript(
         if (specifier === '%i') {
           return typeof value === 'bigint' ? String(value) + 'n' : String(parseInt(String(value), 10));
         }
-        return inspect(value, new Set());
+        return inspect(value, new Set(), 0);
       } catch (_) {
         return '[Uninspectable]';
       }
     });
     while (next < values.length) {
-      text += ' ' + inspect(values[next++], new Set());
+      text += ' ' + inspect(values[next++], new Set(), 0);
     }
     return text;
   };
@@ -1283,6 +1349,7 @@ function makeConsoleBridgeScript(
     } catch (_) {}
     return value;
   };
+  var workerBlobCache = Object.create(null);
   var toWorkerUrl = function (value) {
     var resolved = resolveAsset(value);
     if (
@@ -1292,20 +1359,27 @@ function makeConsoleBridgeScript(
       typeof URL !== 'undefined' &&
       typeof URL.createObjectURL === 'function'
     ) {
+      if (own(workerBlobCache, resolved)) return workerBlobCache[resolved];
       var comma = resolved.indexOf(',');
       if (comma !== -1) {
         var meta = resolved.slice(5, comma);
-        var payload = resolved.slice(comma + 1);
+        var rawPayload = resolved.slice(comma + 1);
+        var hashIndex = rawPayload.indexOf('#');
+        var payload = hashIndex === -1 ? rawPayload : rawPayload.slice(0, hashIndex);
         var mime = meta.split(';')[0] || 'text/javascript';
+        var objectUrl;
         if (/;base64(?:;|$)/i.test(meta)) {
           var binary = atob(payload);
           var bytes = new Uint8Array(binary.length);
           for (var i = 0; i < binary.length; i++) {
             bytes[i] = binary.charCodeAt(i);
           }
-          return URL.createObjectURL(new Blob([bytes], { type: mime }));
+          objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        } else {
+          objectUrl = URL.createObjectURL(new Blob([decodeURIComponent(payload)], { type: mime }));
         }
-        return URL.createObjectURL(new Blob([decodeURIComponent(payload)], { type: mime }));
+        workerBlobCache[resolved] = objectUrl;
+        return objectUrl;
       }
     }
     return resolved;
@@ -1482,7 +1556,9 @@ function decodeHtmlEntities(raw: string): string {
       if (named !== undefined) {
         const value =
           HTML_NAMED_ENTITIES.get(named) ??
-          HTML_NAMED_ENTITIES.get(named.toLowerCase());
+          (named === named.toUpperCase()
+            ? HTML_NAMED_ENTITIES.get(named.toLowerCase())
+            : undefined);
         if (value !== undefined) return value;
       }
       return match;
@@ -2143,7 +2219,7 @@ export function bundleWebPreviewHtml(
     let url: string;
 
     if (target.name.toLowerCase().endsWith('.css')) {
-      if (cssInProgress.has(target.name)) {
+      if (cssInProgress.has(target.name) || cssInProgress.size >= 20) {
         url = textDataUrl('', 'text/css');
       } else {
         const existing = transformedCss.get(target.name);
@@ -2173,8 +2249,12 @@ export function bundleWebPreviewHtml(
       url = textDataUrl(file.content, getMimeType(target.name));
     }
 
-    assetUrls[target.url.href] = url;
-    assetUrls[getWorkspaceFileUrl(target.name)] = url;
+    const withoutHash = new URL(target.url.href);
+    withoutHash.hash = '';
+    assetUrls[withoutHash.href] = url;
+    if (!Object.prototype.hasOwnProperty.call(assetUrls, getWorkspaceFileUrl(target.name))) {
+      assetUrls[getWorkspaceFileUrl(target.name)] = url;
+    }
 
     return target.url.hash ? `${url}${target.url.hash}` : url;
   };
@@ -3167,12 +3247,28 @@ export function executeShellCommand(
 
         if (parsed.operands.length) {
           for (const target of parsed.operands) {
+            const trimmedTarget = target.trim().replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
             const result = readFile(target);
 
-            if (!result.file || !result.fileName) {
-              errors.push(`ls: cannot access '${target}': ${result.error}`);
-            } else {
+            if (result.file && result.fileName) {
               names.push(result.fileName);
+            } else if (trimmedTarget) {
+              const prefix = `${trimmedTarget}/`;
+              const dirMatches = Object.keys(files)
+                .filter((name) => name.startsWith(prefix))
+                .filter((name) => parsed.flags.has('a') || !name.slice(prefix.length).startsWith('.'))
+                .sort((a, b) => a.localeCompare(b));
+              if (dirMatches.length > 0) {
+                names.push(...dirMatches);
+              } else {
+                errors.push(`ls: cannot access '${target}': ${result.error || 'No such file or directory'}`);
+              }
+            } else {
+              names.push(
+                ...Object.keys(files)
+                  .filter((name) => parsed.flags.has('a') || !name.startsWith('.'))
+                  .sort((a, b) => a.localeCompare(b)),
+              );
             }
           }
         } else {
@@ -3449,6 +3545,7 @@ export function executeShellCommand(
         if (parsed.error) return shellFailure(parsed.error, 2);
 
         const force = parsed.flags.has('f');
+        const recursive = parsed.flags.has('r') || parsed.flags.has('R');
 
         if (!parsed.operands.length) {
           return force ? shellSuccess() : shellFailure('rm: missing operand');
@@ -3457,6 +3554,18 @@ export function executeShellCommand(
         const errors: string[] = [];
 
         for (const target of parsed.operands) {
+          const dirPrefixTarget = target.trim().replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+          if (recursive && dirPrefixTarget && !dirPrefixTarget.includes('..') && !hasOwnFile(files, dirPrefixTarget)) {
+            const prefix = `${dirPrefixTarget}/`;
+            const nested = Object.keys(files).filter((name) => name.startsWith(prefix));
+            if (nested.length > 0) {
+              for (const nestedName of nested) {
+                applyMutation({ type: 'delete', fileName: nestedName });
+              }
+              continue;
+            }
+          }
+
           const validated = resolveName(target, false);
 
           if (!validated.ok) {
@@ -3919,6 +4028,15 @@ export function detectProjectRunCommand(
   const firstPy = names.find((n) => n.endsWith('.py'));
   if (firstPy) return `python3 -u "${firstPy}"`;
 
+  const firstJs = names.find((n) => /\.(?:mjs|cjs|js)$/i.test(n));
+  if (firstJs) return `node "${firstJs}"`;
+
+  const firstTs = names.find((n) => /\.tsx?$/i.test(n));
+  if (firstTs) return `npx tsx "${firstTs}"`;
+
+  const firstGo = names.find((n) => n.endsWith('.go'));
+  if (firstGo) return `go run "${firstGo}"`;
+
   const firstZig = names.find((n) => n.endsWith('.zig'));
   if (firstZig) return `zig run "${firstZig}"`;
 
@@ -4017,7 +4135,6 @@ export function parseAgentFileEdits(responseText: string): {
     body: string,
     partial: boolean,
   ): void => {
-    const key = fileName.toLowerCase();
     const edit: AgentFileEdit = {
       fileName,
       content: stripOptionalFences(body, partial).replace(
@@ -4027,7 +4144,7 @@ export function parseAgentFileEdits(responseText: string): {
     };
 
     if (partial) edit.partial = true;
-    edits.set(key, edit);
+    edits.set(fileName, edit);
   };
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -4172,6 +4289,13 @@ export function validateEnvVarKey(
     };
   }
 
+  if (key.length > 128) {
+    return {
+      ok: false,
+      error: 'A változó kulcsa legfeljebb 128 karakter lehet.',
+    };
+  }
+
   return { ok: true, key };
 }
 
@@ -4257,6 +4381,9 @@ export function normalizeAndValidatePublishDomain(
 
   if (
     hostname.length > 253 ||
+    /^\d+$/.test(hostname) ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(hostname) ||
+    /\.\d+$/.test(hostname) ||
     (hostname !== 'localhost' &&
       !slugExpression.test(hostname) &&
       !domainExpression.test(hostname))
@@ -4272,6 +4399,17 @@ export function normalizeAndValidatePublishDomain(
       ok: false,
       error: 'Adj meg érvényes portszámot a kettőspont után.',
     };
+  }
+
+  const portMatch = withoutScheme.match(/:(\d+)$/);
+  if (portMatch) {
+    const portNum = Number(portMatch[1]);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return {
+        ok: false,
+        error: 'A portszámnak 1 és 65535 közé kell esnie.',
+      };
+    }
   }
 
   const host = parsed.port ? `${hostname}:${parsed.port}` : hostname;
@@ -4420,3 +4558,299 @@ export function encodePkcs8PrivateKeyPem(pkcs8: Uint8Array): string {
   const wrapped = b64.match(/.{1,64}/g)?.join('\n') ?? b64;
   return `-----BEGIN PRIVATE KEY-----\n${wrapped}\n-----END PRIVATE KEY-----`;
 }
+
+export type BulkSecretFormat = 'json' | 'env';
+
+export interface ParsedBulkSecretEntry {
+  key: string;
+  value: string;
+}
+
+export type BulkSecretParseResult =
+  | {
+      ok: true;
+      format: BulkSecretFormat;
+      entries: ParsedBulkSecretEntry[];
+      formatted: string;
+    }
+  | {
+      ok: false;
+      format: BulkSecretFormat;
+      error: string;
+    };
+
+function formatEnvValue(value: string): string {
+  if (value === '') return '""';
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(value) && !value.includes('#')) {
+    return value;
+  }
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+  return `"${escaped}"`;
+}
+
+export function formatBulkSecrets(
+  entries: ParsedBulkSecretEntry[],
+  format: BulkSecretFormat,
+): string {
+  if (format === 'json') {
+    const obj: Record<string, string> = {};
+    for (const entry of entries) {
+      obj[entry.key] = entry.value;
+    }
+    return JSON.stringify(obj, null, 2);
+  }
+  return entries.map((entry) => `${entry.key}=${formatEnvValue(entry.value)}`).join('\n');
+}
+
+function unescapeDoubleQuotedEnv(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch !== '\\' || i + 1 >= raw.length) {
+      out += ch;
+      continue;
+    }
+    const next = raw[i + 1]!;
+    i += 1;
+    if (next === 'n') out += '\n';
+    else if (next === 'r') out += '\r';
+    else if (next === 't') out += '\t';
+    else if (next === '"') out += '"';
+    else if (next === '\\') out += '\\';
+    else out += next;
+  }
+  return out;
+}
+
+function stripTrailingEnvComment(raw: string): string {
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trimEnd();
+}
+
+function stringifyJsonSecretValue(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return JSON.stringify(val);
+}
+
+function detectBulkFormat(trimmed: string, preferred: 'auto' | BulkSecretFormat): BulkSecretFormat {
+  if (preferred !== 'auto') return preferred;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return 'json';
+  }
+  return 'env';
+}
+
+export function parseBulkSecretsInput(
+  raw: string,
+  preferred: 'auto' | BulkSecretFormat = 'auto',
+): BulkSecretParseResult {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const trimmed = normalized.trim();
+  const detected = detectBulkFormat(trimmed, preferred);
+
+  if (!trimmed) {
+    return {
+      ok: true,
+      format: detected,
+      entries: [],
+      formatted: detected === 'json' ? '{}' : '',
+    };
+  }
+
+  if (detected === 'json') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {
+        ok: false,
+        format: 'json',
+        error: 'Érvénytelen JSON szintaxis. Használj {"KULCS": "érték"} formátumot.',
+      };
+    }
+
+    const rawPairs: Array<{ key: string; value: unknown }> = [];
+    if (Array.isArray(parsed)) {
+      for (let i = 0; i < parsed.length; i += 1) {
+        const item = parsed[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return {
+            ok: false,
+            format: 'json',
+            error: `A(z) ${i + 1}. tömbelemnek objektumnak kell lennie ("key" és "value" mezőkkel).`,
+          };
+        }
+        const record = item as Record<string, unknown>;
+        const k = record.key ?? record.name;
+        if (typeof k !== 'string') {
+          return {
+            ok: false,
+            format: 'json',
+            error: `A(z) ${i + 1}. elemből hiányzik a szöveges "key" mező.`,
+          };
+        }
+        rawPairs.push({ key: k, value: record.value ?? '' });
+      }
+    } else if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        rawPairs.push({ key: k, value: v });
+      }
+    } else {
+      return {
+        ok: false,
+        format: 'json',
+        error: 'A JSON tartalomnak kulcs-érték objektumnak (pl. {"API_KEY": "..."}) kell lennie.',
+      };
+    }
+
+    const byKey = new Map<string, ParsedBulkSecretEntry>();
+    for (const pair of rawPairs) {
+      const check = validateEnvVarKey(pair.key);
+      if (!check.ok) {
+        return {
+          ok: false,
+          format: 'json',
+          error: `Érvénytelen kulcs (${pair.key}): ${check.error}`,
+        };
+      }
+      byKey.set(check.key, {
+        key: check.key,
+        value: stringifyJsonSecretValue(pair.value),
+      });
+    }
+
+    const entries = Array.from(byKey.values());
+    return {
+      ok: true,
+      format: 'json',
+      entries,
+      formatted: formatBulkSecrets(entries, 'json'),
+    };
+  }
+
+  const byKey = new Map<string, ParsedBulkSecretEntry>();
+  let idx = 0;
+  let lineNo = 1;
+  const len = normalized.length;
+
+  while (idx < len) {
+    while (idx < len && (normalized[idx] === ' ' || normalized[idx] === '\t')) {
+      idx += 1;
+    }
+    if (idx >= len) break;
+    if (normalized[idx] === '\n') {
+      idx += 1;
+      lineNo += 1;
+      continue;
+    }
+    if (normalized[idx] === '#') {
+      while (idx < len && normalized[idx] !== '\n') idx += 1;
+      continue;
+    }
+
+    const currentLine = lineNo;
+    if (normalized.startsWith('export', idx) && /[ \t]/.test(normalized[idx + 6] ?? '')) {
+      idx += 6;
+      while (idx < len && (normalized[idx] === ' ' || normalized[idx] === '\t')) {
+        idx += 1;
+      }
+    }
+
+    const eqIdx = normalized.indexOf('=', idx);
+    const nlIdx = normalized.indexOf('\n', idx);
+    if (eqIdx === -1 || (nlIdx !== -1 && eqIdx > nlIdx)) {
+      return {
+        ok: false,
+        format: 'env',
+        error: `Hiányzó "=" jel a(z) ${currentLine}. sorban (.env formátum: KULCS=érték).`,
+      };
+    }
+
+    const rawKey = normalized.slice(idx, eqIdx);
+    const keyCheck = validateEnvVarKey(rawKey);
+    if (!keyCheck.ok) {
+      return {
+        ok: false,
+        format: 'env',
+        error: `${currentLine}. sor (${rawKey.trim()}): ${keyCheck.error}`,
+      };
+    }
+
+    idx = eqIdx + 1;
+    while (idx < len && (normalized[idx] === ' ' || normalized[idx] === '\t')) {
+      idx += 1;
+    }
+
+    let value = '';
+    const quote = normalized[idx];
+    if (quote === '"' || quote === "'") {
+      idx += 1;
+      const start = idx;
+      let closed = false;
+      while (idx < len) {
+        const ch = normalized[idx]!;
+        if (ch === '\n') lineNo += 1;
+        if (quote === '"' && ch === '\\' && idx + 1 < len) {
+          if (normalized[idx + 1] === '\n') lineNo += 1;
+          idx += 2;
+          continue;
+        }
+        if (ch === quote) {
+          const inner = normalized.slice(start, idx);
+          value = quote === '"' ? unescapeDoubleQuotedEnv(inner) : inner;
+          idx += 1;
+          closed = true;
+          break;
+        }
+        idx += 1;
+      }
+      if (!closed) {
+        return {
+          ok: false,
+          format: 'env',
+          error: `Lezáratlan idézőjel a(z) ${currentLine}. sorban (${keyCheck.key}).`,
+        };
+      }
+      while (idx < len && (normalized[idx] === ' ' || normalized[idx] === '\t')) {
+        idx += 1;
+      }
+      if (idx < len && normalized[idx] === '#') {
+        while (idx < len && normalized[idx] !== '\n') idx += 1;
+      }
+      if (idx < len && normalized[idx] !== '\n') {
+        return {
+          ok: false,
+          format: 'env',
+          error: `Váratlan karakter az idézőjel után a(z) ${currentLine}. sorban (${keyCheck.key}).`,
+        };
+      }
+    } else {
+      const endOfLine = normalized.indexOf('\n', idx);
+      const rawLineVal = endOfLine === -1 ? normalized.slice(idx) : normalized.slice(idx, endOfLine);
+      value = stripTrailingEnvComment(rawLineVal);
+      idx = endOfLine === -1 ? len : endOfLine;
+    }
+
+    byKey.set(keyCheck.key, { key: keyCheck.key, value });
+  }
+
+  const entries = Array.from(byKey.values());
+  return {
+    ok: true,
+    format: 'env',
+    entries,
+    formatted: formatBulkSecrets(entries, 'env'),
+  };
+}
+

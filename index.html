@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -32,44 +32,6 @@
         } catch (e) {
           document.documentElement.classList.add('dark');
         }
-        var prevent = function (event) {
-          if (event.touches && event.touches.length > 1) {
-            event.preventDefault();
-          }
-        };
-        document.addEventListener('gesturestart', function (event) {
-          event.preventDefault();
-        });
-        document.addEventListener('gesturechange', function (event) {
-          event.preventDefault();
-        });
-        document.addEventListener('gestureend', function (event) {
-          event.preventDefault();
-        });
-        document.addEventListener('touchmove', prevent, { passive: false });
-        document.addEventListener(
-          'wheel',
-          function (event) {
-            if (event.ctrlKey || event.metaKey) {
-              event.preventDefault();
-            }
-          },
-          { passive: false },
-        );
-        var isEditable = function (target) {
-          if (!target || !target.tagName) return false;
-          var tag = target.tagName.toUpperCase();
-          return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable === true;
-        };
-        document.addEventListener(
-          'touchstart',
-          function (event) {
-            if (event.touches && event.touches.length > 1 && !isEditable(event.target)) {
-              event.preventDefault();
-            }
-          },
-          { passive: false },
-        );
       })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />

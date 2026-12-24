@@ -650,7 +650,6 @@ export function GitPane({
                 />
               )}
 
-              {/* Conflicted */}
               {status.conflicted.length > 0 && (
                 <div className="space-y-1">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-400 px-1">
@@ -1312,7 +1311,6 @@ export function GitPane({
                 ))}
               </div>
 
-              {/* Author Config */}
               <div className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-surface)] p-3 space-y-2.5">
                 <div className="text-xs font-semibold">Szerző beállítások (git config)</div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

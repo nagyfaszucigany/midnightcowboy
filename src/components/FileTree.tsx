@@ -17,6 +17,13 @@ import {
   FileTreeName,
 } from '@/components/ai-elements/file-tree';
 import { useDismissOnOutsideClick } from '../lib/useOutsideClick';
+import {
+  ensureDirectoryPermission,
+  listBookmarkFiles,
+  supportsDirectoryBookmarks,
+  type ExternalBookmarkFileItem,
+  type ExternalFolderBookmark,
+} from '../lib/externalFiles';
 import { hasOwnFile } from '../lib/workspaceLogic';
 import type { WorkspaceFile } from '../types/workspace';
 import { FileTypeGlyph } from './FileIcons';
@@ -36,6 +43,17 @@ interface FileTreeProps {
   revealNonce?: number;
   onRefreshFiles?: () => void;
   isRefreshingFiles?: boolean;
+  bookmarks?: ExternalFolderBookmark[];
+  externalLinkedFiles?: Record<string, { bookmarkId: string; bookmarkName: string; relPath: string }>;
+  onAddBookmark?: () => Promise<void> | void;
+  onRemoveBookmark?: (id: string) => Promise<void> | void;
+  onOpenExternalBookmarkFile?: (
+    bookmark: ExternalFolderBookmark,
+    item: ExternalBookmarkFileItem,
+  ) => Promise<void> | void;
+  onSaveBackExternalFile?: (fileName: string) => Promise<void> | void;
+  onImportFromFilesApp?: (imported: Array<{ name: string; content: string }>) => Promise<void> | void;
+  onExportFile?: (fileName: string) => Promise<void> | void;
 }
 
 interface MenuState {
@@ -278,6 +296,14 @@ export function FileTree({
   revealNonce = 0,
   onRefreshFiles,
   isRefreshingFiles = false,
+  bookmarks = [],
+  externalLinkedFiles = {},
+  onAddBookmark,
+  onRemoveBookmark,
+  onOpenExternalBookmarkFile,
+  onSaveBackExternalFile,
+  onImportFromFilesApp,
+  onExportFile,
 }: FileTreeProps) {
   const createErrorId = useId();
 
@@ -289,6 +315,14 @@ export function FileTree({
   const [newFileName, setNewFileName] = useState('');
   const [createError, setCreateError] = useState('');
   const [openMenu, setOpenMenu] = useState<MenuState | null>(null);
+  const [expandedBookmarkIds, setExpandedBookmarkIds] = useState<Record<string, boolean>>({});
+  const [bookmarkFilesById, setBookmarkFilesById] = useState<
+    Record<string, ExternalBookmarkFileItem[]>
+  >({});
+  const [bookmarkLoadingId, setBookmarkLoadingId] = useState<string | null>(null);
+  const [bookmarkError, setBookmarkError] = useState<string>('');
+  const filesAppInputRef = useRef<HTMLInputElement>(null);
+  const canUseDirBookmarks = supportsDirectoryBookmarks();
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => {
     const initial = new Set<string>([PACKAGER_FOLDER_PATH]);
     for (const key of Object.keys(files)) {
@@ -426,7 +460,6 @@ export function FileTree({
     };
   }, [preparedFiles, normalizedQuery]);
 
-  // Keep track of all valid folder paths so clicking a folder toggles expansion cleanly
   knownFolderPathsRef.current = allFolderPaths;
 
   const effectiveExpandedPaths = useMemo(() => {
@@ -771,10 +804,191 @@ export function FileTree({
             )}
           </AiFileTree>
         ) : (
-          <div className="py-10 px-4 text-center text-xs text-[var(--ide-text-muted)]">
+          <div className="py-8 px-4 text-center text-xs text-[var(--ide-text-muted)]">
             {totalFileCount === 0 && !normalizedQuery
               ? 'Még nincsenek fájlok ebben a munkaterületben. Kattints az Új fájl gombra a létrehozáshoz.'
               : `Nincs a(z) \u201e${query}\u201d keresésnek megfelelő fájl.`}
+          </div>
+        )}
+
+        {(onImportFromFilesApp || onAddBookmark) && (
+          <div className="mt-3 border-t border-[var(--ide-border-subtle)] px-2 pt-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+                Fájlok app és külső mappák
+              </span>
+              <div className="flex items-center gap-1.5">
+                {onImportFromFilesApp && (
+                  <>
+                    <input
+                      ref={filesAppInputRef}
+                      type="file"
+                      multiple
+                      onChange={async (e) => {
+                        const selected = e.target.files;
+                        if (!selected || selected.length === 0) return;
+                        setBookmarkError('');
+                        try {
+                          const imported: Array<{ name: string; content: string }> = [];
+                          for (const file of Array.from(selected).slice(0, 20)) {
+                            if (file.size > 1024 * 1024) {
+                              throw new Error(`A fájl túl nagy (${file.name}, max 1 MB).`);
+                            }
+                            imported.push({
+                              name: file.name,
+                              content: await file.text(),
+                            });
+                          }
+                          await onImportFromFilesApp(imported);
+                        } catch (err) {
+                          setBookmarkError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Nem sikerült betölteni a Fájlok appból.',
+                          );
+                        } finally {
+                          e.target.value = '';
+                        }
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => filesAppInputRef.current?.click()}
+                      className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+                    >
+                      Megnyitás (Fájlok)
+                    </button>
+                  </>
+                )}
+                {onAddBookmark && canUseDirBookmarks && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setBookmarkError('');
+                      try {
+                        await onAddBookmark();
+                      } catch (err) {
+                        setBookmarkError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Nem sikerült hozzáadni a mappakönyvjelzőt.',
+                        );
+                      }
+                    }}
+                    className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer whitespace-nowrap"
+                  >
+                    + Mappa könyvjelző
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {bookmarkError && (
+              <p role="alert" className="text-[11px] text-[var(--ide-red)]">
+                {bookmarkError}
+              </p>
+            )}
+
+            {bookmarks.length > 0 ? (
+              <div className="space-y-1.5">
+                {bookmarks.map((bm) => {
+                  const isOpen = Boolean(expandedBookmarkIds[bm.id]);
+                  const items = bookmarkFilesById[bm.id] ?? [];
+                  const isLoading = bookmarkLoadingId === bm.id;
+                  return (
+                    <div
+                      key={bm.id}
+                      className="rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-2 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nextOpen = !isOpen;
+                            setExpandedBookmarkIds((prev) => ({ ...prev, [bm.id]: nextOpen }));
+                            if (!nextOpen) return;
+                            setBookmarkLoadingId(bm.id);
+                            setBookmarkError('');
+                            try {
+                              const ok = await ensureDirectoryPermission(bm.handle, 'readwrite');
+                              if (!ok) {
+                                throw new Error('Nincs hozzáférési engedély a mappához.');
+                              }
+                              const listed = await listBookmarkFiles(bm.handle);
+                              setBookmarkFilesById((prev) => ({ ...prev, [bm.id]: listed }));
+                            } catch (err) {
+                              setBookmarkError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Nem sikerült listázni a külső mappa fájljait.',
+                              );
+                            } finally {
+                              setBookmarkLoadingId(null);
+                            }
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-[var(--ide-text-primary)] cursor-pointer"
+                        >
+                          <SvgIcon
+                            d={isOpen ? ICONS.chevronDown : ICONS.chevronRight}
+                            size={13}
+                            className="shrink-0 text-[var(--ide-text-muted)]"
+                          />
+                          <SvgIcon
+                            d={ICONS.folder}
+                            size={14}
+                            className="shrink-0 text-[var(--ide-accent)]"
+                          />
+                          <span className="truncate">{bm.name}</span>
+                        </button>
+                        {onRemoveBookmark && (
+                          <button
+                            type="button"
+                            aria-label={`${bm.name} könyvjelző eltávolítása`}
+                            onClick={() => void onRemoveBookmark(bm.id)}
+                            className="flex h-6 w-6 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer shrink-0"
+                          >
+                            <SvgIcon d={ICONS.trash} size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      {isOpen && (
+                        <div className="max-h-40 overflow-y-auto space-y-0.5 pl-3">
+                          {isLoading ? (
+                            <p className="py-1 text-[11px] text-[var(--ide-text-muted)]">
+                              Betöltés...
+                            </p>
+                          ) : items.length === 0 ? (
+                            <p className="py-1 text-[11px] text-[var(--ide-text-muted)]">
+                              Üres mappa
+                            </p>
+                          ) : (
+                            items.map((item) => (
+                              <button
+                                key={item.path}
+                                type="button"
+                                onClick={() => void onOpenExternalBookmarkFile?.(bm, item)}
+                                className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-[11px] text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                              >
+                                <FileTypeGlyph fileName={item.name} size={13} />
+                                <span className="truncate">{item.path}</span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px] leading-relaxed text-[var(--ide-text-muted)]">
+                {canUseDirBookmarks
+                  ? 'Tűzz ki külső mappát egyetlen kattintással a közvetlen szerkesztéshez, vagy nyiss meg fájlokat az Apple Fájlok appból.'
+                  : 'Nyiss meg fájlokat az Apple Fájlok / iCloud Drive választóból, majd szerkeszd és oszd meg őket vissza.'}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -787,7 +1001,7 @@ export function FileTree({
           onClick={(e) => e.stopPropagation()}
           onKeyDown={handleMenuKeyDown}
           style={{ top: activeMenuTarget.top, left: activeMenuTarget.left }}
-          className="menu-animate fixed z-50 w-40 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-1 shadow-xl"
+          className="menu-animate fixed z-50 w-52 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-1 shadow-xl"
         >
           <button
             ref={duplicateMenuItemRef}
@@ -803,6 +1017,36 @@ export function FileTree({
             <SvgIcon d={ICONS.duplicate} size={14} className="text-[var(--ide-text-muted)]" />
             Duplikálás
           </button>
+          {onExportFile && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = activeMenuTarget.fileName;
+                closeMenu(false);
+                void onExportFile(target);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            >
+              <SvgIcon d={ICONS.download} size={14} className="text-[var(--ide-text-muted)]" />
+              Export / Megosztás
+            </button>
+          )}
+          {onSaveBackExternalFile && externalLinkedFiles[activeMenuTarget.fileName] && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = activeMenuTarget.fileName;
+                closeMenu(false);
+                void onSaveBackExternalFile(target);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-[var(--ide-accent)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            >
+              <SvgIcon d={ICONS.folder} size={14} />
+              Mentés külső mappába
+            </button>
+          )}
           <button
             ref={deleteMenuItemRef}
             type="button"

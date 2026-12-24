@@ -114,7 +114,7 @@ export interface AgentFileEdit {
   fileName: string;
   content: string;
   applied?: boolean;
-  previousContent?: string;
+  previousContent?: string | null;
   partial?: boolean;
 }
 
@@ -183,7 +183,6 @@ export interface DeploymentRecord {
   slug?: string;
   url: string;
   directUrl?: string;
-  access: 'Public' | 'Private';
   deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
   publishedAt: number;
   buildCommand: string;
@@ -192,7 +191,6 @@ export interface DeploymentRecord {
   port?: number;
   pid?: number | null;
   buildLog?: string;
-  accessToken?: string;
   status?: 'Live' | 'Stopped' | 'Failed' | 'Superseded';
 }
 

@@ -104,11 +104,19 @@ interface PersistedSessionEntry {
   packages?: PersistedPackageManifest;
 }
 
+interface RunOutputSegment {
+  kind: 'stdout' | 'stderr';
+  data: string;
+  start: number;
+  end: number;
+}
+
 interface ActiveRunState {
   command: string;
   handle: CommandHandle;
   buffer: string;
   bufferTotal: number;
+  segments: RunOutputSegment[];
   listeners: Set<WebSocket>;
   status: 'running' | 'exited';
   exitCode: number | null;
@@ -159,7 +167,6 @@ interface WorkspaceDeploymentRecord {
   slug: string;
   url: string;
   directUrl: string;
-  access: 'Public' | 'Private';
   deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
   buildCommand: string;
   runCommand: string;
@@ -170,7 +177,6 @@ interface WorkspaceDeploymentRecord {
   buildLog: string;
   status: 'Live' | 'Stopped' | 'Failed' | 'Superseded';
   publishedAt: number;
-  accessToken?: string;
 }
 
 const NON_HTTP_PREVIEW_PORTS = new Set<number>([
@@ -198,6 +204,20 @@ const persistedIndex = new Map<string, PersistedSessionEntry>();
 const MAX_RUN_BUFFER_CHARS = 200_000;
 const activeRuns = new Map<string, ActiveRunState>();
 const deploymentsById = new Map<string, WorkspaceDeploymentRecord>();
+
+const VALID_SESSION_STATUSES = new Set<WorkspaceSession['status']>([
+  'ready',
+  'paused',
+  'running',
+  'terminated',
+]);
+
+let persistedIndexLoadedCleanly = true;
+let deploymentsIndexLoadedCleanly = true;
+let sessionWriteChain: Promise<void> = Promise.resolve();
+let sessionWritePending = false;
+let deploymentWriteChain: Promise<void> = Promise.resolve();
+let deploymentWritePending = false;
 
 class HttpStatusError extends Error {
   status: number;
@@ -232,7 +252,10 @@ function sanitizePackageManifest(
     nix: arr(r.nix),
     pythonVersions: arr(r.pythonVersions),
     runtimes: arr(r.runtimes),
-    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now(),
+    updatedAt:
+      typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
+        ? r.updatedAt
+        : Date.now(),
   };
 }
 
@@ -254,26 +277,76 @@ function sanitizeEditorState(raw: unknown): PersistedEditorState | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   const state: PersistedEditorState = {
-    updatedAt: Date.now(),
+    updatedAt:
+      typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
+        ? r.updatedAt
+        : Date.now(),
   };
+  const prioritizedFiles = new Set<string>();
   if (Array.isArray(r.tabs)) {
-    state.tabs = r.tabs
+    const seenTabIds = new Set<string>();
+    const rawTabs = r.tabs
       .filter((t): t is Record<string, unknown> => !!t && typeof t === 'object')
-      .slice(0, 40)
-      .map((t) => ({
-        id: typeof t.id === 'string' ? t.id.slice(0, 120) : '',
-        type: typeof t.type === 'string' ? t.type.slice(0, 40) : 'editor',
-        fileName:
-          typeof t.fileName === 'string' ? t.fileName.slice(0, 300) : undefined,
-        title: typeof t.title === 'string' ? t.title.slice(0, 120) : undefined,
-      }))
-      .filter((t) => Boolean(t.id));
+      .map((t) => {
+        const id = typeof t.id === 'string' && t.id.length > 0 && t.id.length <= 512 ? t.id : '';
+        const type =
+          typeof t.type === 'string' && t.type.length > 0 && t.type.length <= 64
+            ? t.type
+            : 'editor';
+        const fileName =
+          typeof t.fileName === 'string' && t.fileName.length > 0 && t.fileName.length <= 1024
+            ? t.fileName
+            : undefined;
+        const title =
+          typeof t.title === 'string' && t.title.length > 0 && t.title.length <= 240
+            ? t.title
+            : undefined;
+        return { id, type, fileName, title };
+      })
+      .filter((t) => {
+        if (!t.id || seenTabIds.has(t.id)) return false;
+        seenTabIds.add(t.id);
+        return true;
+      });
+
+    const requestedActiveId =
+      typeof r.activeTabId === 'string' && r.activeTabId.length > 0 && r.activeTabId.length <= 512
+        ? r.activeTabId
+        : undefined;
+    let keptTabs = rawTabs.slice(0, 100);
+    if (
+      requestedActiveId &&
+      rawTabs.some((t) => t.id === requestedActiveId) &&
+      !keptTabs.some((t) => t.id === requestedActiveId)
+    ) {
+      const activeEntry = rawTabs.find((t) => t.id === requestedActiveId);
+      if (activeEntry) {
+        keptTabs = [...keptTabs.slice(0, 99), activeEntry];
+      }
+    }
+    state.tabs = keptTabs;
+    for (const tab of keptTabs) {
+      if (tab.fileName) prioritizedFiles.add(tab.fileName);
+    }
   }
-  if (typeof r.activeTabId === 'string') {
-    state.activeTabId = r.activeTabId.slice(0, 120);
+  if (
+    typeof r.activeTabId === 'string' &&
+    r.activeTabId.length > 0 &&
+    r.activeTabId.length <= 512
+  ) {
+    if (!state.tabs || state.tabs.length === 0 || state.tabs.some((t) => t.id === r.activeTabId)) {
+      state.activeTabId = r.activeTabId;
+    } else {
+      state.activeTabId = state.tabs[0]?.id;
+    }
   }
-  if (typeof r.activeFileName === 'string') {
-    state.activeFileName = r.activeFileName.slice(0, 300);
+  if (
+    typeof r.activeFileName === 'string' &&
+    r.activeFileName.length > 0 &&
+    r.activeFileName.length <= 1024
+  ) {
+    state.activeFileName = r.activeFileName;
+    prioritizedFiles.add(r.activeFileName);
   }
   if (
     typeof r.previewPort === 'number' &&
@@ -284,8 +357,8 @@ function sanitizeEditorState(raw: unknown): PersistedEditorState | undefined {
   ) {
     state.previewPort = Math.trunc(r.previewPort);
   }
-  if (typeof r.previewSourceMode === 'string') {
-    state.previewSourceMode = r.previewSourceMode.slice(0, 32);
+  if (typeof r.previewSourceMode === 'string' && r.previewSourceMode.length <= 32) {
+    state.previewSourceMode = r.previewSourceMode;
   }
   if (
     r.cursorByFile &&
@@ -293,15 +366,28 @@ function sanitizeEditorState(raw: unknown): PersistedEditorState | undefined {
     !Array.isArray(r.cursorByFile)
   ) {
     const out: Record<string, { start: number; end: number }> = {};
-    for (const [k, v] of Object.entries(
-      r.cursorByFile as Record<string, unknown>,
-    ).slice(0, 80)) {
+    const entries = Object.entries(r.cursorByFile as Record<string, unknown>)
+      .filter(([k]) => k.length > 0 && k.length <= 1024)
+      .sort(([a], [b]) => {
+        const aPrio = prioritizedFiles.has(a) ? 0 : 1;
+        const bPrio = prioritizedFiles.has(b) ? 0 : 1;
+        return aPrio - bPrio;
+      })
+      .slice(0, 250);
+    for (const [k, v] of entries) {
       if (v && typeof v === 'object') {
         const c = v as { start?: unknown; end?: unknown };
-        if (typeof c.start === 'number' && typeof c.end === 'number') {
-          out[k.slice(0, 300)] = {
-            start: Math.max(0, Math.trunc(c.start)),
-            end: Math.max(0, Math.trunc(c.end)),
+        if (
+          typeof c.start === 'number' &&
+          typeof c.end === 'number' &&
+          Number.isFinite(c.start) &&
+          Number.isFinite(c.end)
+        ) {
+          const a = Math.max(0, Math.trunc(c.start));
+          const b = Math.max(0, Math.trunc(c.end));
+          out[k] = {
+            start: Math.min(a, b),
+            end: Math.max(a, b),
           };
         }
       }
@@ -314,11 +400,17 @@ function sanitizeEditorState(raw: unknown): PersistedEditorState | undefined {
     !Array.isArray(r.scrollByFile)
   ) {
     const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(
-      r.scrollByFile as Record<string, unknown>,
-    ).slice(0, 80)) {
+    const entries = Object.entries(r.scrollByFile as Record<string, unknown>)
+      .filter(([k]) => k.length > 0 && k.length <= 1024)
+      .sort(([a], [b]) => {
+        const aPrio = prioritizedFiles.has(a) ? 0 : 1;
+        const bPrio = prioritizedFiles.has(b) ? 0 : 1;
+        return aPrio - bPrio;
+      })
+      .slice(0, 250);
+    for (const [k, v] of entries) {
       if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
-        out[k.slice(0, 300)] = Math.round(v);
+        out[k] = Math.round(v);
       }
     }
     state.scrollByFile = out;
@@ -331,7 +423,11 @@ function loadPersistedIndex(): void {
     if (!fs.existsSync(SESSION_INDEX_FILE)) return;
     const raw = fs.readFileSync(SESSION_INDEX_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      persistedIndexLoadedCleanly = false;
+      console.error('Invalid workspace session index format; refusing to overwrite existing file.');
+      return;
+    }
     for (const [key, val] of Object.entries(parsed)) {
       if (
         val &&
@@ -339,15 +435,24 @@ function loadPersistedIndex(): void {
         typeof (val as { sandboxId?: unknown }).sandboxId === 'string'
       ) {
         const entry = val as PersistedSessionEntry;
+        const rawStatus =
+          typeof entry.status === 'string' ? entry.status.trim() : 'paused';
+        const status: WorkspaceSession['status'] = VALID_SESSION_STATUSES.has(
+          rawStatus as WorkspaceSession['status'],
+        )
+          ? (rawStatus as WorkspaceSession['status'])
+          : 'paused';
         persistedIndex.set(key, {
           sandboxId: entry.sandboxId,
           templateId:
-            typeof entry.templateId === 'string'
-              ? entry.templateId
+            typeof entry.templateId === 'string' && entry.templateId.trim()
+              ? entry.templateId.trim()
               : DEFAULT_TEMPLATE,
           createdAt:
-            typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
-          status: typeof entry.status === 'string' ? entry.status : 'paused',
+            typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
+              ? entry.createdAt
+              : Date.now(),
+          status,
           appId:
             typeof entry.appId === 'string' && entry.appId.trim()
               ? entry.appId.trim()
@@ -357,7 +462,8 @@ function loadPersistedIndex(): void {
               ? entry.label.trim()
               : undefined,
           lastOpenedAt:
-            typeof entry.lastOpenedAt === 'number'
+            typeof entry.lastOpenedAt === 'number' &&
+            Number.isFinite(entry.lastOpenedAt)
               ? entry.lastOpenedAt
               : undefined,
           editorState: sanitizeEditorState(entry.editorState),
@@ -365,21 +471,38 @@ function loadPersistedIndex(): void {
         });
       }
     }
-  } catch {
+  } catch (err) {
+    persistedIndexLoadedCleanly = false;
+    console.error('Failed to load workspace session index:', err);
+  }
+}
+
+async function flushPersistedIndexNow(): Promise<void> {
+  if (!persistedIndexLoadedCleanly) {
+    return;
+  }
+  const obj: Record<string, PersistedSessionEntry> = {};
+  for (const [k, v] of persistedIndex.entries()) {
+    obj[k] = v;
+  }
+  const payload = JSON.stringify(obj, null, 2);
+  const tmpFile = `${SESSION_INDEX_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await fs.promises.writeFile(tmpFile, payload, 'utf-8');
+    await fs.promises.rename(tmpFile, SESSION_INDEX_FILE);
+  } catch (err) {
+    console.error('Failed to persist workspace session index:', err);
+    await fs.promises.unlink(tmpFile).catch(() => undefined);
   }
 }
 
 function savePersistedIndex(): void {
-  try {
-    const obj: Record<string, PersistedSessionEntry> = {};
-    for (const [k, v] of persistedIndex.entries()) {
-      obj[k] = v;
-    }
-    const tmpFile = `${SESSION_INDEX_FILE}.tmp.${process.pid}`;
-    fs.writeFileSync(tmpFile, JSON.stringify(obj, null, 2), 'utf-8');
-    fs.renameSync(tmpFile, SESSION_INDEX_FILE);
-  } catch {
-  }
+  if (!persistedIndexLoadedCleanly || sessionWritePending) return;
+  sessionWritePending = true;
+  sessionWriteChain = sessionWriteChain.then(async () => {
+    sessionWritePending = false;
+    await flushPersistedIndexNow();
+  });
 }
 
 function loadDeploymentsIndex(): void {
@@ -387,7 +510,11 @@ function loadDeploymentsIndex(): void {
     if (!fs.existsSync(DEPLOYMENTS_INDEX_FILE)) return;
     const raw = fs.readFileSync(DEPLOYMENTS_INDEX_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed)) {
+      deploymentsIndexLoadedCleanly = false;
+      console.error('Invalid deployments index format; refusing to overwrite existing file.');
+      return;
+    }
     for (const item of parsed) {
       if (
         item &&
@@ -400,24 +527,37 @@ function loadDeploymentsIndex(): void {
         deploymentsById.set(rec.id, rec);
       }
     }
-  } catch {
+  } catch (err) {
+    deploymentsIndexLoadedCleanly = false;
+    console.error('Failed to load workspace deployments index:', err);
+  }
+}
+
+async function flushDeploymentsIndexNow(): Promise<void> {
+  if (!deploymentsIndexLoadedCleanly) {
+    return;
+  }
+  const list = Array.from(deploymentsById.values()).sort(
+    (a, b) => b.publishedAt - a.publishedAt,
+  );
+  const payload = JSON.stringify(list.slice(0, 100), null, 2);
+  const tmpFile = `${DEPLOYMENTS_INDEX_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await fs.promises.writeFile(tmpFile, payload, 'utf-8');
+    await fs.promises.rename(tmpFile, DEPLOYMENTS_INDEX_FILE);
+  } catch (err) {
+    console.error('Failed to persist workspace deployments index:', err);
+    await fs.promises.unlink(tmpFile).catch(() => undefined);
   }
 }
 
 function saveDeploymentsIndex(): void {
-  try {
-    const list = Array.from(deploymentsById.values()).sort(
-      (a, b) => b.publishedAt - a.publishedAt,
-    );
-    const tmpFile = `${DEPLOYMENTS_INDEX_FILE}.tmp.${process.pid}`;
-    fs.writeFileSync(
-      tmpFile,
-      JSON.stringify(list.slice(0, 100), null, 2),
-      'utf-8',
-    );
-    fs.renameSync(tmpFile, DEPLOYMENTS_INDEX_FILE);
-  } catch {
-  }
+  if (!deploymentsIndexLoadedCleanly || deploymentWritePending) return;
+  deploymentWritePending = true;
+  deploymentWriteChain = deploymentWriteChain.then(async () => {
+    deploymentWritePending = false;
+    await flushDeploymentsIndexNow();
+  });
 }
 
 loadPersistedIndex();
@@ -448,14 +588,13 @@ function requireE2bApiKey(): string {
 }
 
 function resolveWorkspacePath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return WORKSPACE_ROOT;
-  if (trimmed.includes('\0')) {
+  if (!rawPath || !rawPath.trim()) return WORKSPACE_ROOT;
+  if (rawPath.includes('\0')) {
     throw new HttpStatusError(400, 'Invalid file path.');
   }
-  const candidate = trimmed.startsWith('/')
-    ? trimmed
-    : posixPath.join(WORKSPACE_ROOT, trimmed);
+  const candidate = rawPath.startsWith('/')
+    ? rawPath
+    : posixPath.join(WORKSPACE_ROOT, rawPath);
   const normalized = posixPath.normalize(candidate);
   if (
     normalized !== WORKSPACE_ROOT &&
@@ -473,6 +612,45 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
+function classifySandboxError(err: unknown, defaultStatus = 502): HttpStatusError {
+  if (err instanceof HttpStatusError) return err;
+  const record =
+    typeof err === 'object' && err !== null
+      ? (err as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown })
+      : {};
+  const rawStatus =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof record.statusCode === 'number'
+        ? record.statusCode
+        : undefined;
+  const msg = err instanceof Error ? err.message : String(record.message || 'Sandbox error.');
+  const lower = msg.toLowerCase();
+  if (rawStatus === 404 || lower.includes('not found') || lower.includes('404')) {
+    return new HttpStatusError(404, msg);
+  }
+  if (rawStatus === 401 || lower.includes('unauthorized') || lower.includes('invalid api key')) {
+    return new HttpStatusError(401, msg);
+  }
+  if (rawStatus === 403 || lower.includes('forbidden')) {
+    return new HttpStatusError(403, msg);
+  }
+  if (rawStatus === 429 || lower.includes('rate limit') || lower.includes('429')) {
+    return new HttpStatusError(429, msg);
+  }
+  if (rawStatus && rawStatus >= 400 && rawStatus < 600) {
+    return new HttpStatusError(rawStatus, msg);
+  }
+  if (lower.includes('timeout') || lower.includes('econnreset') || lower.includes('enotfound') || lower.includes('fetch failed')) {
+    return new HttpStatusError(503, msg);
+  }
+  return new HttpStatusError(defaultStatus, msg);
+}
+
+const inFlightCreateById = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
+const inFlightCreateByAppId = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
+const inFlightAwakeByWorkspaceId = new Map<string, Promise<WorkspaceSession>>();
+
 async function renewSessionTimeout(
   session: WorkspaceSession,
   force = false,
@@ -484,7 +662,7 @@ async function renewSessionTimeout(
   session.lastTimeoutRenewedAt = now;
   try {
     await session.sandbox.setTimeout(DEFAULT_TIMEOUT_MS);
-  } catch {
+  } catch (timeoutErr) {
     try {
       const apiKey = requireE2bApiKey();
       session.sandbox = await Sandbox.connect(session.sandbox.sandboxId, {
@@ -496,7 +674,14 @@ async function renewSessionTimeout(
         .catch(() => undefined);
       session.status = 'ready';
       persistSessionRecord(session);
-    } catch {
+    } catch (reconnectErr) {
+      const classified = classifySandboxError(reconnectErr);
+      if (classified.status === 404) {
+        session.status = 'terminated';
+        persistSessionRecord(session);
+      } else {
+        console.error('Failed to renew sandbox timeout or reconnect:', timeoutErr, reconnectErr);
+      }
     }
   }
 }
@@ -533,11 +718,14 @@ async function runSandboxCommand(
   }
 }
 
+const DEVICE_BRIDGE_ROOT = '/home/user/workspace/.device_bridge';
+const DEVICE_BRIDGE_RPC_DIR = '/tmp/.device_rpc';
+
 const RUNTIME_PATH_PREFIX =
-  'export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
+  'export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; export PYTHONPATH="/home/user/workspace/.device_bridge${PYTHONPATH:+:$PYTHONPATH}"; export DEVICE_BRIDGE_DIR="/tmp/.device_rpc"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
 
 const ENSURE_SHELL_PROFILE_SNIPPET =
-  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "workspace-ide-paths" "$rc" 2>/dev/null; then printf "\\n# workspace-ide-paths\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; done;';
+  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "workspace-ide-paths" "$rc" 2>/dev/null; then printf "\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; done;';
 
 const ENSURE_UV_SNIPPET =
   'if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; fi;';
@@ -613,11 +801,305 @@ const WORKSPACE_RUNTIME_CATALOG: RuntimeCatalogSpec[] = [
   },
 ];
 
+const DEVICE_BRIDGE_PYTHON_SOURCE = `import base64
+import json
+import mimetypes
+import os
+import sys
+import time
+import types
+import uuid
+
+
+class DeviceBridgeError(RuntimeError):
+    pass
+
+
+def _rpc_dir():
+    d = os.environ.get("DEVICE_BRIDGE_DIR") or "/tmp/.device_rpc"
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _rpc(module, method, args=None, timeout_sec=60.0):
+    rpc_dir = _rpc_dir()
+    req_id = str(uuid.uuid4())
+    req_tmp = os.path.join(rpc_dir, req_id + ".req.tmp")
+    req_path = os.path.join(rpc_dir, req_id + ".req.json")
+    res_path = os.path.join(rpc_dir, req_id + ".res.json")
+    payload = {
+        "id": req_id,
+        "module": module,
+        "method": method,
+        "args": args or {},
+        "created_at": time.time(),
+    }
+    with open(req_tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(req_tmp, req_path)
+
+    deadline = time.monotonic() + float(timeout_sec)
+    try:
+        while time.monotonic() < deadline:
+            if os.path.exists(res_path):
+                with open(res_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not data.get("ok"):
+                    raise DeviceBridgeError(str(data.get("error") or "Device bridge RPC failed"))
+                return data.get("result")
+            time.sleep(0.05)
+        raise TimeoutError(
+            "No connected browser device bridge responded within " + str(timeout_sec) + "s"
+        )
+    finally:
+        for p in (req_tmp, req_path, res_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def _resolve_media_src(src, default_mime="application/octet-stream", max_bytes=10485760):
+    if not isinstance(src, str) or not src.strip():
+        raise DeviceBridgeError("Media source string is required")
+    trimmed = src.strip()
+    if trimmed.startswith(("http://", "https://", "data:", "blob:")):
+        return trimmed
+    candidate = trimmed if os.path.isabs(trimmed) else os.path.join(os.getcwd(), trimmed)
+    if not os.path.isfile(candidate):
+        raise DeviceBridgeError("File not found: " + trimmed)
+    size = os.path.getsize(candidate)
+    if size > max_bytes:
+        raise DeviceBridgeError("Media file exceeds 10 MB limit: " + trimmed)
+    mime, _ = mimetypes.guess_type(candidate)
+    with open(candidate, "rb") as f:
+        encoded = base64.b64encode(f.read()).decode("ascii")
+    return "data:" + (mime or default_mime) + ";base64," + encoded
+
+
+def _make_submodule(name, attrs):
+    mod = types.ModuleType("device_bridge." + name)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    sys.modules["device_bridge." + name] = mod
+    return mod
+
+
+clipboard = _make_submodule(
+    "clipboard",
+    {
+        "get": lambda: _rpc("clipboard", "get"),
+        "set": lambda text: _rpc("clipboard", "set", {"text": str(text)}),
+    },
+)
+
+device = _make_submodule(
+    "device",
+    {
+        "info": lambda: _rpc("device", "info"),
+    },
+)
+
+location = _make_submodule(
+    "location",
+    {
+        "get": lambda enable_high_accuracy=True, timeout_ms=10000: _rpc(
+            "location",
+            "get",
+            {
+                "enableHighAccuracy": bool(enable_high_accuracy),
+                "timeoutMs": int(timeout_ms),
+            },
+            timeout_sec=max(15.0, float(timeout_ms) / 1000.0 + 5.0),
+        ),
+    },
+)
+
+motion = _make_submodule(
+    "motion",
+    {
+        "sample": lambda duration_ms=500: _rpc(
+            "motion",
+            "sample",
+            {"durationMs": int(duration_ms)},
+            timeout_sec=max(15.0, float(duration_ms) / 1000.0 + 10.0),
+        ),
+    },
+)
+
+contacts = _make_submodule(
+    "contacts",
+    {
+        "pick": lambda multiple=False: _rpc(
+            "contacts",
+            "pick",
+            {"multiple": bool(multiple)},
+            timeout_sec=90.0,
+        ),
+    },
+)
+
+photos = _make_submodule(
+    "photos",
+    {
+        "pick": lambda multiple=False, accept="image/*,video/*": _rpc(
+            "photos",
+            "pick",
+            {"multiple": bool(multiple), "accept": str(accept)},
+            timeout_sec=120.0,
+        ),
+    },
+)
+
+sound = _make_submodule(
+    "sound",
+    {
+        "beep": lambda frequency=880, duration_ms=180: _rpc(
+            "sound",
+            "beep",
+            {"frequency": float(frequency), "durationMs": int(duration_ms)},
+        ),
+        "speak": lambda text, lang="hu-HU": _rpc(
+            "sound",
+            "speak",
+            {"text": str(text), "lang": str(lang)},
+        ),
+    },
+)
+
+notifications = _make_submodule(
+    "notifications",
+    {
+        "send": lambda title, body="": _rpc(
+            "notifications",
+            "send",
+            {"title": str(title), "body": str(body)},
+        ),
+    },
+)
+
+share = _make_submodule(
+    "share",
+    {
+        "text": lambda text, title="": _rpc(
+            "share",
+            "text",
+            {"text": str(text), "title": str(title)},
+            timeout_sec=90.0,
+        ),
+        "url": lambda url, title="", text="": _rpc(
+            "share",
+            "url",
+            {"url": str(url), "title": str(title), "text": str(text)},
+            timeout_sec=90.0,
+        ),
+    },
+)
+
+bluetooth = _make_submodule(
+    "bluetooth",
+    {
+        "request_device": lambda accept_all=True, filters=None, optional_services=None: _rpc(
+            "bluetooth",
+            "request_device",
+            {
+                "acceptAllDevices": bool(accept_all),
+                "filters": filters,
+                "optionalServices": optional_services or [],
+            },
+            timeout_sec=90.0,
+        ),
+    },
+)
+
+dialogs = _make_submodule(
+    "dialogs",
+    {
+        "alert": lambda title, message="": _rpc(
+            "dialogs",
+            "alert",
+            {"title": str(title), "message": str(message)},
+            timeout_sec=120.0,
+        ),
+        "confirm": lambda title, message="": _rpc(
+            "dialogs",
+            "confirm",
+            {"title": str(title), "message": str(message)},
+            timeout_sec=120.0,
+        ),
+        "prompt": lambda title, message="", default_value="": _rpc(
+            "dialogs",
+            "prompt",
+            {
+                "title": str(title),
+                "message": str(message),
+                "defaultValue": str(default_value),
+            },
+            timeout_sec=120.0,
+        ),
+        "picker": lambda title, options, message="": _rpc(
+            "dialogs",
+            "picker",
+            {
+                "title": str(title),
+                "options": [str(x) for x in options],
+                "message": str(message),
+            },
+            timeout_sec=120.0,
+        ),
+    },
+)
+
+preview = _make_submodule(
+    "preview",
+    {
+        "image": lambda src, title="Kép előnézet": _rpc(
+            "preview",
+            "image",
+            {"src": _resolve_media_src(src, "image/png"), "title": str(title)},
+            timeout_sec=120.0,
+        ),
+        "video": lambda src, title="Videó előnézet": _rpc(
+            "preview",
+            "video",
+            {"src": _resolve_media_src(src, "video/mp4"), "title": str(title)},
+            timeout_sec=120.0,
+        ),
+        "web": lambda url, title="Web előnézet": _rpc(
+            "preview",
+            "web",
+            {"url": str(url), "title": str(title)},
+            timeout_sec=120.0,
+        ),
+    },
+)
+
+shortcut = _make_submodule(
+    "shortcut",
+    {
+        "args": lambda: json.loads(os.environ.get("SHORTCUT_ARGS") or "[]"),
+        "input_files": lambda: json.loads(os.environ.get("SHORTCUT_INPUT_FILES") or "[]"),
+    },
+)
+`;
+
+async function ensureDeviceBridgeFiles(sandbox: Sandbox): Promise<void> {
+  const pkgDir = posixPath.join(DEVICE_BRIDGE_ROOT, 'device_bridge');
+  await sandbox.files.makeDir(pkgDir);
+  await sandbox.files.makeDir(DEVICE_BRIDGE_RPC_DIR);
+  await sandbox.files.write(
+    posixPath.join(pkgDir, '__init__.py'),
+    DEVICE_BRIDGE_PYTHON_SOURCE,
+  );
+}
+
 async function ensureWorkspaceReady(
   sandbox: Sandbox,
   bootstrapPython = false,
 ): Promise<void> {
   await sandbox.files.makeDir(WORKSPACE_ROOT);
+  await ensureDeviceBridgeFiles(sandbox).catch(() => undefined);
   if (!bootstrapPython) return;
 
   const probe = await runSandboxCommand(
@@ -673,7 +1155,7 @@ function persistSessionRecord(
   savePersistedIndex();
 }
 
-async function createOrResumeWorkspace(opts?: {
+async function createOrResumeWorkspaceInner(opts?: {
   workspaceId?: string;
   template?: string;
   appId?: string;
@@ -705,6 +1187,9 @@ async function createOrResumeWorkspace(opts?: {
   if (requestedId) {
     const existing = sessions.get(requestedId);
     if (existing) {
+      if (existing.status === 'terminated') {
+        throw new HttpStatusError(404, 'Workspace has been terminated.');
+      }
       try {
         existing.sandbox = await Sandbox.connect(existing.sandbox.sandboxId, {
           apiKey,
@@ -728,17 +1213,24 @@ async function createOrResumeWorkspace(opts?: {
           packages: saved?.packages,
         };
       } catch (err) {
-        sessions.delete(requestedId);
-        throw new HttpStatusError(
-          404,
-          err instanceof Error
-            ? `Failed to resume workspace: ${err.message}`
-            : 'Failed to resume workspace.',
-        );
+        const classified = classifySandboxError(err);
+        if (classified.status === 404) {
+          sessions.delete(requestedId);
+          const idxEntry = persistedIndex.get(requestedId);
+          if (idxEntry) {
+            idxEntry.status = 'terminated';
+            savePersistedIndex();
+          }
+          throw new HttpStatusError(404, `Failed to resume workspace: ${classified.message}`);
+        }
+        throw classified;
       }
     }
 
     const indexed = persistedIndex.get(requestedId);
+    if (indexed?.status === 'terminated') {
+      throw new HttpStatusError(404, 'Workspace has been terminated.');
+    }
     const targetSandboxId = indexed?.sandboxId || requestedId;
     try {
       const sandbox = await Sandbox.connect(targetSandboxId, {
@@ -771,12 +1263,15 @@ async function createOrResumeWorkspace(opts?: {
         packages: saved?.packages,
       };
     } catch (err) {
-      throw new HttpStatusError(
-        404,
-        err instanceof Error
-          ? `Workspace could not be resumed: ${err.message}`
-          : 'Workspace not found.',
-      );
+      const classified = classifySandboxError(err);
+      if (classified.status === 404) {
+        if (indexed) {
+          indexed.status = 'terminated';
+          savePersistedIndex();
+        }
+        throw new HttpStatusError(404, `Workspace could not be resumed: ${classified.message}`);
+      }
+      throw classified;
     }
   }
 
@@ -808,7 +1303,7 @@ async function createOrResumeWorkspace(opts?: {
         metadata: appId ? { workspace_id: workspaceId, app_id: appId } : { workspace_id: workspaceId },
       });
     } else {
-      throw err;
+      throw classifySandboxError(err, 502);
     }
   }
 
@@ -837,50 +1332,118 @@ async function createOrResumeWorkspace(opts?: {
   };
 }
 
+async function createOrResumeWorkspace(opts?: {
+  workspaceId?: string;
+  template?: string;
+  appId?: string;
+  label?: string;
+}) {
+  const idKey = opts?.workspaceId?.trim();
+  const appKey = opts?.appId?.trim();
+  if (idKey) {
+    const inflight = inFlightCreateById.get(idKey);
+    if (inflight) return inflight;
+    const promise = createOrResumeWorkspaceInner(opts).finally(() => {
+      if (inFlightCreateById.get(idKey) === promise) {
+        inFlightCreateById.delete(idKey);
+      }
+    });
+    inFlightCreateById.set(idKey, promise);
+    return promise;
+  }
+  if (appKey) {
+    const inflight = inFlightCreateByAppId.get(appKey);
+    if (inflight) return inflight;
+    const promise = createOrResumeWorkspaceInner(opts).finally(() => {
+      if (inFlightCreateByAppId.get(appKey) === promise) {
+        inFlightCreateByAppId.delete(appKey);
+      }
+    });
+    inFlightCreateByAppId.set(appKey, promise);
+    return promise;
+  }
+  return createOrResumeWorkspaceInner(opts);
+}
+
 async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession> {
-  const apiKey = requireE2bApiKey();
-  const existing = sessions.get(workspaceId);
-  if (existing) {
-    if (existing.status === 'terminated') {
+  const inflight = inFlightAwakeByWorkspaceId.get(workspaceId);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<WorkspaceSession> => {
+    const apiKey = requireE2bApiKey();
+    const existing = sessions.get(workspaceId);
+    if (existing) {
+      if (existing.status === 'terminated') {
+        throw new HttpStatusError(404, 'Workspace has been terminated.');
+      }
+      if (existing.status === 'paused') {
+        try {
+          existing.sandbox = await Sandbox.connect(existing.sandbox.sandboxId, {
+            apiKey,
+            timeoutMs: DEFAULT_TIMEOUT_MS,
+          });
+        } catch (err) {
+          const classified = classifySandboxError(err);
+          if (classified.status === 404) {
+            sessions.delete(workspaceId);
+            const indexed = persistedIndex.get(workspaceId);
+            if (indexed) {
+              indexed.status = 'terminated';
+              savePersistedIndex();
+            }
+          }
+          throw classified;
+        }
+        await configurePausedRetention(existing.sandbox);
+        existing.status = 'ready';
+        existing.lastTimeoutRenewedAt = Date.now();
+        persistSessionRecord(existing);
+      }
+      await renewSessionTimeout(existing);
+      return existing;
+    }
+
+    const indexed = persistedIndex.get(workspaceId);
+    if (indexed?.status === 'terminated') {
       throw new HttpStatusError(404, 'Workspace has been terminated.');
     }
-    if (existing.status === 'paused') {
-      existing.sandbox = await Sandbox.connect(existing.sandbox.sandboxId, {
+    const sandboxId = indexed?.sandboxId || workspaceId;
+    try {
+      const sandbox = await Sandbox.connect(sandboxId, {
         apiKey,
         timeoutMs: DEFAULT_TIMEOUT_MS,
       });
-      await configurePausedRetention(existing.sandbox);
-      existing.status = 'ready';
-      existing.lastTimeoutRenewedAt = Date.now();
-      persistSessionRecord(existing);
+      await configurePausedRetention(sandbox);
+      await ensureWorkspaceReady(sandbox);
+      const session: WorkspaceSession = {
+        workspaceId,
+        sandbox,
+        templateId: indexed?.templateId || DEFAULT_TEMPLATE,
+        status: 'ready',
+        createdAt: indexed?.createdAt || Date.now(),
+        activePtys: new Map(),
+        lastTimeoutRenewedAt: Date.now(),
+      };
+      sessions.set(workspaceId, session);
+      persistSessionRecord(session);
+      return session;
+    } catch (err) {
+      const classified = classifySandboxError(err);
+      if (classified.status === 404 && indexed) {
+        indexed.status = 'terminated';
+        savePersistedIndex();
+      }
+      throw classified;
     }
-    await renewSessionTimeout(existing);
-    return existing;
-  }
+  })();
 
-  const indexed = persistedIndex.get(workspaceId);
-  const sandboxId = indexed?.sandboxId || workspaceId;
+  inFlightAwakeByWorkspaceId.set(workspaceId, task);
   try {
-    const sandbox = await Sandbox.connect(sandboxId, {
-      apiKey,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
-    });
-    await configurePausedRetention(sandbox);
-    await ensureWorkspaceReady(sandbox);
-    const session: WorkspaceSession = {
-      workspaceId,
-      sandbox,
-      templateId: indexed?.templateId || DEFAULT_TEMPLATE,
-      status: 'ready',
-      createdAt: indexed?.createdAt || Date.now(),
-      activePtys: new Map(),
-      lastTimeoutRenewedAt: Date.now(),
-    };
-    sessions.set(workspaceId, session);
-    persistSessionRecord(session);
-    return session;
-  } catch {
-    throw new HttpStatusError(404, 'Workspace session not found.');
+    return await task;
+  } finally {
+    if (inFlightAwakeByWorkspaceId.get(workspaceId) === task) {
+      inFlightAwakeByWorkspaceId.delete(workspaceId);
+    }
   }
 }
 
@@ -991,7 +1554,10 @@ const PRUNED_SYNC_DIRS = [
   '__pycache__',
   '.cache',
   'target',
+  '.device_bridge',
 ];
+
+const PRUNED_SYNC_DIR_SET = new Set(PRUNED_SYNC_DIRS);
 
 async function listWorkspaceFiles(
   workspaceId: string,
@@ -1003,7 +1569,7 @@ async function listWorkspaceFiles(
   if (recursive) {
     try {
       const pruneExpr = PRUNED_SYNC_DIRS.map((dir) => `-name ${shellQuote(dir)}`).join(' -o ');
-      const findCmd = `find ${shellQuote(resolved)} -mindepth 1 \\( -type d \\( ${pruneExpr} \\) -prune \\) -o \\( -type f -o -type d \\) -printf '%y\\t%s\\t%T@\\t%p\\0'`;
+      const findCmd = `find ${shellQuote(resolved)} -mindepth 1 \\( -type d \\( ${pruneExpr} \\) -prune \\) -o \\( -type f -o -type d -o -type l \\) -printf '%y\\t%s\\t%T@\\t%p\\0'`;
       const res = await runSandboxCommand(session.sandbox, findCmd, resolved, 20_000);
       if (res.exitCode === 0) {
         const records = res.stdout.split('\0');
@@ -1039,9 +1605,19 @@ async function listWorkspaceFiles(
     } catch {
     }
   }
-  const depth = recursive ? 8 : 1;
+  const depth = recursive ? 12 : 1;
   const entries = await session.sandbox.files.list(resolved, { depth });
-  return entries.map((e) => mapEntryInfo(e, resolved));
+  return entries
+    .map((e) => mapEntryInfo(e, resolved))
+    .filter((entry) => {
+      if (!recursive) return true;
+      const rel = entry.path.startsWith(`${resolved}/`)
+        ? entry.path.slice(resolved.length + 1)
+        : entry.path;
+      const segments = rel.split('/');
+      const dirSegments = entry.is_directory ? segments : segments.slice(0, -1);
+      return !dirSegments.some((seg) => PRUNED_SYNC_DIR_SET.has(seg));
+    });
 }
 
 async function readWorkspaceFile(workspaceId: string, filePath: string) {
@@ -1096,17 +1672,24 @@ async function moveWorkspaceEntry(
   if (src === WORKSPACE_ROOT) {
     throw new HttpStatusError(400, 'Cannot move workspace root directory.');
   }
+  if (src === dst) {
+    return { success: true };
+  }
+  if (dst.startsWith(`${src}/`)) {
+    throw new HttpStatusError(400, 'Cannot move a directory into itself.');
+  }
   const dstParent = posixPath.dirname(dst);
   if (dstParent && dstParent !== '/') {
     await session.sandbox.files.makeDir(dstParent);
   }
   const result = await runSandboxCommand(
     session.sandbox,
-    `mv ${shellQuote(src)} ${shellQuote(dst)}`,
+    `sh -lc ${shellQuote(`if [ -e ${shellQuote(dst)} ] || [ -L ${shellQuote(dst)} ]; then echo "Destination already exists." >&2; exit 17; fi; mv -T -- ${shellQuote(src)} ${shellQuote(dst)}`)}`,
   );
   if (result.exitCode !== 0) {
+    const status = result.exitCode === 17 ? 409 : 400;
     throw new HttpStatusError(
-      400,
+      status,
       result.stderr.trim() || result.stdout.trim() || 'Move failed.',
     );
   }
@@ -1130,16 +1713,42 @@ async function getWorkspacePreviewUrl(workspaceId: string, port = 3000) {
 
 async function detectOpenWorkspacePorts(workspaceId: string) {
   const session = await getOrAwakeSession(workspaceId);
-  const cmd = "sh -lc 'ss -tlnH 2>/dev/null || netstat -tln 2>/dev/null || true'";
-  const res = await runSandboxCommand(session.sandbox, cmd, WORKSPACE_ROOT, 10_000);
+  const ssRes = await runSandboxCommand(
+    session.sandbox,
+    "sh -lc 'if command -v ss >/dev/null 2>&1; then printf \"__SS__\\n\"; ss -tlnH 2>/dev/null || true; elif command -v netstat >/dev/null 2>&1; then printf \"__NETSTAT__\\n\"; netstat -tln 2>/dev/null || true; fi'",
+    WORKSPACE_ROOT,
+    10_000,
+  );
   const found = new Set<number>();
-  for (const line of res.stdout.split('\n')) {
-    const match = line.match(/(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::|\*):(\d+)\b/);
-    if (match?.[1]) {
-      const port = Number.parseInt(match[1], 10);
-      if (port > 0 && port < 65536 && !NON_HTTP_PREVIEW_PORTS.has(port)) {
-        found.add(port);
-      }
+  const lines = ssRes.stdout.split('\n');
+  let mode: 'ss' | 'netstat' = 'ss';
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === '__SS__') {
+      mode = 'ss';
+      continue;
+    }
+    if (line === '__NETSTAT__') {
+      mode = 'netstat';
+      continue;
+    }
+    let localEndpoint = '';
+    const cols = line.split(/\s+/);
+    if (mode === 'ss') {
+      if (cols[0] !== 'LISTEN' || cols.length < 5) continue;
+      localEndpoint = cols[3] ?? '';
+    } else {
+      if (!cols.includes('LISTEN') || cols.length < 4) continue;
+      localEndpoint = cols[3] ?? '';
+    }
+    const colonIdx = localEndpoint.lastIndexOf(':');
+    if (colonIdx < 0) continue;
+    const portStr = localEndpoint.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portStr)) continue;
+    const port = Number.parseInt(portStr, 10);
+    if (port > 0 && port < 65536 && !NON_HTTP_PREVIEW_PORTS.has(port)) {
+      found.add(port);
     }
   }
   return { ports: Array.from(found).sort((a, b) => a - b) };
@@ -1155,18 +1764,30 @@ async function compileWorkspaceTarget(
   const ext = posixPath.extname(target).toLowerCase();
   const base = posixPath.basename(target);
 
-  let command = '';
+  let script = '';
   if (ext === '.zig' || base === 'build.zig') {
-    const hasBuildZig = await session.sandbox.files.exists(
-      posixPath.join(WORKSPACE_ROOT, 'build.zig'),
-    );
-    command =
-      hasBuildZig || base === 'build.zig'
-        ? 'zig build run'
-        : `zig run ${shellQuote(target)}`;
+    let buildDir: string | null = null;
+    let cursorDir = base === 'build.zig' ? posixPath.dirname(target) : posixPath.dirname(target);
+    while (true) {
+      const candidate = posixPath.join(cursorDir, 'build.zig');
+      if (await session.sandbox.files.exists(candidate)) {
+        buildDir = cursorDir;
+        break;
+      }
+      if (cursorDir === WORKSPACE_ROOT || cursorDir === '/') break;
+      const parent = posixPath.dirname(cursorDir);
+      if (parent === cursorDir || (!parent.startsWith(`${WORKSPACE_ROOT}/`) && parent !== WORKSPACE_ROOT)) {
+        break;
+      }
+      cursorDir = parent;
+    }
+    script = buildDir
+      ? `${RUNTIME_PATH_PREFIX}\ncd ${shellQuote(buildDir)} && zig build run`
+      : `${RUNTIME_PATH_PREFIX}\nzig run ${shellQuote(target)}`;
   } else if (ext === '.fut') {
     const backend = backendType === 'c' ? 'c' : 'multicore';
-    command = `futhark ${backend} ${shellQuote(target)} -o program && ./program`;
+    const tmpBin = `/tmp/.futhark-bin-${crypto.randomUUID()}`;
+    script = `${RUNTIME_PATH_PREFIX}\ntrap 'rm -f ${shellQuote(tmpBin)} ${shellQuote(`${tmpBin}.c`)}' EXIT\nfuthark ${backend} ${shellQuote(target)} -o ${shellQuote(tmpBin)} && ${shellQuote(tmpBin)}`;
   } else {
     throw new HttpStatusError(
       400,
@@ -1176,7 +1797,7 @@ async function compileWorkspaceTarget(
 
   const result = await runSandboxCommand(
     session.sandbox,
-    command,
+    `bash -lc ${shellQuote(script)}`,
     WORKSPACE_ROOT,
     300_000,
   );
@@ -1598,24 +2219,26 @@ async function installWorkspacePackages(
   }
 
   const session = await getOrAwakeSession(workspaceId);
-  const quoted = packages.map(shellQuote).join(' ');
-
-  let cmd = '';
-  if (manager === 'uv') {
-    cmd = `${ENSURE_UV_SNIPPET}\nif [ -n "$VIRTUAL_ENV" ]; then uv pip install ${quoted}; else uv pip install --system ${quoted}; fi`;
-  } else if (manager === 'pip') {
-    cmd = `if python3 -m pip --version >/dev/null 2>&1; then if python3 -m pip install --help 2>/dev/null | grep -q -- '--break-system-packages'; then python3 -m pip install --break-system-packages ${quoted}; else python3 -m pip install ${quoted}; fi; else ${ENSURE_UV_SNIPPET} uv pip install --system --python "$(command -v python3)" ${quoted}; fi`;
-  } else if (manager === 'npm') {
-    cmd = `if [ ! -f package.json ]; then npm init -y >/dev/null 2>&1 || true; fi && npm install ${quoted}`;
-  } else if (manager === 'cargo') {
-    cmd = `if [ -f Cargo.toml ]; then cargo add ${quoted}; else cargo install ${quoted}; fi`;
-  } else {
-    cmd = `if [ ! -f go.mod ]; then go mod init workspace >/dev/null 2>&1 || true; fi && go get ${quoted}`;
-  }
+  const buildPackageCmd = (pkgList: string[]): string => {
+    const quoted = pkgList.map(shellQuote).join(' ');
+    if (manager === 'uv') {
+      return `${ENSURE_UV_SNIPPET}\nif [ -n "$VIRTUAL_ENV" ]; then uv pip install ${quoted}; else uv pip install --system ${quoted}; fi`;
+    }
+    if (manager === 'pip') {
+      return `if python3 -m pip --version >/dev/null 2>&1; then if python3 -m pip install --help 2>/dev/null | grep -q -- '--break-system-packages'; then python3 -m pip install --break-system-packages ${quoted}; else python3 -m pip install ${quoted}; fi; else ${ENSURE_UV_SNIPPET} uv pip install --system --python "$(command -v python3)" ${quoted}; fi`;
+    }
+    if (manager === 'npm') {
+      return `if [ ! -f package.json ]; then npm init -y; fi && npm install ${quoted}`;
+    }
+    if (manager === 'cargo') {
+      return `if [ -f Cargo.toml ]; then cargo add ${quoted}; else cargo install ${quoted}; fi`;
+    }
+    return `if [ ! -f go.mod ]; then go mod init workspace; fi && go get ${quoted}`;
+  };
 
   const result = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${cmd}`)}`,
+    `sh -lc ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd(packages)}`)}`,
     WORKSPACE_ROOT,
     240_000,
   );
@@ -1624,11 +2247,52 @@ async function installWorkspacePackages(
     await recordPackageManifestDelta(workspaceId, {
       [manager]: packages,
     } as Partial<PersistedPackageManifest>);
+    return {
+      manager,
+      packages,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      exit_code: result.exitCode,
+    };
+  }
+
+  if (packages.length > 1) {
+    const succeeded: string[] = [];
+    const stdoutParts: string[] = result.stdout ? [result.stdout] : [];
+    const stderrParts: string[] = result.stderr ? [result.stderr] : [];
+    for (const pkg of packages) {
+      const singleRes = await runSandboxCommand(
+        session.sandbox,
+        `sh -lc ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd([pkg])}`)}`,
+        WORKSPACE_ROOT,
+        120_000,
+      );
+      if (singleRes.exitCode === 0) {
+        succeeded.push(pkg);
+      } else if (singleRes.stderr) {
+        stderrParts.push(`${pkg}: ${singleRes.stderr}`);
+      }
+      if (singleRes.stdout) {
+        stdoutParts.push(singleRes.stdout);
+      }
+    }
+    if (succeeded.length > 0) {
+      await recordPackageManifestDelta(workspaceId, {
+        [manager]: succeeded,
+      } as Partial<PersistedPackageManifest>);
+    }
+    return {
+      manager,
+      packages: succeeded,
+      stdout: stdoutParts.join('\n'),
+      stderr: stderrParts.join('\n'),
+      exit_code: succeeded.length === packages.length ? 0 : result.exitCode,
+    };
   }
 
   return {
     manager,
-    packages,
+    packages: [],
     stdout: result.stdout,
     stderr: result.stderr,
     exit_code: result.exitCode,
@@ -1664,6 +2328,8 @@ async function runWorkspaceCommand(
     exit_code: result.exitCode,
   };
 }
+
+const MAX_PROXY_RESPONSE_BYTES = 20 * 1024 * 1024;
 
 async function handlePreviewHttpProxy(
   workspaceId: string,
@@ -1714,7 +2380,17 @@ async function handlePreviewHttpProxy(
         ? new Uint8Array(req.body)
         : undefined,
     redirect: 'manual',
+    signal: AbortSignal.timeout(30_000),
   });
+
+  const declaredLengthHeader = response.headers.get('content-length');
+  if (declaredLengthHeader) {
+    const declaredLength = Number(declaredLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new HttpStatusError(502, 'Upstream response exceeds 20 MB limit.');
+    }
+  }
 
   const respHeaders: Record<string, string | string[]> = {};
   response.headers.forEach((val, key) => {
@@ -1744,11 +2420,31 @@ async function handlePreviewHttpProxy(
     }
   }
 
-  const arrayBuf = await response.arrayBuffer();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new HttpStatusError(502, 'Upstream response exceeds 20 MB limit.');
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
   return {
     status: response.status,
     headers: respHeaders,
-    body: Buffer.from(arrayBuf),
+    body: Buffer.concat(chunks),
   };
 }
 
@@ -1784,6 +2480,15 @@ function attachWorkspaceWebSockets(
     const workspaceId = decodeURIComponent(runMatch[1]);
     wss.handleUpgrade(request, socket, head, (ws) => {
       void handleRunConnection(ws, workspaceId);
+    });
+    return true;
+  }
+
+  const deviceMatch = pathname.match(/^\/ws\/workspaces\/([^/]+)\/device$/);
+  if (deviceMatch?.[1]) {
+    const workspaceId = decodeURIComponent(deviceMatch[1]);
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      void handleDeviceBridgeConnection(ws, workspaceId);
     });
     return true;
   }
@@ -1857,6 +2562,27 @@ function looksLikeShellProcess(entry: {
 }
 
 async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
+  let closedEarly = false;
+  const earlyMessages: WebSocket.RawData[] = [];
+  let onReadyMessage: ((raw: WebSocket.RawData) => void) | null = null;
+  let onReadyGone: (() => void) | null = null;
+
+  ws.on('message', (raw) => {
+    if (onReadyMessage) {
+      onReadyMessage(raw);
+    } else if (earlyMessages.length < 64) {
+      earlyMessages.push(raw);
+    }
+  });
+  ws.on('close', () => {
+    closedEarly = true;
+    onReadyGone?.();
+  });
+  ws.on('error', () => {
+    closedEarly = true;
+    onReadyGone?.();
+  });
+
   let session: WorkspaceSession;
   try {
     session = await getOrAwakeSession(workspaceId);
@@ -1873,6 +2599,13 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
     return;
   }
 
+  const isWsGone = (): boolean =>
+    closedEarly || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING;
+
+  if (isWsGone()) {
+    return;
+  }
+
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -1885,6 +2618,7 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
   let pid = 0;
   let streamHandle: CommandHandle | null = null;
   let streamActive = true;
+  let inputChain: Promise<void> = Promise.resolve();
 
   const openStream = async (targetPid: number): Promise<CommandHandle> => {
     return session.sandbox.pty.connect(targetPid, {
@@ -1951,6 +2685,10 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
         rows: 24,
         cwd: WORKSPACE_ROOT,
         timeoutMs: 0,
+        envs: {
+          PYTHONPATH: DEVICE_BRIDGE_ROOT,
+          DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
+        },
         onData: (chunk) => {
           if (!streamActive) return;
           const text = decoder.decode(chunk, { stream: true });
@@ -1981,7 +2719,12 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
       }
     };
 
-    ws.on('message', (raw) => {
+    if (isWsGone()) {
+      detach();
+      return;
+    }
+
+    const handleMsg = (raw: WebSocket.RawData) => {
       try {
         const parsed = JSON.parse(String(raw)) as {
           type?: unknown;
@@ -1990,9 +2733,10 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
           rows?: unknown;
         };
         if (parsed.type === 'input' && typeof parsed.data === 'string') {
-          void session.sandbox.pty
-            .sendInput(pid, encoder.encode(parsed.data))
-            .catch(() => undefined);
+          const bytes = encoder.encode(parsed.data);
+          inputChain = inputChain.then(() =>
+            session.sandbox.pty.sendInput(pid, bytes).catch(() => undefined),
+          );
         } else if (
           parsed.type === 'resize' &&
           typeof parsed.cols === 'number' &&
@@ -2020,13 +2764,16 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
         }
       } catch {
       }
-    });
-
-    const onSocketGone = () => {
-      detach();
     };
-    ws.on('close', onSocketGone);
-    ws.on('error', onSocketGone);
+
+    onReadyGone = detach;
+    onReadyMessage = handleMsg;
+    while (earlyMessages.length > 0) {
+      const queued = earlyMessages.shift();
+      if (queued !== undefined) {
+        handleMsg(queued);
+      }
+    }
 
     void activeHandle.wait().then(
       () => {
@@ -2078,16 +2825,47 @@ function broadcastRunEvent(
   }
 }
 
+function sliceUtf16BoundaryTail(text: string, maxChars: number): { sliced: string; trimmedChars: number } {
+  if (text.length <= maxChars) {
+    return { sliced: text, trimmedChars: 0 };
+  }
+  let cut = text.length - maxChars;
+  if (cut < text.length) {
+    const code = text.charCodeAt(cut);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      cut += 1;
+    }
+  }
+  return { sliced: text.slice(cut), trimmedChars: cut };
+}
+
 function appendRunOutput(
   state: ActiveRunState,
   kind: 'stdout' | 'stderr',
   data: string,
 ): void {
   if (!data) return;
+  const start = state.bufferTotal;
   state.buffer += data;
   state.bufferTotal += data.length;
+  state.segments.push({ kind, data, start, end: state.bufferTotal });
   if (state.buffer.length > MAX_RUN_BUFFER_CHARS) {
-    state.buffer = state.buffer.slice(-MAX_RUN_BUFFER_CHARS);
+    const prevBase = state.bufferTotal - state.buffer.length;
+    const { sliced, trimmedChars } = sliceUtf16BoundaryTail(
+      state.buffer,
+      MAX_RUN_BUFFER_CHARS,
+    );
+    state.buffer = sliced;
+    const newBase = prevBase + trimmedChars;
+    while (state.segments.length > 0 && state.segments[0]!.end <= newBase) {
+      state.segments.shift();
+    }
+    if (state.segments.length > 0 && state.segments[0]!.start < newBase) {
+      const head = state.segments[0]!;
+      const cut = newBase - head.start;
+      head.data = head.data.slice(cut);
+      head.start = newBase;
+    }
   }
   broadcastRunEvent(state, { type: kind, data, cursor: state.bufferTotal });
 }
@@ -2114,6 +2892,7 @@ async function startRunState(
     handle: null as unknown as CommandHandle,
     buffer: '',
     bufferTotal: 0,
+    segments: [],
     listeners: new Set(),
     status: 'running',
     exitCode: null,
@@ -2157,6 +2936,27 @@ ${command}`;
 }
 
 async function handleRunConnection(ws: WebSocket, workspaceId: string) {
+  let closedEarly = false;
+  const earlyMessages: WebSocket.RawData[] = [];
+  let onReadyMessage: ((raw: WebSocket.RawData) => void) | null = null;
+  let onReadyGone: (() => void) | null = null;
+
+  ws.on('message', (raw) => {
+    if (onReadyMessage) {
+      onReadyMessage(raw);
+    } else if (earlyMessages.length < 32) {
+      earlyMessages.push(raw);
+    }
+  });
+  ws.on('close', () => {
+    closedEarly = true;
+    onReadyGone?.();
+  });
+  ws.on('error', () => {
+    closedEarly = true;
+    onReadyGone?.();
+  });
+
   let session: WorkspaceSession;
   try {
     session = await getOrAwakeSession(workspaceId);
@@ -2174,6 +2974,10 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
     return;
   }
 
+  if (closedEarly || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+    return;
+  }
+
   let attached: ActiveRunState | null = null;
   let busy = false;
 
@@ -2181,14 +2985,20 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
     attached = state;
     state.listeners.add(ws);
     const base = state.bufferTotal - state.buffer.length;
-    const start = Number.isFinite(offset)
-      ? Math.max(0, Math.trunc(offset) - base)
-      : 0;
-    const replay = state.buffer.slice(Math.min(start, state.buffer.length));
-    if (replay && ws.readyState === WebSocket.OPEN) {
-      ws.send(
-        JSON.stringify({ type: 'stdout', data: replay, cursor: state.bufferTotal }),
-      );
+    const requestedOffset = Number.isFinite(offset)
+      ? Math.max(base, Math.trunc(offset))
+      : base;
+    if (ws.readyState === WebSocket.OPEN) {
+      for (const seg of state.segments) {
+        if (seg.end <= requestedOffset) continue;
+        const sliceStart = Math.max(0, requestedOffset - seg.start);
+        const data = sliceStart > 0 ? seg.data.slice(sliceStart) : seg.data;
+        if (data) {
+          ws.send(
+            JSON.stringify({ type: seg.kind, data, cursor: seg.end }),
+          );
+        }
+      }
     }
     if (state.status === 'exited' && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'exit', code: state.exitCode ?? 0 }));
@@ -2201,14 +3011,9 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
     attached = null;
   };
 
-  ws.on('close', () => {
-    detachSocket();
-  });
-  ws.on('error', () => {
-    detachSocket();
-  });
+  onReadyGone = detachSocket;
 
-  ws.on('message', (raw) => {
+  const handleMsg = (raw: WebSocket.RawData) => {
     let parsed: {
       type?: unknown;
       command?: unknown;
@@ -2318,8 +3123,36 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
     void processMessage().finally(() => {
       busy = false;
     });
-  });
+  };
+
+  onReadyMessage = handleMsg;
+  while (earlyMessages.length > 0) {
+    const queued = earlyMessages.shift();
+    if (queued !== undefined) {
+      handleMsg(queued);
+    }
+  }
 }
+
+function normalizeWsCloseCode(code?: number): number {
+  if (
+    typeof code !== 'number' ||
+    !Number.isInteger(code) ||
+    code < 1000 ||
+    code > 4999 ||
+    code === 1004 ||
+    code === 1005 ||
+    code === 1006 ||
+    code === 1015
+  ) {
+    return 1000;
+  }
+  return code;
+}
+
+const MAX_WS_PROXY_PENDING_COUNT = 256;
+const MAX_WS_PROXY_PENDING_BYTES = 4 * 1024 * 1024;
+const MAX_WS_PROXY_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 async function handlePreviewWsProxy(
   clientWs: WebSocket,
@@ -2328,11 +3161,50 @@ async function handlePreviewWsProxy(
   targetPath: string,
   incomingHeaders: IncomingMessage['headers'],
 ) {
+  let closedEarly = false;
+  const earlyFromClient: { data: WebSocket.RawData; isBinary: boolean; bytes: number }[] = [];
+  let earlyBytes = 0;
+  let attachClientHandlers: ((data: WebSocket.RawData, isBinary: boolean) => void) | null = null;
+  let handleEarlyClose: ((code: number, reason: Buffer) => void) | null = null;
+
+  clientWs.on('message', (data, isBinary) => {
+    if (attachClientHandlers) {
+      attachClientHandlers(data, isBinary);
+      return;
+    }
+    const byteLen = Buffer.isBuffer(data)
+      ? data.length
+      : Array.isArray(data)
+        ? data.reduce((sum, b) => sum + b.length, 0)
+        : data.byteLength;
+    if (
+      earlyFromClient.length < MAX_WS_PROXY_PENDING_COUNT &&
+      earlyBytes + byteLen <= MAX_WS_PROXY_PENDING_BYTES
+    ) {
+      earlyFromClient.push({ data, isBinary, bytes: byteLen });
+      earlyBytes += byteLen;
+    }
+  });
+  clientWs.on('close', (code, reason) => {
+    closedEarly = true;
+    handleEarlyClose?.(code, reason);
+  });
+  clientWs.on('error', () => {
+    closedEarly = true;
+    handleEarlyClose?.(1011, Buffer.from('Client socket error'));
+  });
+
   let session: WorkspaceSession;
   try {
     session = await getOrAwakeSession(workspaceId);
   } catch {
-    clientWs.close(1008);
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.close(1008);
+    }
+    return;
+  }
+
+  if (closedEarly || clientWs.readyState === WebSocket.CLOSED || clientWs.readyState === WebSocket.CLOSING) {
     return;
   }
 
@@ -2353,7 +3225,31 @@ async function handlePreviewWsProxy(
   }
 
   const upstreamWs = new WebSocket(upstreamUrl, protocols, { headers });
-  const pendingFromClient: { data: WebSocket.RawData; isBinary: boolean }[] = [];
+  const pendingFromClient: { data: WebSocket.RawData; isBinary: boolean }[] = earlyFromClient.map(
+    ({ data, isBinary }) => ({ data, isBinary }),
+  );
+  let pendingBytes = earlyBytes;
+  let closing = false;
+
+  const safeClose = (socket: WebSocket, code?: number, reason?: string) => {
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      try {
+        socket.close(normalizeWsCloseCode(code), reason?.slice(0, 120));
+      } catch {
+        socket.terminate();
+      }
+    }
+  };
+
+  const closeBoth = (code?: number, reason?: Buffer | string) => {
+    if (closing) return;
+    closing = true;
+    const reasonText = typeof reason === 'string' ? reason : reason ? reason.toString('utf-8') : undefined;
+    safeClose(clientWs, code, reasonText);
+    safeClose(upstreamWs, code, reasonText);
+  };
+
+  handleEarlyClose = (code, reason) => closeBoth(code, reason);
 
   upstreamWs.on('open', () => {
     while (pendingFromClient.length > 0) {
@@ -2362,41 +3258,46 @@ async function handlePreviewWsProxy(
         upstreamWs.send(item.data, { binary: item.isBinary });
       }
     }
+    pendingBytes = 0;
   });
 
-  clientWs.on('message', (data, isBinary) => {
+  attachClientHandlers = (data, isBinary) => {
+    if (upstreamWs.bufferedAmount > MAX_WS_PROXY_BUFFERED_BYTES) {
+      closeBoth(1013, 'Upstream WebSocket backpressure exceeded');
+      return;
+    }
+    const byteLen = Buffer.isBuffer(data)
+      ? data.length
+      : Array.isArray(data)
+        ? data.reduce((sum, b) => sum + b.length, 0)
+        : data.byteLength;
     if (upstreamWs.readyState === WebSocket.OPEN) {
       upstreamWs.send(data, { binary: isBinary });
     } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+      if (
+        pendingFromClient.length >= MAX_WS_PROXY_PENDING_COUNT ||
+        pendingBytes + byteLen > MAX_WS_PROXY_PENDING_BYTES
+      ) {
+        closeBoth(1013, 'WebSocket queue limit exceeded');
+        return;
+      }
       pendingFromClient.push({ data, isBinary });
+      pendingBytes += byteLen;
     }
-  });
+  };
 
   upstreamWs.on('message', (data, isBinary) => {
+    if (clientWs.bufferedAmount > MAX_WS_PROXY_BUFFERED_BYTES) {
+      closeBoth(1013, 'Client WebSocket backpressure exceeded');
+      return;
+    }
     if (clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(data, { binary: isBinary });
     }
   });
 
-  const closeBoth = () => {
-    if (
-      clientWs.readyState === WebSocket.OPEN ||
-      clientWs.readyState === WebSocket.CONNECTING
-    ) {
-      clientWs.close();
-    }
-    if (
-      upstreamWs.readyState === WebSocket.OPEN ||
-      upstreamWs.readyState === WebSocket.CONNECTING
-    ) {
-      upstreamWs.close();
-    }
-  };
-
-  clientWs.on('close', closeBoth);
-  clientWs.on('error', closeBoth);
-  upstreamWs.on('close', closeBoth);
-  upstreamWs.on('error', closeBoth);
+  upstreamWs.on('close', (code, reason) => closeBoth(code, reason));
+  upstreamWs.on('error', () => closeBoth(1011, 'Upstream WebSocket error'));
 }
 
 function sanitizeDeploymentClientRecord(
@@ -2433,44 +3334,128 @@ function normalizeDeploySlug(raw: string): string {
 }
 
 function parseContainerPort(portMapping: string): number {
-  const match = portMapping.match(/(\d{2,5})/);
+  const arrowParts = portMapping.split(/->|=>/);
+  if (arrowParts.length >= 2) {
+    const match = arrowParts[0]!.match(/(\d{1,5})/);
+    if (match?.[1]) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+    }
+  }
+  const colonParts = portMapping.split(':');
+  if (colonParts.length >= 2) {
+    const match = colonParts[colonParts.length - 1]!.match(/(\d{1,5})/);
+    if (match?.[1]) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+    }
+  }
+  const match = portMapping.match(/(\d{1,5})/);
   if (!match?.[1]) return 3000;
   const parsed = Number.parseInt(match[1], 10);
   if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535) return 3000;
   return parsed;
 }
 
-async function readSandboxEnvMap(
-  sandbox: WorkspaceSession['sandbox'],
-): Promise<Map<string, string>> {
+function parseEnvContent(raw: string): Map<string, string> {
   const envMap = new Map<string, string>();
-  const envPath = posixPath.join(WORKSPACE_ROOT, '.env');
-  try {
-    const exists = await sandbox.files.exists(envPath);
-    if (!exists) return envMap;
-    const raw = await sandbox.files.read(envPath, { format: 'text' });
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = trimmed.slice(0, eqIdx).trim();
-      let val = trimmed.slice(eqIdx + 1).trim();
-      if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
-        val = val.slice(1, -1).replace(/'\\''/g, "'");
-      } else if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-        val = val.slice(1, -1);
-      }
-      if (key) envMap.set(key, val);
+  let idx = 0;
+  const len = raw.length;
+  while (idx < len) {
+    while (idx < len && (raw[idx] === '\r' || raw[idx] === '\n' || raw[idx] === ' ' || raw[idx] === '\t')) {
+      idx += 1;
     }
-  } catch {
+    if (idx >= len) break;
+    if (raw[idx] === '#') {
+      while (idx < len && raw[idx] !== '\n') idx += 1;
+      continue;
+    }
+    if (raw.startsWith('export ', idx)) {
+      idx += 7;
+      while (idx < len && (raw[idx] === ' ' || raw[idx] === '\t')) idx += 1;
+    }
+    const keyStart = idx;
+    while (idx < len && raw[idx] !== '=' && raw[idx] !== '\n' && raw[idx] !== '\r') {
+      idx += 1;
+    }
+    if (idx >= len || raw[idx] !== '=') {
+      while (idx < len && raw[idx] !== '\n') idx += 1;
+      continue;
+    }
+    const key = raw.slice(keyStart, idx).trim();
+    idx += 1;
+    while (idx < len && (raw[idx] === ' ' || raw[idx] === '\t')) idx += 1;
+    let val = '';
+    const quote = raw[idx];
+    if (quote === '"' || quote === "'") {
+      idx += 1;
+      while (idx < len) {
+        const ch = raw[idx]!;
+        if (quote === '"' && ch === '\\' && idx + 1 < len) {
+          const next = raw[idx + 1]!;
+          if (next === 'n') val += '\n';
+          else if (next === 'r') val += '\r';
+          else if (next === 't') val += '\t';
+          else val += next;
+          idx += 2;
+          continue;
+        }
+        if (quote === "'" && ch === "'" && raw.startsWith("'\\''", idx)) {
+          val += "'";
+          idx += 4;
+          continue;
+        }
+        if (ch === quote) {
+          idx += 1;
+          break;
+        }
+        val += ch;
+        idx += 1;
+      }
+      while (idx < len && raw[idx] !== '\n') idx += 1;
+    } else {
+      const valStart = idx;
+      while (idx < len && raw[idx] !== '\n' && raw[idx] !== '\r') {
+        if (raw[idx] === '#' && idx > valStart && (raw[idx - 1] === ' ' || raw[idx - 1] === '\t')) {
+          break;
+        }
+        idx += 1;
+      }
+      val = raw.slice(valStart, idx).trim();
+      while (idx < len && raw[idx] !== '\n') idx += 1;
+    }
+    if (key) {
+      envMap.set(key, val);
+    }
   }
   return envMap;
 }
 
+async function readSandboxEnvMap(
+  sandbox: WorkspaceSession['sandbox'],
+): Promise<Map<string, string>> {
+  const envPath = posixPath.join(WORKSPACE_ROOT, '.env');
+  const exists = await sandbox.files.exists(envPath);
+  if (!exists) return new Map();
+  const raw = await sandbox.files.read(envPath, { format: 'text' });
+  return parseEnvContent(raw);
+}
+
 function formatEnvValue(val: string): string {
-  const singleLine = val.replace(/\r?\n/g, '\\n');
-  return `'${singleLine.replace(/'/g, `'\\''`)}'`;
+  if (!val) return "''";
+  if (/[\r\n]/.test(val) || val.includes("'")) {
+    const escaped = val
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, '\\$')
+      .replace(/`/g, '\\`')
+      .replace(/\r\n|\r|\n/g, '\\n');
+    return `"${escaped}"`;
+  }
+  if (/[\s#"'\\$=]/.test(val)) {
+    return `'${val}'`;
+  }
+  return val;
 }
 
 async function upsertSandboxEnvVars(
@@ -2480,7 +3465,7 @@ async function upsertSandboxEnvVars(
   const existing = await readSandboxEnvMap(sandbox);
   for (const [k, v] of Object.entries(updates)) {
     if (SAFE_ENV_KEY_REGEX.test(k)) {
-      existing.set(k, v.replace(/\r?\n/g, '\\n'));
+      existing.set(k, v);
     }
   }
   const serialized = Array.from(existing.entries())
@@ -2490,11 +3475,28 @@ async function upsertSandboxEnvVars(
   await sandbox.files.write(posixPath.join(WORKSPACE_ROOT, '.env'), serialized);
 }
 
+async function stopDeploymentProcessSafe(
+  sandbox: WorkspaceSession['sandbox'],
+  pid: number,
+  expectedHint?: string,
+): Promise<void> {
+  const hint = expectedHint ? expectedHint.replace(/[^a-zA-Z0-9._-]/g, '') : '';
+  const script = [
+    `if kill -0 ${pid} 2>/dev/null; then`,
+    hint
+      ? `  CMD="$(ps -o args= -p ${pid} 2>/dev/null || true)"; PGID="$(ps -o pgid= -p ${pid} 2>/dev/null | tr -d ' ')"; if [ -n "$CMD" ]; then if [ "$PGID" = "${pid}" ]; then kill -TERM -${pid} 2>/dev/null || true; else kill -TERM ${pid} 2>/dev/null || true; fi; fi`
+      : `  PGID="$(ps -o pgid= -p ${pid} 2>/dev/null | tr -d ' ')"; if [ "$PGID" = "${pid}" ]; then kill -TERM -${pid} 2>/dev/null || true; else kill -TERM ${pid} 2>/dev/null || true; fi`,
+    'fi',
+  ].join('\n');
+  await runSandboxCommand(sandbox, `sh -lc ${shellQuote(script)}`, WORKSPACE_ROOT, 10_000).catch(
+    () => undefined,
+  );
+}
+
 async function publishWorkspaceApp(
   workspaceId: string,
   params: {
     domain: string;
-    access?: 'Public' | 'Private';
     deploymentType?: 'Autoscale' | 'Reserved VM' | 'Static';
     buildCommand?: string;
     runCommand?: string;
@@ -2504,7 +3506,6 @@ async function publishWorkspaceApp(
 ) {
   const session = await getOrAwakeSession(workspaceId);
   const slug = normalizeDeploySlug(params.domain);
-  const access = params.access === 'Private' ? 'Private' : 'Public';
   const deploymentType =
     params.deploymentType === 'Reserved VM' || params.deploymentType === 'Static'
       ? params.deploymentType
@@ -2531,24 +3532,6 @@ async function publishWorkspaceApp(
   const deployId = `dep-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const logPath = `/tmp/deploy-${deployId}.log`;
 
-  for (const prev of deploymentsById.values()) {
-    if (
-      prev.workspaceId === workspaceId &&
-      prev.slug === slug &&
-      prev.status === 'Live'
-    ) {
-      if (prev.pid) {
-        await runSandboxCommand(
-          session.sandbox,
-          `sh -lc 'kill -TERM -${prev.pid} 2>/dev/null || kill -TERM ${prev.pid} 2>/dev/null || true'`,
-          WORKSPACE_ROOT,
-          10_000,
-        ).catch(() => undefined);
-      }
-      prev.status = 'Superseded';
-    }
-  }
-
   let buildLog = '';
   if (buildCommand) {
     const buildCmdScript = `${RUNTIME_PATH_PREFIX}
@@ -2571,7 +3554,6 @@ ${buildCommand}`;
         slug,
         url: `/apps/${slug}/`,
         directUrl: `https://${session.sandbox.getHost(port)}`,
-        access,
         deploymentType,
         buildCommand,
         runCommand,
@@ -2590,6 +3572,25 @@ ${buildCommand}`;
         error: `Build failed (exit code ${buildRes.exitCode}).`,
         deployment: sanitizeDeploymentClientRecord(failedRecord),
       };
+    }
+  }
+
+  const previousLiveForSlugOrPort: WorkspaceDeploymentRecord[] = [];
+  for (const prev of deploymentsById.values()) {
+    if (
+      prev.workspaceId === workspaceId &&
+      prev.status === 'Live' &&
+      (prev.slug === slug || prev.port === port)
+    ) {
+      previousLiveForSlugOrPort.push(prev);
+    }
+  }
+
+  const stoppedOldRecords: WorkspaceDeploymentRecord[] = [];
+  for (const prev of previousLiveForSlugOrPort) {
+    if (prev.pid) {
+      await stopDeploymentProcessSafe(session.sandbox, prev.pid, prev.logPath);
+      stoppedOldRecords.push(prev);
     }
   }
 
@@ -2641,12 +3642,18 @@ tail -n 60 ${shellQuote(logPath)} 2>/dev/null || true`;
     : { stdout: 'DEAD' };
   const isAlive = aliveRes.stdout.includes('ALIVE');
 
+  for (const prev of previousLiveForSlugOrPort) {
+    if (isAlive) {
+      prev.status = 'Superseded';
+    } else if (stoppedOldRecords.includes(prev)) {
+      prev.status = 'Stopped';
+    }
+  }
+
   const directHost = session.sandbox.getHost(port);
   const directUrl = directHost.startsWith('http')
     ? directHost
     : `https://${directHost}`;
-  const accessToken =
-    access === 'Private' ? crypto.randomBytes(24).toString('hex') : undefined;
 
   const combinedLog = [
     buildLog ? `=== Build Output ===\n${buildLog}` : '',
@@ -2662,7 +3669,6 @@ tail -n 60 ${shellQuote(logPath)} 2>/dev/null || true`;
     slug,
     url: `/apps/${slug}/`,
     directUrl,
-    access,
     deploymentType,
     buildCommand,
     runCommand: effectiveRun,
@@ -2673,7 +3679,6 @@ tail -n 60 ${shellQuote(logPath)} 2>/dev/null || true`;
     buildLog: combinedLog,
     status: isAlive ? 'Live' : 'Failed',
     publishedAt: Date.now(),
-    accessToken,
   };
 
   deploymentsById.set(deployId, record);
@@ -2700,12 +3705,7 @@ async function stopWorkspaceDeployment(workspaceId: string, deployId: string) {
   }
   const session = await getOrAwakeSession(workspaceId);
   if (rec.pid) {
-    await runSandboxCommand(
-      session.sandbox,
-      `sh -lc 'kill -TERM -${rec.pid} 2>/dev/null || kill -TERM ${rec.pid} 2>/dev/null || true'`,
-      WORKSPACE_ROOT,
-      10_000,
-    ).catch(() => undefined);
+    await stopDeploymentProcessSafe(session.sandbox, rec.pid, rec.logPath);
   }
   rec.status = 'Stopped';
   saveDeploymentsIndex();
@@ -2758,68 +3758,6 @@ function getPublishedAppBySlug(slug: string): WorkspaceDeploymentRecord | null {
     }
   }
   return latest;
-}
-
-function parseCookieHeader(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    if (k) {
-      try {
-        out[k] = decodeURIComponent(v);
-      } catch {
-        out[k] = v;
-      }
-    }
-  }
-  return out;
-}
-
-function verifyPublishedAppAccess(
-  rec: WorkspaceDeploymentRecord,
-  request: IncomingMessage | { headers: IncomingMessage['headers']; url?: string },
-): { authorized: boolean; setCookieToken?: string } {
-  if (rec.access === 'Public') {
-    return { authorized: true };
-  }
-  const expected = rec.accessToken;
-  if (!expected) return { authorized: false };
-
-  const rawUrl = request.url || '/';
-  let queryToken = '';
-  try {
-    queryToken = new URL(rawUrl, 'http://localhost').searchParams.get('token') ?? '';
-  } catch {
-    queryToken = '';
-  }
-
-  const authHeader = request.headers.authorization;
-  const bearerToken =
-    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-
-  const cookies = parseCookieHeader(
-    typeof request.headers.cookie === 'string' ? request.headers.cookie : undefined,
-  );
-  const cookieToken = cookies[`ws_app_${rec.slug}`] ?? '';
-
-  const candidate = queryToken || bearerToken || cookieToken;
-  if (!candidate) return { authorized: false };
-
-  const a = Buffer.from(candidate);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return { authorized: false };
-  }
-  return {
-    authorized: true,
-    setCookieToken: queryToken ? expected : undefined,
-  };
 }
 
 function maskDatabaseUrl(raw: string): string {
@@ -2902,6 +3840,15 @@ if ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
     fi
   fi
 fi
+if ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+  if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1; then
+    PG_DATA="$HOME/.postgres-data"
+    if [ ! -f "$PG_DATA/PG_VERSION" ]; then
+      initdb -D "$PG_DATA" -A trust -U "$(id -un)" >/dev/null
+    fi
+    pg_ctl -D "$PG_DATA" -o "-h 127.0.0.1 -p 5432 -k /tmp" -l /tmp/workspace-postgres.log start >/dev/null
+  fi
+fi
 
 if ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
   echo "PostgreSQL failed to start on 127.0.0.1:5432" >&2
@@ -2943,7 +3890,7 @@ GRANT ALL PRIVILEGES ON DATABASE ${dbName} TO ${dbUser};
   const roleRes = await runSandboxCommand(
     session.sandbox,
     `bash -lc ${shellQuote(
-      `SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}" && rm -f ${sqlInitFile}`,
+      `${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if id -u postgres >/dev/null 2>&1; then $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}"; else psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; fi; RC=$?; rm -f ${shellQuote(sqlInitFile)}; exit $RC`,
     )}`,
     WORKSPACE_ROOT,
     30_000,
@@ -3022,10 +3969,15 @@ async function listWorkspaceDatabaseTables(
 
   if (cleanTarget !== 'postgresql') {
     const sqlitePath = resolveSqliteTarget(cleanTarget);
+    const exists = await session.sandbox.files.exists(sqlitePath);
+    if (!exists) {
+      throw new HttpStatusError(404, `SQLite database file not found: ${cleanTarget}`);
+    }
     const pyScript = `
 import json, sqlite3, sys
+from urllib.parse import quote
 db_path = sys.argv[1]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(f"file:{quote(db_path)}?mode=ro", uri=True)
 cur = conn.cursor()
 tables = []
 for (name,) in cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
@@ -3072,7 +4024,11 @@ SELECT json_build_object(
       SELECT
         c.table_name AS name,
         c.table_schema AS schema,
-        COALESCE(s.n_live_tup, 0)::bigint AS "rowCount",
+        COALESCE(
+          NULLIF(s.n_live_tup, 0),
+          CASE WHEN cl.reltuples >= 0 THEN cl.reltuples::bigint ELSE 0 END,
+          0
+        )::bigint AS "rowCount",
         (
           SELECT json_agg(json_build_object(
             'name', cols.column_name,
@@ -3085,6 +4041,10 @@ SELECT json_build_object(
       FROM information_schema.tables c
       LEFT JOIN pg_stat_user_tables s
         ON s.schemaname = c.table_schema AND s.relname = c.table_name
+      LEFT JOIN pg_namespace n
+        ON n.nspname = c.table_schema
+      LEFT JOIN pg_class cl
+        ON cl.relnamespace = n.oid AND cl.relname = c.table_name AND cl.relkind = 'r'
       WHERE c.table_schema = 'public' AND c.table_type = 'BASE TABLE'
       ORDER BY c.table_name
     ) t
@@ -3147,10 +4107,16 @@ async function runWorkspaceDatabaseQuery(
     await session.sandbox.files.write(
       pyFile,
       `
-import json, sqlite3, sys
+import json, math, sqlite3, sys
 db_path, sql_path = sys.argv[1], sys.argv[2]
 with open(sql_path, "r", encoding="utf-8") as f:
     sql_text = f.read()
+def safe_val(v):
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(v).hex()
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return str(v)
+    return v
 conn = sqlite3.connect(db_path)
 cur = conn.cursor()
 statements = []
@@ -3172,7 +4138,7 @@ for stmt in statements:
     if cur.description:
         last_cols = [d[0] for d in cur.description]
         raw_rows = cur.fetchmany(500)
-        last_rows = [dict(zip(last_cols, r)) for r in raw_rows]
+        last_rows = [{k: safe_val(v) for k, v in zip(last_cols, r)} for r in raw_rows]
     else:
         last_cols = []
         last_rows = []
@@ -3180,9 +4146,9 @@ for stmt in statements:
             total_affected += cur.rowcount
 conn.commit()
 if last_cols:
-    print(json.dumps({"columns": last_cols, "rows": last_rows, "rowCount": len(last_rows), "message": f"{len(last_rows)} row(s) returned"}))
+    print(json.dumps({"columns": last_cols, "rows": last_rows, "rowCount": len(last_rows), "message": f"{len(last_rows)} row(s) returned"}, allow_nan=False))
 else:
-    print(json.dumps({"columns": [], "rows": [], "rowCount": total_affected, "message": f"Query executed ({total_affected} row(s) affected)"}))
+    print(json.dumps({"columns": [], "rows": [], "rowCount": total_affected, "message": f"Query executed ({total_affected} row(s) affected)"}, allow_nan=False))
 `,
     );
     const res = await runSandboxCommand(
@@ -3230,10 +4196,9 @@ else:
     `
 import csv, io, json, os, re, subprocess, sys
 sql_path = sys.argv[1]
-with open(sql_path, "r", encoding="utf-8") as f:
-    sql_text = f.read()
+NULL_SENTINEL = "__WS_SQL_NULL_7f9a2d__"
 proc = subprocess.run(
-    ["psql", os.environ["DATABASE_URL"], "-v", "ON_ERROR_STOP=1", "--csv", "-c", sql_text],
+    ["psql", os.environ["DATABASE_URL"], "-v", "ON_ERROR_STOP=1", f"--pset=null={NULL_SENTINEL}", "--csv", "-f", sql_path],
     capture_output=True, text=True
 )
 if proc.returncode != 0:
@@ -3258,7 +4223,8 @@ data_rows = []
 for r in all_rows[1:501]:
     obj = {}
     for idx, c in enumerate(cols):
-        obj[c] = r[idx] if idx < len(r) else None
+        val = r[idx] if idx < len(r) else None
+        obj[c] = None if val == NULL_SENTINEL else val
     data_rows.append(obj)
 print(json.dumps({"columns": cols, "rows": data_rows, "rowCount": len(data_rows), "message": f"{len(data_rows)} row(s) returned"}))
 `,
@@ -3445,14 +4411,18 @@ async function snapshotWorkspacePackages(
     `cat ${shellQuote(`${WORKSPACE_ROOT}/.workspace-installed-packages`)} 2>/dev/null || true`,
     'echo "===PIP_USER==="',
     'python3 -m pip list --user --format=freeze 2>/dev/null | head -n 200 || true',
+    'echo "===PIP_SYS==="',
+    'python3 -m pip list --format=freeze 2>/dev/null | head -n 200 || true',
+    'echo "===UV_PIP==="',
+    'uv pip list --format=freeze 2>/dev/null | head -n 200 || true',
     'echo "===NPM_DEPS==="',
     `node -e "try{const p=require('${WORKSPACE_ROOT}/package.json');console.log(Object.keys({...p.dependencies,...p.devDependencies}).join('\\n'))}catch{}" 2>/dev/null || true`,
     'echo "===NPM_GLOBAL==="',
-    'npm ls -g --depth=0 --parseable 2>/dev/null | tail -n +2 | xargs -r -n1 basename 2>/dev/null | grep -vE "^(npm|corepack)$" | head -n 100 || true',
+    `npm ls -g --depth=0 --parseable 2>/dev/null | node -e "const fs=require('fs');const lines=fs.readFileSync(0,'utf8').split(/\\r?\\n/).slice(1).filter(Boolean);for(const p of lines){const m=p.match(/node_modules\\/((?:@[^\\/]+\\/)?[^\\/]+)$/);if(m&&m[1]!=='npm'&&m[1]!=='corepack')console.log(m[1]);}" 2>/dev/null | head -n 100 || true`,
     'echo "===GO_MOD==="',
-    `awk '/^require \\(/{f=1;next}/^\\)/{f=0}f{print $1}/^require [^\\(]/{print $2}' ${shellQuote(`${WORKSPACE_ROOT}/go.mod`)} 2>/dev/null | head -n 100 || true`,
+    `awk '{sub(/\\/\\/.*/,"")} /^require[[:space:]]*\\(/{f=1;next} /^\\)/{f=0;next} f && $1!=""{print $1} /^require[[:space:]]+[^\\(]/{if($2!="") print $2}' ${shellQuote(`${WORKSPACE_ROOT}/go.mod`)} 2>/dev/null | head -n 100 || true`,
     'echo "===CARGO_TOML==="',
-    `awk '/^\\[dependencies\\]/{f=1;next}/^\\[/{f=0}f && /=/{sub(/=.*/,""); gsub(/ /,""); if($0!="") print $0}' ${shellQuote(`${WORKSPACE_ROOT}/Cargo.toml`)} 2>/dev/null | head -n 100 || true`,
+    `awk '{sub(/#.*/,"")} /^\\[(dependencies|dev-dependencies|build-dependencies)\\][[:space:]]*$/{f=1;next} /^\\[/{f=0;next} f && /=/{sub(/=.*/,""); gsub(/[[:space:]]+/,""); if($0!="") print $0}' ${shellQuote(`${WORKSPACE_ROOT}/Cargo.toml`)} 2>/dev/null | head -n 100 || true`,
   ].join('\n');
 
   const probe = await runSandboxCommand(
@@ -3476,12 +4446,28 @@ async function snapshotWorkspacePackages(
     }
   }
 
+  const excludedPythonTooling = new Set([
+    'pip',
+    'setuptools',
+    'wheel',
+    'distribute',
+    'pkg-resources',
+  ]);
+  const filterPythonFreeze = (lines: string[] | undefined) =>
+    (lines || [])
+      .map((x) => x.trim())
+      .filter((x) => {
+        if (!x || x.startsWith('-') || !SAFE_PACKAGE_REGEX.test(x)) return false;
+        const base = x.split(/[=@\[~<>!]/)[0]?.toLowerCase().replace(/_/g, '-') ?? '';
+        return Boolean(base) && !excludedPythonTooling.has(base);
+      });
+
   const markerPip = (sections['===INSTALLED_MARKER==='] || [])
     .map((x) => x.replace(/^(pip|uv):/, '').trim())
     .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
-  const userPip = (sections['===PIP_USER==='] || [])
-    .map((x) => x.trim())
-    .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
+  const userPip = filterPythonFreeze(sections['===PIP_USER===']);
+  const sysPip = filterPythonFreeze(sections['===PIP_SYS===']);
+  const uvPip = filterPythonFreeze(sections['===UV_PIP===']);
   const npmLocal = (sections['===NPM_DEPS==='] || []).filter(
     (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
   );
@@ -3500,8 +4486,8 @@ async function snapshotWorkspacePackages(
     .map((r) => r.id);
 
   const manifest: PersistedPackageManifest = {
-    pip: mergeStringLists(prev.pip, [...markerPip, ...userPip]),
-    uv: prev.uv,
+    pip: mergeStringLists(prev.pip, [...markerPip, ...userPip, ...sysPip]),
+    uv: mergeStringLists(prev.uv, uvPip),
     npm: mergeStringLists(prev.npm, [...npmLocal, ...npmGlobal]),
     cargo: mergeStringLists(prev.cargo, cargoDeps),
     go: mergeStringLists(prev.go, goDeps),
@@ -3586,12 +4572,19 @@ async function restoreWorkspacePackages(
   }
 
   if (manifest.nix.length > 0) {
-    try {
-      const res = await installNixPackages(workspaceId, manifest.nix);
-      if (res.exit_code === 0) restored.nix = manifest.nix.length;
-      else errors.push(`Nix: ${res.stderr.trim() || 'telepítés sikertelen'}`);
-    } catch (e) {
-      errors.push(`Nix: ${e instanceof Error ? e.message : 'hiba'}`);
+    for (let i = 0; i < manifest.nix.length; i += 25) {
+      const batch = manifest.nix.slice(i, i + 25);
+      if (batch.length === 0) continue;
+      try {
+        const res = await installNixPackages(workspaceId, batch);
+        if (res.exit_code === 0) {
+          restored.nix = (restored.nix ?? 0) + batch.length;
+        } else {
+          errors.push(`Nix: ${res.stderr.trim().slice(0, 200) || 'telepítés sikertelen'}`);
+        }
+      } catch (e) {
+        errors.push(`Nix: ${e instanceof Error ? e.message : 'hiba'}`);
+      }
     }
   }
 
@@ -3629,11 +4622,14 @@ async function restoreWorkspacePackages(
 }
 
 function validateGitRepoPath(rawPath: string): string {
-  const trimmed = rawPath.trim().replace(/\\/g, '/');
-  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/')) {
+  if (!rawPath || !rawPath.trim()) {
     throw new HttpStatusError(400, 'Érvénytelen fájlelérési út.');
   }
-  const normalized = path.posix.normalize(trimmed);
+  const slashed = rawPath.replace(/\\/g, '/');
+  if (slashed.includes('\0') || slashed.startsWith('/')) {
+    throw new HttpStatusError(400, 'Érvénytelen fájlelérési út.');
+  }
+  const normalized = path.posix.normalize(slashed);
   if (
     !normalized ||
     normalized === '.' ||
@@ -3651,6 +4647,9 @@ function validateGitRepoPath(rawPath: string): string {
   return normalized;
 }
 
+const INVALID_GIT_REF_REGEX = new RegExp('[\\x00-\\x20\\x7f~^:?*[\\\\]');
+const INVALID_GIT_URL_REGEX = new RegExp('[\\x00-\\x1f\\x7f\\s]');
+
 function validateGitBranchOrRef(raw: string): string {
   const ref = raw.trim();
   if (
@@ -3664,8 +4663,7 @@ function validateGitBranchOrRef(raw: string): string {
     ref.includes('..') ||
     ref.includes('//') ||
     ref.includes('@{') ||
-    // eslint-disable-next-line no-control-regex
-    /[\x00-\x20\x7f~^:?*[\\]/.test(ref)
+    INVALID_GIT_REF_REGEX.test(ref)
   ) {
     throw new HttpStatusError(400, `Érvénytelen Git ág vagy hivatkozás: "${raw}".`);
   }
@@ -3707,8 +4705,7 @@ function isBlockedGitHost(hostname: string): boolean {
 
 function validateGitRemoteUrl(raw: string): string {
   const url = raw.trim();
-  // eslint-disable-next-line no-control-regex
-  if (!url || url.length > 500 || url.startsWith('-') || /[\x00-\x1f\x7f\s]/.test(url)) {
+  if (!url || url.length > 500 || url.startsWith('-') || INVALID_GIT_URL_REGEX.test(url)) {
     throw new HttpStatusError(400, 'Érvénytelen Git távoli URL.');
   }
   const lower = url.toLowerCase();
@@ -3746,7 +4743,14 @@ function validateGitRemoteUrl(raw: string): string {
   if (!parsed.hostname || isBlockedGitHost(parsed.hostname)) {
     throw new HttpStatusError(400, 'Ez a kiszolgáló cím nem engedélyezett.');
   }
-  if (parsed.username || parsed.password) {
+  if (parsed.protocol === 'ssh:') {
+    if (parsed.password) {
+      throw new HttpStatusError(
+        400,
+        'Ne írj jelszót az SSH URL-be.',
+      );
+    }
+  } else if (parsed.username || parsed.password) {
     throw new HttpStatusError(
       400,
       'Ne írd a tokent vagy jelszót az URL-be; használd a külön token mezőt.',
@@ -3900,12 +4904,20 @@ async function getGitStatus(workspaceId: string) {
         '--porcelain=v2',
         '--branch',
         '-uall',
+        '-z',
       ]),
       runGitCommand(session.sandbox, ['remote', '-v']),
       runGitCommand(session.sandbox, ['config', '--get', 'user.name']),
       runGitCommand(session.sandbox, ['config', '--get', 'user.email']),
       runGitCommand(session.sandbox, ['stash', 'list']),
     ]);
+
+  if (statusRes.exitCode !== 0) {
+    throw new HttpStatusError(
+      400,
+      statusRes.stderr.trim() || 'Nem sikerült lekérni a Git állapotot.',
+    );
+  }
 
   let branch: string | null = null;
   let upstream: string | null = null;
@@ -3916,7 +4928,9 @@ async function getGitStatus(workspaceId: string) {
   const untracked: string[] = [];
   const conflicted: string[] = [];
 
-  for (const line of statusRes.stdout.split(/\r?\n/)) {
+  const tokens = statusRes.stdout.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const line = tokens[i];
     if (!line) continue;
     if (line.startsWith('# branch.head ')) {
       const val = line.slice('# branch.head '.length).trim();
@@ -3943,10 +4957,9 @@ async function getGitStatus(workspaceId: string) {
         if (xy[1] && xy[1] !== '.') unstaged.push({ path: filePath, status: xy[1] });
       }
     } else if (line.startsWith('2 ')) {
-      const tabIdx = line.indexOf('\t');
-      const head = tabIdx >= 0 ? line.slice(0, tabIdx) : line;
-      const orig = tabIdx >= 0 ? line.slice(tabIdx + 1) : undefined;
-      const parts = head.split(' ');
+      const parts = line.split(' ');
+      const orig = tokens[i + 1] ?? undefined;
+      if (i + 1 < tokens.length) i += 1;
       if (parts.length >= 10) {
         const xy = parts[1] ?? '';
         const filePath = parts.slice(9).join(' ');
@@ -4007,7 +5020,7 @@ async function getGitDiff(
 
   if (opts.commit) {
     const commitHash = opts.commit.trim();
-    if (!/^[a-fA-F0-9]{4,40}$/.test(commitHash)) {
+    if (!/^[a-fA-F0-9]{4,64}$/.test(commitHash)) {
       throw new HttpStatusError(400, 'Érvénytelen commit azonosító.');
     }
     const args = ['show', '--stat', '--patch', '--color=never', commitHash];
@@ -4033,13 +5046,13 @@ async function getGitDiff(
       try {
         const content = await session.sandbox.files.read(`${WORKSPACE_ROOT}/${safePath}`);
         const lines = content.split(/\r?\n/).slice(0, 400);
-        const fakeDiff = [
+        const untrackedDiff = [
           `--- /dev/null`,
           `+++ b/${safePath}`,
           `@@ -0,0 +1,${lines.length} @@`,
           ...lines.map((l) => `+${l}`),
         ].join('\n');
-        return { diff: fakeDiff, truncated: content.split(/\r?\n/).length > 400 };
+        return { diff: untrackedDiff, truncated: content.split(/\r?\n/).length > 400 };
       } catch {
         return { diff: '', truncated: false };
       }
@@ -4056,6 +5069,21 @@ async function getGitDiff(
 async function getGitLog(workspaceId: string, limit = 40) {
   const session = await getOrAwakeSession(workspaceId);
   await ensureGitAvailable(session.sandbox);
+  const check = await runGitCommand(session.sandbox, [
+    'rev-parse',
+    '--is-inside-work-tree',
+  ]);
+  if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
+    return { commits: [] };
+  }
+  const headCheck = await runGitCommand(session.sandbox, [
+    'rev-parse',
+    '--verify',
+    'HEAD',
+  ]);
+  if (headCheck.exitCode !== 0) {
+    return { commits: [] };
+  }
   const capped = Math.max(1, Math.min(200, Math.trunc(limit) || 40));
   const sep = '\x1f';
   const recSep = '\x1e';
@@ -4067,7 +5095,10 @@ async function getGitLog(workspaceId: string, limit = 40) {
     `--pretty=format:${format}`,
   ]);
   if (res.exitCode !== 0) {
-    return { commits: [] };
+    throw new HttpStatusError(
+      400,
+      res.stderr.trim() || 'Nem sikerült lekérni a commit előzményeket.',
+    );
   }
   const commits = res.stdout
     .split(recSep)
@@ -4097,6 +5128,13 @@ async function getGitLog(workspaceId: string, limit = 40) {
 async function getGitBranches(workspaceId: string) {
   const session = await getOrAwakeSession(workspaceId);
   await ensureGitAvailable(session.sandbox);
+  const check = await runGitCommand(session.sandbox, [
+    'rev-parse',
+    '--is-inside-work-tree',
+  ]);
+  if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
+    return { local: [], remote: [] };
+  }
   const res = await runGitCommand(session.sandbox, [
     'for-each-ref',
     '--format=%(HEAD)|%(refname:short)|%(refname)|%(upstream:short)',
@@ -4104,7 +5142,10 @@ async function getGitBranches(workspaceId: string) {
     'refs/remotes',
   ]);
   if (res.exitCode !== 0) {
-    return { local: [], remote: [] };
+    throw new HttpStatusError(
+      400,
+      res.stderr.trim() || 'Nem sikerült lekérni az ágakat.',
+    );
   }
   const local: Array<{ name: string; current: boolean; upstream: string | null }> = [];
   const remote: string[] = [];
@@ -4583,7 +5624,6 @@ app.post(
       }
       const result = await publishWorkspaceApp(workspaceId, {
         domain: body.domain,
-        access: body.access === 'Private' ? 'Private' : 'Public',
         deploymentType:
           body.deploymentType === 'Reserved VM' || body.deploymentType === 'Static'
             ? body.deploymentType
@@ -4636,34 +5676,10 @@ async function proxyPublishedAppRequest(req: Request, res: Response) {
       return;
     }
 
-    const authCheck = verifyPublishedAppAccess(rec, req);
-    if (!authCheck.authorized) {
-      res
-        .status(401)
-        .send(
-          `Private deployment "${slug}" requires an access token (?token=... or Authorization: Bearer).`,
-        );
-      return;
-    }
-    if (authCheck.setCookieToken) {
-      res.setHeader(
-        'Set-Cookie',
-        `ws_app_${rec.slug}=${encodeURIComponent(authCheck.setCookieToken)}; Path=/apps/${rec.slug}; HttpOnly; Secure; SameSite=None; Partitioned`,
-      );
-    }
-
     const prefix = `/apps/${encodeURIComponent(slug)}`;
     let rawPath = '/';
     if (req.originalUrl.toLowerCase().startsWith(prefix.toLowerCase())) {
       rawPath = req.originalUrl.slice(prefix.length) || '/';
-    }
-    try {
-      const parsed = new URL(rawPath, 'http://localhost');
-      if (parsed.searchParams.has('token')) {
-        parsed.searchParams.delete('token');
-        rawPath = `${parsed.pathname}${parsed.search}`;
-      }
-    } catch {
     }
 
     const chunks: Buffer[] = [];
@@ -4752,7 +5768,6 @@ app.post(
   },
 );
 
-// --- Editor state & package persistence routes ---
 app.get(
   '/api/workspaces/:workspaceId/state',
   (req: Request, res: Response) => {
@@ -4856,7 +5871,6 @@ app.post(
   },
 );
 
-// --- Full Git routes ---
 app.get(
   '/api/workspaces/:workspaceId/git/status',
   async (req: Request, res: Response) => {
@@ -4930,7 +5944,9 @@ app.post(
           ? body.token.trim()
           : undefined;
 
-      const tmpDir = `/tmp/.git-clone-${crypto.randomBytes(8).toString('hex')}`;
+      const cloneSuffix = crypto.randomBytes(8).toString('hex');
+      const tmpDir = `/tmp/.git-clone-${cloneSuffix}`;
+      const backupGit = `/tmp/.git-backup-${cloneSuffix}`;
       const args = ['clone', '--depth', '50'];
       if (branch) args.push('--branch', branch);
       args.push('--', url, tmpDir);
@@ -4947,9 +5963,20 @@ app.post(
             cloneRes.stderr.trim() || 'A klónozás sikertelen.',
           );
         }
+        const copyScript = [
+          'set -e',
+          `rm -rf ${shellQuote(backupGit)}`,
+          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.git`)} ]; then mv ${shellQuote(`${WORKSPACE_ROOT}/.git`)} ${shellQuote(backupGit)}; fi`,
+          `if ! cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/; then`,
+          `  rm -rf ${shellQuote(`${WORKSPACE_ROOT}/.git`)}`,
+          `  if [ -e ${shellQuote(backupGit)} ]; then mv ${shellQuote(backupGit)} ${shellQuote(`${WORKSPACE_ROOT}/.git`)}; fi`,
+          '  exit 1',
+          'fi',
+          `rm -rf ${shellQuote(backupGit)}`,
+        ].join('\n');
         const syncRes = await runSandboxCommand(
           session.sandbox,
-          `sh -lc ${shellQuote(`cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/`)}`,
+          `sh -lc ${shellQuote(copyScript)}`,
           '/tmp',
           60_000,
         );
@@ -4963,7 +5990,7 @@ app.post(
       } finally {
         await runSandboxCommand(
           session.sandbox,
-          `rm -rf ${shellQuote(tmpDir)}`,
+          `rm -rf ${shellQuote(tmpDir)} ${shellQuote(backupGit)}`,
           '/tmp',
           15_000,
         ).catch(() => undefined);
@@ -4987,19 +6014,29 @@ app.post(
         req.body && typeof req.body === 'object'
           ? (req.body as { userName?: unknown; userEmail?: unknown })
           : {};
-      if (typeof body.userName === 'string' && body.userName.trim()) {
-        await runGitCommand(session.sandbox, [
-          'config',
-          'user.name',
-          body.userName.trim().slice(0, 120),
-        ]);
+      if (typeof body.userName === 'string') {
+        const trimmedName = body.userName.trim();
+        if (trimmedName) {
+          await runGitCommand(session.sandbox, [
+            'config',
+            'user.name',
+            trimmedName.slice(0, 120),
+          ]);
+        } else {
+          await runGitCommand(session.sandbox, ['config', '--unset', 'user.name']);
+        }
       }
-      if (typeof body.userEmail === 'string' && body.userEmail.trim()) {
-        await runGitCommand(session.sandbox, [
-          'config',
-          'user.email',
-          body.userEmail.trim().slice(0, 160),
-        ]);
+      if (typeof body.userEmail === 'string') {
+        const trimmedEmail = body.userEmail.trim();
+        if (trimmedEmail) {
+          await runGitCommand(session.sandbox, [
+            'config',
+            'user.email',
+            trimmedEmail.slice(0, 160),
+          ]);
+        } else {
+          await runGitCommand(session.sandbox, ['config', '--unset', 'user.email']);
+        }
       }
       res.json({ ok: true, status: await getGitStatus(workspaceId) });
     } catch (err) {
@@ -5022,11 +6059,19 @@ app.post(
       let args: string[];
       if (body.all === true) {
         args = ['add', '-A'];
-      } else if (Array.isArray(body.paths) && body.paths.length > 0) {
+      } else if (Array.isArray(body.paths)) {
+        if (body.paths.length === 0) {
+          res.json({ ok: true, status: await getGitStatus(workspaceId) });
+          return;
+        }
         const safePaths = body.paths
           .filter((p): p is string => typeof p === 'string')
           .slice(0, 200)
           .map(validateGitRepoPath);
+        if (safePaths.length === 0) {
+          res.json({ ok: true, status: await getGitStatus(workspaceId) });
+          return;
+        }
         args = ['add', '--', ...safePaths];
       } else {
         res.status(400).json({ error: 'Adj meg fájlokat vagy válaszd az összeset.' });
@@ -5060,11 +6105,19 @@ app.post(
       let args: string[];
       if (body.all === true) {
         args = hasHead ? ['reset', 'HEAD'] : ['rm', '--cached', '-r', '.'];
-      } else if (Array.isArray(body.paths) && body.paths.length > 0) {
+      } else if (Array.isArray(body.paths)) {
+        if (body.paths.length === 0) {
+          res.json({ ok: true, status: await getGitStatus(workspaceId) });
+          return;
+        }
         const safePaths = body.paths
           .filter((p): p is string => typeof p === 'string')
           .slice(0, 200)
           .map(validateGitRepoPath);
+        if (safePaths.length === 0) {
+          res.json({ ok: true, status: await getGitStatus(workspaceId) });
+          return;
+        }
         args = hasHead
           ? ['reset', 'HEAD', '--', ...safePaths]
           : ['rm', '--cached', '--', ...safePaths];
@@ -5503,7 +6556,21 @@ app.get(
       const workspaceId = String(req.params.workspaceId || '');
       const session = await getOrAwakeSession(workspaceId);
       await ensureGitAvailable(session.sandbox);
+      const check = await runGitCommand(session.sandbox, [
+        'rev-parse',
+        '--is-inside-work-tree',
+      ]);
+      if (check.exitCode !== 0 || check.stdout.trim() !== 'true') {
+        res.json({ stashes: [] });
+        return;
+      }
       const r = await runGitCommand(session.sandbox, ['stash', 'list']);
+      if (r.exitCode !== 0) {
+        throw new HttpStatusError(
+          400,
+          r.stderr.trim() || 'Nem sikerült lekérni a stash listát.',
+        );
+      }
       const stashes = r.stdout
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -5691,6 +6758,14 @@ const WORKSPACE_AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: 'File path relative to /home/user/workspace.',
         },
+        offset: {
+          type: Type.NUMBER,
+          description: 'Optional character offset to start reading from (default 0).',
+        },
+        limit: {
+          type: Type.NUMBER,
+          description: 'Optional maximum characters to return (default 40000, max 80000).',
+        },
       },
       required: ['path'],
     },
@@ -5763,6 +6838,37 @@ const WORKSPACE_AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
+async function captureWorkspaceFileFingerprints(
+  workspaceId: string,
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    const session = await getOrAwakeSession(workspaceId);
+    const findCmd = `find ${shellQuote(WORKSPACE_ROOT)} -maxdepth 6 \\( -name node_modules -o -name .git -o -name __pycache__ -o -name .venv -o -name venv -o -name dist -o -name build -o -name target -o -name .next -o -name .cache \\) -prune -o -type f -printf '%T@\\t%s\\t%P\\0' 2>/dev/null || true`;
+    const res = await runSandboxCommand(
+      session.sandbox,
+      `sh -lc ${shellQuote(findCmd)}`,
+      WORKSPACE_ROOT,
+      10_000,
+    );
+    if (res.exitCode !== 0 || !res.stdout) return map;
+    for (const rec of res.stdout.split('\0')) {
+      if (!rec) continue;
+      const firstTab = rec.indexOf('\t');
+      const secondTab = firstTab >= 0 ? rec.indexOf('\t', firstTab + 1) : -1;
+      if (firstTab < 0 || secondTab < 0) continue;
+      const mtime = rec.slice(0, firstTab);
+      const size = rec.slice(firstTab + 1, secondTab);
+      const rel = rec.slice(secondTab + 1);
+      if (rel && !isBlockedAgentPath(rel)) {
+        map.set(rel, `${mtime}:${size}`);
+      }
+    }
+  } catch {
+  }
+  return map;
+}
+
 async function executeWorkspaceAgentTool(
   workspaceId: string,
   name: string,
@@ -5798,15 +6904,40 @@ async function executeWorkspaceAgentTool(
         };
       }
       const data = await readWorkspaceFile(workspaceId, filePath);
+      const totalChars = data.content.length;
+      const rawOffset =
+        typeof args.offset === 'number' && Number.isFinite(args.offset)
+          ? Math.max(0, Math.min(totalChars, Math.trunc(args.offset)))
+          : 0;
+      const rawLimit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(80_000, Math.trunc(args.limit)))
+          : 40_000;
+      const slice = data.content.slice(rawOffset, rawOffset + rawLimit);
+      const truncated = rawOffset + slice.length < totalChars;
       return {
-        output: { path: data.path, content: data.content.slice(0, 40_000) },
+        output: {
+          path: data.path,
+          content: slice,
+          offset: rawOffset,
+          limit: rawLimit,
+          totalChars,
+          truncated,
+        },
         summary: `Read ${filePath}`,
         ok: true,
       };
     }
     if (name === 'write_file') {
       const filePath = typeof args.path === 'string' ? args.path.trim() : '';
-      const content = typeof args.content === 'string' ? args.content : '';
+      if (typeof args.content !== 'string') {
+        return {
+          output: { error: 'content must be a string.' },
+          summary: `Invalid content for ${filePath}`,
+          ok: false,
+        };
+      }
+      const content = args.content;
       if (!filePath || isBlockedAgentPath(filePath)) {
         return {
           output: { error: 'Cannot write to protected path.' },
@@ -5819,7 +6950,11 @@ async function executeWorkspaceAgentTool(
         filePath.replace(/^\/home\/user\/workspace\//, '').replace(/^\/+/, ''),
       );
       return {
-        output: { ok: true, path: res.path, bytes: content.length },
+        output: {
+          ok: true,
+          path: res.path,
+          bytes: Buffer.byteLength(content, 'utf8'),
+        },
         summary: `Wrote ${filePath}`,
         ok: true,
       };
@@ -5833,7 +6968,14 @@ async function executeWorkspaceAgentTool(
           ok: false,
         };
       }
+      const before = await captureWorkspaceFileFingerprints(workspaceId);
       const res = await runWorkspaceCommand(workspaceId, command);
+      const after = await captureWorkspaceFileFingerprints(workspaceId);
+      for (const [rel, fp] of after.entries()) {
+        if (before.get(rel) !== fp) {
+          modifiedFiles.add(rel);
+        }
+      }
       return {
         output: {
           exit_code: res.exit_code,
@@ -5954,7 +7096,16 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
           return;
         }
         const item = raw as { role: 'user' | 'assistant'; text: string };
-        history.push({ role: item.role, text: item.text });
+        const trimmedItemText = item.text.trim();
+        if (!trimmedItemText) continue;
+        const prevItem = history[history.length - 1];
+        if (prevItem && prevItem.role === item.role) {
+          if (prevItem.text.trim() !== trimmedItemText) {
+            prevItem.text = `${prevItem.text}\n${item.text}`;
+          }
+        } else {
+          history.push({ role: item.role, text: item.text });
+        }
       }
     }
 
@@ -6070,7 +7221,8 @@ CURRENT MODE: ${modeInstruction}`;
         }
 
         const responseParts = [];
-        for (const call of calls) {
+        for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+          const call = calls[callIndex]!;
           const toolName = call.name || '';
           const toolArgs = (call.args as Record<string, unknown>) || {};
           const outcome = await executeWorkspaceAgentTool(
@@ -6084,9 +7236,10 @@ CURRENT MODE: ${modeInstruction}`;
             summary: outcome.summary,
             ok: outcome.ok,
           });
+          const callId = call.id || `${toolName}_${step}_${callIndex}`;
           responseParts.push(
             createPartFromFunctionResponse(
-              call.id || toolName,
+              callId,
               toolName,
               outcome.output,
             ),
@@ -6126,15 +7279,29 @@ CURRENT MODE: ${modeInstruction}`;
       loopResult = await runAgentLoop('gemini-3.5-flash-lite');
     }
 
-    const text = (loopResult.response.text ?? '').trim();
+    let text = (loopResult.response.text ?? '').trim();
     if (!text) {
-      const finishReason = loopResult.response.candidates?.[0]?.finishReason;
-      res.status(502).json({
-        error: finishReason
-          ? `Agent returned an empty response (${finishReason}). Try rephrasing your request.`
-          : 'Agent returned an empty response. Please try again.',
-      });
-      return;
+      if (
+        loopResult.toolActions.some((action) => action.ok) ||
+        loopResult.modifiedFiles.length > 0
+      ) {
+        const actionSummary = loopResult.toolActions
+          .map((action) => `- ${action.summary}`)
+          .join('\n');
+        const filesNote =
+          loopResult.modifiedFiles.length > 0
+            ? `\nMódosított fájlok: ${loopResult.modifiedFiles.join(', ')}`
+            : '';
+        text = `Elvégeztem a kért műveleteket:\n${actionSummary}${filesNote}`;
+      } else {
+        const finishReason = loopResult.response.candidates?.[0]?.finishReason;
+        res.status(502).json({
+          error: finishReason
+            ? `Agent returned an empty response (${finishReason}). Try rephrasing your request.`
+            : 'Agent returned an empty response. Please try again.',
+        });
+        return;
+      }
     }
 
     res.json({
@@ -6162,6 +7329,663 @@ CURRENT MODE: ${modeInstruction}`;
         : 500;
     res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   }
+});
+
+interface DeviceBridgeHub {
+  clients: Set<WebSocket>;
+  pollTimer: ReturnType<typeof setInterval> | null;
+  polling: boolean;
+  inFlightIds: Set<string>;
+  pendingRequests: Map<string, { ws: WebSocket; timer: ReturnType<typeof setTimeout> }>;
+}
+
+const deviceBridgeHubs = new Map<string, DeviceBridgeHub>();
+
+function getOrCreateDeviceBridgeHub(workspaceId: string): DeviceBridgeHub {
+  let hub = deviceBridgeHubs.get(workspaceId);
+  if (!hub) {
+    hub = {
+      clients: new Set(),
+      pollTimer: null,
+      polling: false,
+      inFlightIds: new Set(),
+      pendingRequests: new Map(),
+    };
+    deviceBridgeHubs.set(workspaceId, hub);
+  }
+  return hub;
+}
+
+async function writeDeviceRpcResponse(
+  workspaceId: string,
+  reqId: string,
+  payload: { ok: boolean; result?: unknown; error?: string },
+): Promise<void> {
+  const session = sessions.get(workspaceId);
+  if (!session || session.status !== 'ready') return;
+  const resPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, `${reqId}.res.json`);
+  try {
+    await session.sandbox.files.makeDir(DEVICE_BRIDGE_RPC_DIR);
+    await session.sandbox.files.write(resPath, JSON.stringify(payload));
+  } catch {
+  }
+}
+
+async function pollDeviceBridgeRequests(
+  workspaceId: string,
+  hub: DeviceBridgeHub,
+): Promise<void> {
+  if (hub.polling || hub.clients.size === 0) return;
+  const session = sessions.get(workspaceId);
+  if (!session || session.status !== 'ready') return;
+
+  hub.polling = true;
+  try {
+    let entries: EntryInfo[] = [];
+    try {
+      entries = await session.sandbox.files.list(DEVICE_BRIDGE_RPC_DIR, { depth: 1 });
+    } catch {
+      return;
+    }
+
+    const reqEntries = entries.filter(
+      (e) => e.type !== FileType.DIR && e.name.endsWith('.req.json'),
+    );
+    if (reqEntries.length === 0) return;
+
+    const openClients = Array.from(hub.clients).filter(
+      (c) => c.readyState === WebSocket.OPEN,
+    );
+    if (openClients.length === 0) return;
+    const targetWs = openClients[openClients.length - 1]!;
+
+    for (const entry of reqEntries) {
+      const reqId = entry.name.slice(0, -'.req.json'.length);
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(reqId)) continue;
+      if (hub.inFlightIds.has(reqId)) continue;
+      hub.inFlightIds.add(reqId);
+
+      const reqPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, entry.name);
+      try {
+        const rawText = await session.sandbox.files.read(reqPath, { format: 'text' });
+        await session.sandbox.files.remove(reqPath).catch(() => undefined);
+        const parsed = JSON.parse(rawText) as {
+          module?: string;
+          method?: string;
+          args?: Record<string, unknown>;
+        };
+        const timer = setTimeout(() => {
+          hub.pendingRequests.delete(reqId);
+          hub.inFlightIds.delete(reqId);
+          void writeDeviceRpcResponse(workspaceId, reqId, {
+            ok: false,
+            error: 'A kliens eszköz nem válaszolt időben.',
+          });
+        }, 125_000);
+        timer.unref?.();
+        hub.pendingRequests.set(reqId, { ws: targetWs, timer });
+        targetWs.send(
+          JSON.stringify({
+            type: 'rpc_request',
+            requestId: reqId,
+            module: String(parsed.module || ''),
+            method: String(parsed.method || ''),
+            args: parsed.args && typeof parsed.args === 'object' ? parsed.args : {},
+          }),
+        );
+      } catch (err) {
+        hub.inFlightIds.delete(reqId);
+        await writeDeviceRpcResponse(workspaceId, reqId, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Érvénytelen eszköz-híd kérés.',
+        });
+      }
+    }
+  } finally {
+    hub.polling = false;
+  }
+}
+
+async function handleDeviceBridgeConnection(ws: WebSocket, workspaceId: string) {
+  let closedEarly = false;
+  ws.on('close', () => {
+    closedEarly = true;
+  });
+  ws.on('error', () => {
+    closedEarly = true;
+  });
+
+  try {
+    const session = await getOrAwakeSession(workspaceId);
+    await ensureDeviceBridgeFiles(session.sandbox);
+  } catch {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close(1008);
+    }
+    return;
+  }
+
+  if (
+    closedEarly ||
+    ws.readyState === WebSocket.CLOSED ||
+    ws.readyState === WebSocket.CLOSING
+  ) {
+    return;
+  }
+
+  const hub = getOrCreateDeviceBridgeHub(workspaceId);
+  hub.clients.add(ws);
+
+  if (!hub.pollTimer) {
+    hub.pollTimer = setInterval(() => {
+      void pollDeviceBridgeRequests(workspaceId, hub);
+    }, 150);
+    hub.pollTimer.unref?.();
+  }
+
+  ws.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(String(raw)) as {
+        type?: unknown;
+        requestId?: unknown;
+        ok?: unknown;
+        result?: unknown;
+        error?: unknown;
+      };
+      if (msg.type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+        return;
+      }
+      if (msg.type === 'rpc_response' && typeof msg.requestId === 'string') {
+        const reqId = msg.requestId;
+        const pending = hub.pendingRequests.get(reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          hub.pendingRequests.delete(reqId);
+        }
+        hub.inFlightIds.delete(reqId);
+        void writeDeviceRpcResponse(workspaceId, reqId, {
+          ok: Boolean(msg.ok),
+          result: msg.result,
+          error: typeof msg.error === 'string' ? msg.error : undefined,
+        });
+      }
+    } catch {
+    }
+  });
+
+  const cleanupSocket = () => {
+    hub.clients.delete(ws);
+    for (const [reqId, pending] of Array.from(hub.pendingRequests.entries())) {
+      if (pending.ws === ws) {
+        clearTimeout(pending.timer);
+        hub.pendingRequests.delete(reqId);
+        hub.inFlightIds.delete(reqId);
+        void writeDeviceRpcResponse(workspaceId, reqId, {
+          ok: false,
+          error: 'A kliens eszköz bontotta a kapcsolatot.',
+        });
+      }
+    }
+    if (hub.clients.size === 0) {
+      if (hub.pollTimer) {
+        clearInterval(hub.pollTimer);
+        hub.pollTimer = null;
+      }
+      if (hub.pendingRequests.size === 0) {
+        deviceBridgeHubs.delete(workspaceId);
+      }
+    }
+  };
+
+  ws.on('close', cleanupSocket);
+  ws.on('error', cleanupSocket);
+}
+
+interface ShortcutInputFile {
+  name: string;
+  content: string;
+  encoding?: 'utf8' | 'base64';
+}
+
+interface ShortcutJobRecord {
+  id: string;
+  workspaceId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  script: string | null;
+  hasInlineCode: boolean;
+  args: string[];
+  inputFiles: string[];
+  createdAt: number;
+  finishedAt: number | null;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  background: boolean;
+  handle?: CommandHandle;
+  renewTimer?: ReturnType<typeof setInterval> | null;
+}
+
+const shortcutJobs = new Map<string, ShortcutJobRecord>();
+const MAX_SHORTCUT_OUTPUT_CHARS = 128 * 1024;
+
+function pruneOldShortcutJobs(): void {
+  if (shortcutJobs.size <= 100) return;
+  const entries = Array.from(shortcutJobs.values()).sort((a, b) => a.createdAt - b.createdAt);
+  for (const job of entries) {
+    if (shortcutJobs.size <= 100) break;
+    if (job.status !== 'running') {
+      shortcutJobs.delete(job.id);
+    }
+  }
+}
+
+function serializeShortcutJob(job: ShortcutJobRecord) {
+  return {
+    jobId: job.id,
+    workspaceId: job.workspaceId,
+    status: job.status,
+    script: job.script,
+    hasInlineCode: job.hasInlineCode,
+    args: job.args,
+    inputFiles: job.inputFiles,
+    createdAt: job.createdAt,
+    finishedAt: job.finishedAt,
+    exitCode: job.exitCode,
+    stdout: job.stdout,
+    stderr: job.stderr,
+    output: job.stdout.trimEnd(),
+    background: job.background,
+    statusUrl: `/api/workspaces/${encodeURIComponent(job.workspaceId)}/shortcuts/jobs/${encodeURIComponent(job.id)}`,
+  };
+}
+
+function normalizeShortcutArgs(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .slice(0, 100)
+      .map((item) => (typeof item === 'string' ? item : String(item ?? '')))
+      .map((item) => item.slice(0, 8192));
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed.slice(0, 100).map((item) => String(item ?? '').slice(0, 8192));
+        }
+      } catch {
+      }
+    }
+    return [trimmed.slice(0, 8192)];
+  }
+  return [];
+}
+
+function normalizeShortcutInputFiles(raw: unknown): ShortcutInputFile[] {
+  if (!Array.isArray(raw)) return [];
+  const list: ShortcutInputFile[] = [];
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.name !== 'string' || typeof obj.content !== 'string') continue;
+    const baseName = posixPath.basename(obj.name.trim()).replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!baseName || baseName === '.' || baseName === '..') continue;
+    list.push({
+      name: baseName.slice(0, 120),
+      content: obj.content,
+      encoding: obj.encoding === 'base64' ? 'base64' : 'utf8',
+    });
+  }
+  return list;
+}
+
+function resolveDefaultShortcutWorkspaceId(explicitWorkspaceId?: string, appId?: string): string {
+  if (explicitWorkspaceId && explicitWorkspaceId.trim()) {
+    return explicitWorkspaceId.trim();
+  }
+  if (appId && appId.trim()) {
+    const matched = findLatestSessionForApp(appId.trim());
+    if (matched) return matched.workspaceId;
+  }
+  let latestId: string | null = null;
+  let latestTs = -1;
+  for (const [id, entry] of persistedIndex.entries()) {
+    if (entry.status === 'terminated') continue;
+    const ts = entry.lastOpenedAt ?? entry.createdAt ?? 0;
+    if (ts > latestTs) {
+      latestTs = ts;
+      latestId = id;
+    }
+  }
+  if (!latestId) {
+    throw new HttpStatusError(404, 'Nincs elérhető munkaterület-sandbox.');
+  }
+  return latestId;
+}
+
+async function runWorkspaceShortcut(
+  workspaceId: string,
+  params: {
+    script?: string;
+    code?: string;
+    args?: string[];
+    stdin?: string;
+    files?: ShortcutInputFile[];
+    background?: boolean;
+    timeoutMs?: number;
+  },
+) {
+  const session = await getOrAwakeSession(workspaceId);
+  await ensureDeviceBridgeFiles(session.sandbox);
+
+  const scriptRaw = typeof params.script === 'string' ? params.script.trim() : '';
+  const codeRaw = typeof params.code === 'string' ? params.code : '';
+  if (!scriptRaw && !codeRaw.trim()) {
+    throw new HttpStatusError(400, 'Add meg a futtatandó script útvonalát vagy a Python kódot.');
+  }
+  if (codeRaw.length > 200_000) {
+    throw new HttpStatusError(400, 'A Python kód mérete legfeljebb 200 KB lehet.');
+  }
+
+  let resolvedScriptPath: string | null = null;
+  if (scriptRaw) {
+    resolvedScriptPath = resolveWorkspacePath(scriptRaw);
+    const exists = await session.sandbox.files.exists(resolvedScriptPath);
+    if (!exists) {
+      throw new HttpStatusError(404, `A szkript nem található: ${scriptRaw}`);
+    }
+  }
+
+  const jobId = crypto.randomUUID();
+  const stagedFiles: string[] = [];
+  if (params.files && params.files.length > 0) {
+    const inputsDir = posixPath.join(WORKSPACE_ROOT, '.shortcut_inputs');
+    await session.sandbox.files.makeDir(inputsDir);
+    for (const file of params.files) {
+      const targetPath = posixPath.join(inputsDir, file.name);
+      if (file.encoding === 'base64') {
+        const buf = Buffer.from(file.content, 'base64');
+        await session.sandbox.files.write(
+          targetPath,
+          buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        );
+      } else {
+        await session.sandbox.files.write(targetPath, file.content);
+      }
+      stagedFiles.push(`.shortcut_inputs/${file.name}`);
+    }
+  }
+
+  const tempCodePath = resolvedScriptPath ? null : `/tmp/.shortcut_code_${jobId}.py`;
+  const tempStdinPath = typeof params.stdin === 'string' && params.stdin.length > 0
+    ? `/tmp/.shortcut_stdin_${jobId}.txt`
+    : null;
+
+  if (tempCodePath) {
+    await session.sandbox.files.write(tempCodePath, codeRaw);
+  }
+  if (tempStdinPath && typeof params.stdin === 'string') {
+    await session.sandbox.files.write(tempStdinPath, params.stdin);
+  }
+
+  const args = params.args ?? [];
+  const targetScript = resolvedScriptPath ?? tempCodePath!;
+  const argString = args.map((a) => shellQuote(a)).join(' ');
+  const cleanupFiles = [tempCodePath, tempStdinPath].filter(Boolean).map((p) => shellQuote(p!)).join(' ');
+
+  const bashScript = [
+    RUNTIME_PATH_PREFIX,
+    'set -a; [ -f .env ] && . ./.env; set +a',
+    `export SHORTCUT_ARGS=${shellQuote(JSON.stringify(args))}`,
+    `export SHORTCUT_INPUT_FILES=${shellQuote(JSON.stringify(stagedFiles))}`,
+    cleanupFiles ? `trap 'rm -f ${cleanupFiles}' EXIT` : '',
+    tempStdinPath
+      ? `python3 ${shellQuote(targetScript)}${argString ? ` ${argString}` : ''} < ${shellQuote(tempStdinPath)}`
+      : `python3 ${shellQuote(targetScript)}${argString ? ` ${argString}` : ''}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const job: ShortcutJobRecord = {
+    id: jobId,
+    workspaceId,
+    status: 'running',
+    script: scriptRaw || null,
+    hasInlineCode: Boolean(!scriptRaw && codeRaw),
+    args,
+    inputFiles: stagedFiles,
+    createdAt: Date.now(),
+    finishedAt: null,
+    exitCode: null,
+    stdout: '',
+    stderr: '',
+    background: Boolean(params.background),
+    renewTimer: null,
+  };
+  shortcutJobs.set(jobId, job);
+  pruneOldShortcutJobs();
+
+  const appendOutput = (target: 'stdout' | 'stderr', chunk: string) => {
+    const next = job[target] + chunk;
+    job[target] =
+      next.length > MAX_SHORTCUT_OUTPUT_CHARS
+        ? next.slice(next.length - MAX_SHORTCUT_OUTPUT_CHARS)
+        : next;
+  };
+
+  const handle = await session.sandbox.commands.run(
+    `bash -lc ${shellQuote(bashScript)}`,
+    {
+      cwd: WORKSPACE_ROOT,
+      timeoutMs: 0,
+      background: true,
+      onStdout: (data) => appendOutput('stdout', data),
+      onStderr: (data) => appendOutput('stderr', data),
+    },
+  );
+  job.handle = handle;
+  job.renewTimer = setInterval(() => {
+    session.lastTimeoutRenewedAt = Date.now();
+    void session.sandbox.setTimeout(DEFAULT_TIMEOUT_MS).catch(() => undefined);
+  }, 45_000);
+  job.renewTimer.unref?.();
+
+  const completionPromise = handle
+    .wait()
+    .then((result) => {
+      const code = result.exitCode ?? 0;
+      if (job.status === 'running') {
+        job.status = code === 0 ? 'completed' : 'failed';
+      }
+      job.exitCode = code;
+      job.finishedAt = Date.now();
+    })
+    .catch((err: unknown) => {
+      const code = err instanceof CommandExitError ? err.exitCode : 1;
+      if (job.status === 'running') {
+        job.status = 'failed';
+      }
+      job.exitCode = code;
+      job.finishedAt = Date.now();
+    })
+    .finally(() => {
+      if (job.renewTimer) {
+        clearInterval(job.renewTimer);
+        job.renewTimer = null;
+      }
+    });
+
+  if (job.background) {
+    void completionPromise;
+    return { statusCode: 202, payload: serializeShortcutJob(job) };
+  }
+
+  const waitMs =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
+      ? Math.min(Math.max(Math.trunc(params.timeoutMs), 1000), 120_000)
+      : 60_000;
+
+  let timedOut = false;
+  await Promise.race([
+    completionPromise,
+    new Promise<void>((resolve) => {
+      setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, waitMs);
+    }),
+  ]);
+
+  if (timedOut && job.status === 'running') {
+    job.background = true;
+    return {
+      statusCode: 202,
+      payload: {
+        ...serializeShortcutJob(job),
+        timedOutWaiting: true,
+      },
+    };
+  }
+
+  return { statusCode: 200, payload: serializeShortcutJob(job) };
+}
+
+function parseShortcutRequestParams(req: Request) {
+  const isPost = req.method === 'POST';
+  const body =
+    isPost && req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const q = req.query;
+  const script =
+    typeof body.script === 'string'
+      ? body.script
+      : typeof q.script === 'string'
+        ? q.script
+        : undefined;
+  const code =
+    typeof body.code === 'string'
+      ? body.code
+      : typeof q.code === 'string'
+        ? q.code
+        : undefined;
+  const rawArgs = body.args !== undefined ? body.args : q.args;
+  const stdin =
+    typeof body.stdin === 'string'
+      ? body.stdin
+      : typeof q.stdin === 'string'
+        ? q.stdin
+        : undefined;
+  const background =
+    body.background === true ||
+    q.background === 'true' ||
+    q.background === '1';
+  const rawTimeout = body.timeoutMs ?? q.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === 'number'
+      ? rawTimeout
+      : typeof rawTimeout === 'string' && /^\d+$/.test(rawTimeout)
+        ? Number.parseInt(rawTimeout, 10)
+        : undefined;
+  const workspaceId =
+    typeof body.workspaceId === 'string'
+      ? body.workspaceId
+      : typeof q.workspaceId === 'string'
+        ? q.workspaceId
+        : undefined;
+  const appId =
+    typeof body.appId === 'string'
+      ? body.appId
+      : typeof q.appId === 'string'
+        ? q.appId
+        : undefined;
+  return {
+    script,
+    code,
+    args: normalizeShortcutArgs(rawArgs),
+    stdin,
+    files: normalizeShortcutInputFiles(body.files),
+    background,
+    timeoutMs,
+    workspaceId,
+    appId,
+  };
+}
+
+app.all('/api/shortcuts/run', async (req: Request, res: Response) => {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+  try {
+    const parsed = parseShortcutRequestParams(req);
+    const workspaceId = resolveDefaultShortcutWorkspaceId(parsed.workspaceId, parsed.appId);
+    const result = await runWorkspaceShortcut(workspaceId, parsed);
+    res.status(result.statusCode).json(result.payload);
+  } catch (err) {
+    sendRouteError(res, err, 'A Shortcut szkript futtatása sikertelen.');
+  }
+});
+
+app.all('/api/workspaces/:workspaceId/shortcuts/run', async (req: Request, res: Response) => {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+  try {
+    const workspaceId = String(req.params.workspaceId || '');
+    const parsed = parseShortcutRequestParams(req);
+    const result = await runWorkspaceShortcut(workspaceId, parsed);
+    res.status(result.statusCode).json(result.payload);
+  } catch (err) {
+    sendRouteError(res, err, 'A Shortcut szkript futtatása sikertelen.');
+  }
+});
+
+app.get('/api/workspaces/:workspaceId/shortcuts/jobs', (req: Request, res: Response) => {
+  const workspaceId = String(req.params.workspaceId || '');
+  const jobs = Array.from(shortcutJobs.values())
+    .filter((job) => job.workspaceId === workspaceId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 30)
+    .map(serializeShortcutJob);
+  res.json({ jobs });
+});
+
+app.get('/api/workspaces/:workspaceId/shortcuts/jobs/:jobId', (req: Request, res: Response) => {
+  const workspaceId = String(req.params.workspaceId || '');
+  const jobId = String(req.params.jobId || '');
+  const job = shortcutJobs.get(jobId);
+  if (!job || job.workspaceId !== workspaceId) {
+    res.status(404).json({ error: 'Shortcut feladat nem található.' });
+    return;
+  }
+  res.json(serializeShortcutJob(job));
+});
+
+app.post('/api/workspaces/:workspaceId/shortcuts/jobs/:jobId/cancel', async (req: Request, res: Response) => {
+  const workspaceId = String(req.params.workspaceId || '');
+  const jobId = String(req.params.jobId || '');
+  const job = shortcutJobs.get(jobId);
+  if (!job || job.workspaceId !== workspaceId) {
+    res.status(404).json({ error: 'Shortcut feladat nem található.' });
+    return;
+  }
+  if (job.status === 'running' && job.handle) {
+    job.status = 'cancelled';
+    job.finishedAt = Date.now();
+    if (job.renewTimer) {
+      clearInterval(job.renewTimer);
+      job.renewTimer = null;
+    }
+    await job.handle.kill().catch(() => undefined);
+  }
+  res.json(serializeShortcutJob(job));
 });
 
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -6201,10 +8025,9 @@ async function startServer() {
       request,
       socket,
       head,
-      (slug, req) => {
+      (slug) => {
         const rec = getPublishedAppBySlug(slug);
         if (!rec) return null;
-        if (!verifyPublishedAppAccess(rec, req).authorized) return null;
         return { workspaceId: rec.workspaceId, port: rec.port };
       },
     );
@@ -6232,6 +8055,30 @@ async function startServer() {
       }
     });
   }
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await Promise.all([flushPersistedIndexNow(), flushDeploymentsIndexNow()]);
+    } catch {
+    }
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, `Server shutting down (${signal})`);
+      } catch {
+      }
+    }
+    wss.close(() => undefined);
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.once('SIGTERM', () => void handleShutdown('SIGTERM'));
+  process.once('SIGINT', () => void handleShutdown('SIGINT'));
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Workspace IDE server running on http://0.0.0.0:${PORT}`);

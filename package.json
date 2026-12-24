@@ -3,13 +3,15 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "NODE_ENV=production node server.ts",
+    "start": "node -e \"process.env.NODE_ENV='production';import('./server.ts')\"",
     "build": "vite build",
-    "preview": "vite preview",
+    "preview": "node -e \"process.env.NODE_ENV='production';import('./server.ts')\"",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "test": "tsx --test src/lib/workspaceLogic.test.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

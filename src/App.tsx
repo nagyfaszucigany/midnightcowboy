@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileTypeGlyph } from './components/FileIcons';
 import { FileTree } from './components/FileTree';
+import { DeviceBridgeOverlay } from './components/DeviceBridgeOverlay';
 import { AgentIcon, ICONS, SvgIcon } from './components/Icons';
 import {
   AppSwitcher,
@@ -37,6 +38,22 @@ import {
   inferAppMetaFromFiles,
 } from './lib/workspaceData';
 import {
+  executeDeviceRpc,
+  type DeviceOverlayTask,
+  type DeviceRpcRequest,
+} from './lib/deviceBridgeClient';
+import {
+  addFolderBookmark,
+  ensureDirectoryPermission,
+  exportTextFileToDevice,
+  listFolderBookmarks,
+  readExternalBookmarkFileText,
+  removeFolderBookmark,
+  writeExternalBookmarkFileText,
+  type ExternalBookmarkFileItem,
+  type ExternalFolderBookmark,
+} from './lib/externalFiles';
+import {
   buildWorkspaceWsUrl,
   compileRemoteTarget,
   createOrConnectWorkspace,
@@ -59,6 +76,7 @@ import {
   readRemoteFile,
   restorePackageSnapshot,
   runWorkspaceCommandRemote,
+  runWorkspaceShortcutRemote,
   saveWorkspaceEditorState,
   searchNixPackagesRemote,
   stopWorkspaceDeploymentRemote,
@@ -183,6 +201,7 @@ const IGNORED_SYNC_DIRS = new Set([
   '__pycache__',
   '.cache',
   'target',
+  '.device_bridge',
 ]);
 const BINARY_SYNC_EXTS = new Set([
   '.png',
@@ -208,6 +227,18 @@ const BINARY_SYNC_EXTS = new Set([
   '.mp3',
   '.mp4',
   '.mov',
+  '.db',
+  '.db-wal',
+  '.db-shm',
+  '.db-journal',
+  '.sqlite',
+  '.sqlite-wal',
+  '.sqlite-shm',
+  '.sqlite-journal',
+  '.sqlite3',
+  '.sqlite3-wal',
+  '.sqlite3-shm',
+  '.sqlite3-journal',
 ]);
 
 const VALID_FORWARD_PORTS = new Set<string>(['automatic', 'manual', 'off', 'disabled']);
@@ -930,6 +961,43 @@ function removeAppStorageKeys(appId: string): { ok: boolean; failedKeys: string[
   return { ok: failedKeys.length === 0, failedKeys };
 }
 
+const debouncedPersistFlushers = new Set<() => void>();
+let debouncedListenersAttached = false;
+
+function runDebouncedPersistFlushers() {
+  for (const fn of Array.from(debouncedPersistFlushers)) {
+    try {
+      fn();
+    } catch {
+    }
+  }
+}
+
+function handleDebouncedVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    runDebouncedPersistFlushers();
+  }
+}
+
+function registerDebouncedPersistFlusher(fn: () => void): () => void {
+  debouncedPersistFlushers.add(fn);
+  if (!debouncedListenersAttached && typeof window !== 'undefined') {
+    window.addEventListener('pagehide', runDebouncedPersistFlushers);
+    window.addEventListener('beforeunload', runDebouncedPersistFlushers);
+    document.addEventListener('visibilitychange', handleDebouncedVisibilityChange);
+    debouncedListenersAttached = true;
+  }
+  return () => {
+    debouncedPersistFlushers.delete(fn);
+    if (debouncedListenersAttached && debouncedPersistFlushers.size === 0 && typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', runDebouncedPersistFlushers);
+      window.removeEventListener('beforeunload', runDebouncedPersistFlushers);
+      document.removeEventListener('visibilitychange', handleDebouncedVisibilityChange);
+      debouncedListenersAttached = false;
+    }
+  };
+}
+
 function useDebouncedPersist<T>(
   key: string,
   value: T,
@@ -944,15 +1012,17 @@ function useDebouncedPersist<T>(
   const errorCallbackRef = useRef(onQuotaError);
   errorCallbackRef.current = onQuotaError;
 
-  const commitValue = useCallback((targetKey: string, targetValue: T) => {
+  const commitValue = useCallback((targetKey: string, targetValue: T): boolean => {
     try {
       window.localStorage.setItem(targetKey, JSON.stringify(targetValue));
+      return true;
     } catch (err) {
       const msg =
         err instanceof DOMException && err.name === 'QuotaExceededError'
           ? 'A böngésző tárhelykvótája betelt; a legutóbbi módosítások újratöltés után elveszhetnek.'
           : 'Nem sikerült menteni a munkaterület módosításait a böngésző tárhelyébe.';
       errorCallbackRef.current(msg);
+      return false;
     }
   }, []);
 
@@ -1026,18 +1096,9 @@ function useDebouncedPersist<T>(
   }, [key, value, delayMs, enabled, commitValue, flushPending]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        flushPending();
-      }
-    };
-    window.addEventListener('pagehide', flushPending);
-    window.addEventListener('beforeunload', flushPending);
-    document.addEventListener('visibilitychange', onVisibility);
+    const unregister = registerDebouncedPersistFlusher(flushPending);
     return () => {
-      window.removeEventListener('pagehide', flushPending);
-      window.removeEventListener('beforeunload', flushPending);
-      document.removeEventListener('visibilitychange', onVisibility);
+      unregister();
       flushPending();
     };
   }, [flushPending]);
@@ -1137,6 +1198,7 @@ interface PendingRemoteWrite {
   content: string;
   timer: number;
   generation: number;
+  retryCount: number;
 }
 
 interface RunSessionState {
@@ -1451,8 +1513,20 @@ export default function App() {
   const [showAppSwitcher, setShowAppSwitcher] = useState<boolean>(false);
   const [showChatsDrawer, setShowChatsDrawer] = useState<boolean>(false);
   const [quickActionDrawer, setQuickActionDrawer] = useState<QuickActionId | null>(null);
+  const [deviceOverlayQueue, setDeviceOverlayQueue] = useState<DeviceOverlayTask[]>([]);
+  const [folderBookmarks, setFolderBookmarks] = useState<ExternalFolderBookmark[]>([]);
+  const [externalLinkedFiles, setExternalLinkedFiles] = useState<
+    Record<string, { bookmarkId: string; bookmarkName: string; relPath: string }>
+  >({});
+  const [shortcutRefreshNonce, setShortcutRefreshNonce] = useState<number>(0);
 
   const mountedRef = useRef<boolean>(true);
+  const folderBookmarksRef = useRef<ExternalFolderBookmark[]>(folderBookmarks);
+  folderBookmarksRef.current = folderBookmarks;
+  const externalLinkedFilesRef = useRef(externalLinkedFiles);
+  externalLinkedFilesRef.current = externalLinkedFiles;
+  const externalSyncTimersRef = useRef<Map<string, number>>(new Map());
+  const urlShortcutTriggeredRef = useRef<boolean>(false);
   const autoInstallRef = useRef<AutoInstallState>({
     workspaceId: null,
     signature: '',
@@ -1492,9 +1566,10 @@ export default function App() {
   const abortControllersRef = useRef<Record<string, AbortController>>({});
   const runningWorkflowKeysRef = useRef<Set<string>>(new Set());
   const runningAgentActionKeysRef = useRef<Set<string>>(new Set());
+  const deletingAppIdsRef = useRef<Set<string>>(new Set());
   const fileEditBaseMapRef = useRef<Map<string, string | null>>(new Map());
   const genericEditorTargetRef = useRef<Map<string, string>>(new Map());
-  const lastPreviewSignatureRef = useRef<string>('');
+  const lastPreviewSignatureRef = useRef<string | null>(null);
   const prevFilesContentHashRef = useRef<string>('');
   const prevFilesAppIdRef = useRef<string>(activeAppId);
   const lastAutoInstallContentHashRef = useRef<string>('');
@@ -1554,12 +1629,138 @@ export default function App() {
         window.clearTimeout(autoInstallClearTimerRef.current);
         autoInstallClearTimerRef.current = null;
       }
+      for (const timer of externalSyncTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      externalSyncTimersRef.current.clear();
       for (const controller of Object.values(abortControllersRef.current)) {
         controller.abort('cancelled');
       }
       abortControllersRef.current = {};
     };
   }, []);
+
+  useEffect(() => {
+    void listFolderBookmarks().then((items) => {
+      if (mountedRef.current) {
+        setFolderBookmarks(items);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'ide' || !workspaceId || sandboxStatus !== 'ready') {
+      return;
+    }
+    const targetWsId = workspaceId;
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let pingTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+
+    const openOverlayForRpc = (
+      task: Omit<DeviceOverlayTask, 'resolve' | 'reject'>,
+    ): Promise<unknown> => {
+      return new Promise((resolve, reject) => {
+        const queuedTask: DeviceOverlayTask = {
+          ...task,
+          resolve: (val) => {
+            setDeviceOverlayQueue((prev) => prev.filter((item) => item.requestId !== task.requestId));
+            resolve(val);
+          },
+          reject: (err) => {
+            setDeviceOverlayQueue((prev) => prev.filter((item) => item.requestId !== task.requestId));
+            reject(err);
+          },
+        };
+        setDeviceOverlayQueue((prev) => [...prev, queuedTask]);
+      });
+    };
+
+    const connectDeviceWs = () => {
+      if (cancelled) return;
+      const socket = new WebSocket(buildWorkspaceWsUrl(targetWsId, 'device'));
+      ws = socket;
+
+      socket.onopen = () => {
+        if (pingTimer !== null) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 20_000);
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            type?: string;
+            requestId?: string;
+            module?: string;
+            method?: string;
+            args?: Record<string, unknown>;
+          };
+          if (msg.type !== 'rpc_request' || typeof msg.requestId !== 'string') return;
+          const rpcReq: DeviceRpcRequest = {
+            requestId: msg.requestId,
+            module: String(msg.module ?? ''),
+            method: String(msg.method ?? ''),
+            args: msg.args && typeof msg.args === 'object' ? msg.args : {},
+          };
+          void executeDeviceRpc(rpcReq, openOverlayForRpc)
+            .then((result) => {
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(
+                  JSON.stringify({
+                    type: 'rpc_response',
+                    requestId: rpcReq.requestId,
+                    ok: true,
+                    result,
+                  }),
+                );
+              }
+            })
+            .catch((err) => {
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(
+                  JSON.stringify({
+                    type: 'rpc_response',
+                    requestId: rpcReq.requestId,
+                    ok: false,
+                    error: err instanceof Error ? err.message : 'Eszköz-híd hiba.',
+                  }),
+                );
+              }
+            });
+        } catch {
+        }
+      };
+
+      socket.onclose = () => {
+        if (pingTimer !== null) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (!cancelled && viewModeRef.current === 'ide' && workspaceIdRef.current === targetWsId) {
+          reconnectTimer = window.setTimeout(connectDeviceWs, 2000);
+        }
+      };
+    };
+
+    connectDeviceWs();
+
+    return () => {
+      cancelled = true;
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+        }
+      }
+    };
+  }, [sandboxStatus, viewMode, workspaceId]);
 
   useEffect(() => {
     if (initialBootstrap.needsRegistryPersist) {
@@ -1728,41 +1929,59 @@ export default function App() {
 
   const cancelPendingWriteForFile = useCallback(
     (wsId: string | null, fileName: string) => {
-      const pending = pendingWritesRef.current.get(fileName);
-      if (pending && (!wsId || pending.workspaceId === wsId)) {
-        window.clearTimeout(pending.timer);
-        pendingWritesRef.current.delete(fileName);
+      if (wsId) {
+        const queueKey = `${wsId}::${fileName}`;
+        const pending = pendingWritesRef.current.get(queueKey);
+        if (pending) {
+          window.clearTimeout(pending.timer);
+          pendingWritesRef.current.delete(queueKey);
+        }
+        return;
+      }
+      for (const [queueKey, pending] of Array.from(pendingWritesRef.current.entries())) {
+        if (pending.fileName === fileName) {
+          window.clearTimeout(pending.timer);
+          pendingWritesRef.current.delete(queueKey);
+        }
       }
     },
     [],
   );
 
-  const scheduleQueuedRemoteWrite = useCallback(
-    (wsId: string, fileName: string, content: string, delayMs = 350) => {
-      const existing = pendingWritesRef.current.get(fileName);
+  const scheduleRemoteWriteAttempt = useCallback(
+    (
+      wsId: string,
+      fileName: string,
+      content: string,
+      delayMs: number,
+      generation: number,
+      retryCount: number,
+    ) => {
+      const queueKey = `${wsId}::${fileName}`;
+      const existing = pendingWritesRef.current.get(queueKey);
       if (existing) {
         window.clearTimeout(existing.timer);
       }
-      const generation = bumpFileGeneration(wsId, fileName);
       const timer = window.setTimeout(() => {
-        const currentPending = pendingWritesRef.current.get(fileName);
+        const currentPending = pendingWritesRef.current.get(queueKey);
         if (!currentPending || currentPending.timer !== timer) return;
-        pendingWritesRef.current.delete(fileName);
-        const queueKey = `${wsId}::${fileName}`;
+        pendingWritesRef.current.delete(queueKey);
         void enqueueFileOperation(wsId, fileName, async () => {
           if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== generation) return;
           try {
             await writeRemoteFile(wsId, toRemoteWorkspacePath(fileName), content);
           } catch (err) {
             if ((fileWriteGenRef.current.get(queueKey) ?? 0) === generation && mountedRef.current) {
-              if (!pendingWritesRef.current.has(fileName)) {
-                pendingWritesRef.current.set(fileName, {
-                  workspaceId: wsId,
+              if (retryCount < 3 && !pendingWritesRef.current.has(queueKey)) {
+                const nextRetry = retryCount + 1;
+                scheduleRemoteWriteAttempt(
+                  wsId,
                   fileName,
                   content,
-                  timer: window.setTimeout(() => undefined, 0),
+                  nextRetry * 2000,
                   generation,
-                });
+                  nextRetry,
+                );
               }
               if (workspaceIdRef.current === wsId) {
                 const detail = err instanceof Error ? err.message : 'Ismeretlen hiba.';
@@ -1772,15 +1991,24 @@ export default function App() {
           }
         });
       }, delayMs);
-      pendingWritesRef.current.set(fileName, {
+      pendingWritesRef.current.set(queueKey, {
         workspaceId: wsId,
         fileName,
         content,
         timer,
         generation,
+        retryCount,
       });
     },
-    [bumpFileGeneration, enqueueFileOperation],
+    [enqueueFileOperation],
+  );
+
+  const scheduleQueuedRemoteWrite = useCallback(
+    (wsId: string, fileName: string, content: string, delayMs = 350) => {
+      const generation = bumpFileGeneration(wsId, fileName);
+      scheduleRemoteWriteAttempt(wsId, fileName, content, delayMs, generation, 0);
+    },
+    [bumpFileGeneration, scheduleRemoteWriteAttempt],
   );
 
   const flushPendingRemoteWrites = useCallback(
@@ -1790,24 +2018,24 @@ export default function App() {
     ): Promise<{ ok: boolean; failedFiles: string[] }> => {
       const failedFiles: string[] = [];
       const matchingEntries: PendingRemoteWrite[] = [];
-      for (const [fileName, pending] of Array.from(pendingWritesRef.current.entries())) {
+      for (const [queueKey, pending] of Array.from(pendingWritesRef.current.entries())) {
         if (targetWorkspaceId && pending.workspaceId !== targetWorkspaceId) {
           continue;
         }
         window.clearTimeout(pending.timer);
-        pendingWritesRef.current.delete(fileName);
+        pendingWritesRef.current.delete(queueKey);
         matchingEntries.push(pending);
       }
 
       const jobs: Promise<void>[] = [];
       for (const pending of matchingEntries) {
+        const queueKey = `${pending.workspaceId}::${pending.fileName}`;
         if (!pending.workspaceId) {
-          pendingWritesRef.current.set(pending.fileName, pending);
+          pendingWritesRef.current.set(queueKey, pending);
           failedFiles.push(pending.fileName);
           continue;
         }
         const job = enqueueFileOperation(pending.workspaceId, pending.fileName, async () => {
-          const queueKey = `${pending.workspaceId}::${pending.fileName}`;
           if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== pending.generation) return;
           try {
             await writeRemoteFile(
@@ -1818,8 +2046,8 @@ export default function App() {
             );
           } catch {
             if ((fileWriteGenRef.current.get(queueKey) ?? 0) === pending.generation) {
-              if (!pendingWritesRef.current.has(pending.fileName)) {
-                pendingWritesRef.current.set(pending.fileName, pending);
+              if (!pendingWritesRef.current.has(queueKey)) {
+                pendingWritesRef.current.set(queueKey, pending);
               }
               failedFiles.push(pending.fileName);
             }
@@ -2046,9 +2274,17 @@ export default function App() {
         }
 
         const failedNames = new Set<string>();
-        const batchSize = 10;
+        const batchSize = 5;
 
         for (let i = 0; i < toRead.length; i += batchSize) {
+          if (
+            !mountedRef.current ||
+            syncGenRef.current !== syncGen ||
+            activeAppIdRef.current !== originAppId ||
+            workspaceIdRef.current !== wsId
+          ) {
+            return null;
+          }
           const batch = toRead.slice(i, i + batchSize);
           const results = await Promise.allSettled(
             batch.map(async (entry) => {
@@ -2121,7 +2357,7 @@ export default function App() {
           const queueKey = `${wsId}::${name}`;
           const prevGen = preSyncGens.get(queueKey) ?? 0;
           const curGen = fileWriteGenRef.current.get(queueKey) ?? 0;
-          const pending = pendingWritesRef.current.get(name);
+          const pending = pendingWritesRef.current.get(queueKey);
           if (
             curGen !== prevGen ||
             (pending && pending.workspaceId === wsId) ||
@@ -2409,32 +2645,43 @@ export default function App() {
     ): Promise<boolean> => {
       const task = envWriteQueueRef.current
         .catch(() => undefined)
-        .then(async () => {
-          let existingEnv: string | null = null;
-          try {
-            const readRes = await readRemoteFile(wsId, `${REMOTE_WORKSPACE_ROOT}/.env`);
-            existingEnv = readRes.content;
-          } catch (err) {
-            if (!normalizeRemoteErrorIsNotFound(err)) {
-              const localEnv = getOwnFile(filesRef.current, '.env');
-              existingEnv = localEnv ? localEnv.content : null;
+        .then(() =>
+          enqueueFileOperation(wsId, '.env', async () => {
+            cancelPendingWriteForFile(wsId, '.env');
+            const envGen = bumpFileGeneration(wsId, '.env');
+            let existingEnv: string | null = null;
+            try {
+              const readRes = await readRemoteFile(wsId, `${REMOTE_WORKSPACE_ROOT}/.env`);
+              existingEnv = readRes.content;
+            } catch (err) {
+              if (!normalizeRemoteErrorIsNotFound(err)) {
+                const localEnv = getOwnFile(filesRef.current, '.env');
+                if (!localEnv) {
+                  throw err;
+                }
+                existingEnv = localEnv.content;
+              }
             }
-          }
-          const mergedEnv = mergeEnvFileContent(existingEnv, nextSecrets, removedKeys);
-          await writeRemoteFile(wsId, `${REMOTE_WORKSPACE_ROOT}/.env`, mergedEnv);
-          if (updateLocalFile && mountedRef.current && workspaceIdRef.current === wsId) {
-            setFiles((prev) => {
-              if (!hasOwnFile(prev, '.env')) return prev;
-              const existing = prev['.env']!;
-              if (existing.content === mergedEnv) return prev;
-              return {
-                ...prev,
-                '.env': { ...existing, content: mergedEnv, modifiedAt: Date.now() },
-              };
-            });
-          }
-          return true;
-        })
+            const queueKey = `${wsId}::.env`;
+            if ((fileWriteGenRef.current.get(queueKey) ?? 0) !== envGen) {
+              return false;
+            }
+            const mergedEnv = mergeEnvFileContent(existingEnv, nextSecrets, removedKeys);
+            await writeRemoteFile(wsId, `${REMOTE_WORKSPACE_ROOT}/.env`, mergedEnv);
+            if (updateLocalFile && mountedRef.current && workspaceIdRef.current === wsId) {
+              setFiles((prev) => {
+                if (!hasOwnFile(prev, '.env')) return prev;
+                const existing = prev['.env']!;
+                if (existing.content === mergedEnv) return prev;
+                return {
+                  ...prev,
+                  '.env': { ...existing, content: mergedEnv, modifiedAt: Date.now() },
+                };
+              });
+            }
+            return true;
+          }),
+        )
         .catch((err: unknown) => {
           if (mountedRef.current && workspaceIdRef.current === wsId) {
             const msg =
@@ -2448,7 +2695,7 @@ export default function App() {
       envWriteQueueRef.current = task.then(() => undefined);
       return task;
     },
-    [],
+    [bumpFileGeneration, cancelPendingWriteForFile, enqueueFileOperation],
   );
 
   const connectWorkspace = useCallback(
@@ -2459,7 +2706,15 @@ export default function App() {
     ): Promise<boolean> => {
       const connGen = ++connectGenRef.current;
       const originAppId = activeAppIdRef.current;
-      const appLabel = appsRef.current.find((a) => a.id === originAppId)?.name;
+      const appRecord = appsRef.current.find((a) => a.id === originAppId);
+      const appLabel = appRecord?.name;
+      const maxLocalModifiedAt = Math.max(
+        0,
+        ...Object.values(filesRef.current).map((f) =>
+          isFiniteNumber(f.modifiedAt) ? f.modifiedAt : 0,
+        ),
+        ...tabsRef.current.map((t) => (isFiniteNumber(t.timestamp) ? t.timestamp : 0)),
+      );
 
       if (!silent) {
         setSandboxStatus('connecting');
@@ -2517,32 +2772,37 @@ export default function App() {
 
         if (session.restored && session.editor_state) {
           const st = session.editor_state;
-          editorViewStateRef.current = {
-            cursorByFile: st.cursorByFile ? { ...st.cursorByFile } : {},
-            scrollByFile: st.scrollByFile ? { ...st.scrollByFile } : {},
-          };
-          const normalized = normalizeRemoteTabs(st, effectiveFiles);
-          if (normalized.tabs.length > 0) {
-            setTabs(normalized.tabs);
-            if (normalized.activeTabId) {
-              setActiveTabId(normalized.activeTabId);
+          const remoteUpdatedAt = isFiniteNumber(st.updatedAt) ? st.updatedAt : 0;
+          const shouldRestoreRemoteState =
+            tabsRef.current.length === 0 || remoteUpdatedAt >= maxLocalModifiedAt;
+          if (shouldRestoreRemoteState) {
+            editorViewStateRef.current = {
+              cursorByFile: st.cursorByFile ? { ...st.cursorByFile } : {},
+              scrollByFile: st.scrollByFile ? { ...st.scrollByFile } : {},
+            };
+            const normalized = normalizeRemoteTabs(st, effectiveFiles);
+            if (normalized.tabs.length > 0) {
+              setTabs(normalized.tabs);
+              if (normalized.activeTabId) {
+                setActiveTabId(normalized.activeTabId);
+              }
             }
-          }
-          if (st.activeFileName && hasOwnFile(effectiveFiles, st.activeFileName)) {
-            setActiveFileName(st.activeFileName);
-          } else if (normalized.activeTabId) {
-            const nextTab = normalized.tabs.find((t) => t.id === normalized.activeTabId);
-            if (nextTab?.fileName && hasOwnFile(effectiveFiles, nextTab.fileName)) {
-              setActiveFileName(nextTab.fileName);
+            if (st.activeFileName && hasOwnFile(effectiveFiles, st.activeFileName)) {
+              setActiveFileName(st.activeFileName);
+            } else if (normalized.activeTabId) {
+              const nextTab = normalized.tabs.find((t) => t.id === normalized.activeTabId);
+              if (nextTab?.fileName && hasOwnFile(effectiveFiles, nextTab.fileName)) {
+                setActiveFileName(nextTab.fileName);
+              }
             }
-          }
-          if (isValidPortNumber(st.previewPort)) {
-            setPreviewPort(st.previewPort);
-            previewPortRef.current = st.previewPort;
-          }
-          if (st.previewSourceMode === 'live' || st.previewSourceMode === 'static') {
-            setPreviewSourceMode(st.previewSourceMode);
-            previewSourceModeRef.current = st.previewSourceMode;
+            if (isValidPortNumber(st.previewPort)) {
+              setPreviewPort(st.previewPort);
+              previewPortRef.current = st.previewPort;
+            }
+            if (st.previewSourceMode === 'live' || st.previewSourceMode === 'static') {
+              setPreviewSourceMode(st.previewSourceMode);
+              previewSourceModeRef.current = st.previewSourceMode;
+            }
           }
         } else {
           editorViewStateRef.current = buildStableEditorViewKey();
@@ -2563,12 +2823,8 @@ export default function App() {
           return false;
         }
         const depResult = initResults[3];
-        if (deploymentsGenRef.current === depGen) {
-          if (depResult && depResult.status === 'fulfilled') {
-            setDeployments(depResult.value.deployments);
-          } else {
-            setDeployments([]);
-          }
+        if (deploymentsGenRef.current === depGen && depResult && depResult.status === 'fulfilled') {
+          setDeployments(depResult.value.deployments);
         }
 
         setSandboxStatus('ready');
@@ -2670,10 +2926,10 @@ export default function App() {
     setWorkspaceError('');
     try {
       await terminateWorkspaceSession(targetWsId);
-      for (const [fileName, pending] of Array.from(pendingWritesRef.current.entries())) {
+      for (const [queueKey, pending] of Array.from(pendingWritesRef.current.entries())) {
         if (pending.workspaceId === targetWsId) {
           window.clearTimeout(pending.timer);
-          pendingWritesRef.current.delete(fileName);
+          pendingWritesRef.current.delete(queueKey);
         }
       }
       userPausedRef.current.delete(targetWsId);
@@ -2846,7 +3102,14 @@ export default function App() {
   }, [showFileDrawer, workspaceId, sandboxStatus, triggerWorkspaceFileSync]);
 
   useEffect(() => {
-    if (!workspaceId || sandboxStatus === 'unconfigured') return;
+    if (
+      viewMode !== 'ide' ||
+      !workspaceId ||
+      sandboxStatus === 'unconfigured' ||
+      sandboxStatus === 'error'
+    ) {
+      return;
+    }
     const targetWsId = workspaceId;
     let lastPing = 0;
     let inFlight = false;
@@ -2854,6 +3117,7 @@ export default function App() {
 
     const keepAlive = (force = false) => {
       if (document.visibilityState === 'hidden') return;
+      if (viewModeRef.current !== 'ide') return;
       if (userPausedRef.current.has(targetWsId)) return;
       if (inFlight) return;
       if (workspaceIdRef.current !== targetWsId) return;
@@ -2908,7 +3172,7 @@ export default function App() {
       window.removeEventListener('online', onEvent);
       window.removeEventListener('focus', onEvent);
     };
-  }, [sandboxStatus, workspaceId]);
+  }, [sandboxStatus, viewMode, workspaceId]);
 
   const previewAssetSignature = useMemo(
     () =>
@@ -2919,7 +3183,7 @@ export default function App() {
         .join('|'),
     [files],
   );
-  if (!lastPreviewSignatureRef.current) {
+  if (lastPreviewSignatureRef.current === null) {
     lastPreviewSignatureRef.current = previewAssetSignature;
   }
 
@@ -3301,6 +3565,88 @@ export default function App() {
     });
     setActiveTabId(id);
   }, []);
+
+  const pendingUrlShortcutRef = useRef<{
+    shortcutAction: string;
+    openTarget: string;
+    script: string;
+    code: string;
+    args: string[];
+    background: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (urlShortcutTriggeredRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const shortcutAction = (params.get('shortcut') ?? '').trim().toLowerCase();
+    const openTarget = (params.get('open') ?? '').trim().toLowerCase();
+    if (!shortcutAction && openTarget !== 'shortcuts' && openTarget !== 'workflows') {
+      return;
+    }
+    const script = (params.get('script') ?? '').trim();
+    const code = params.get('code') ?? '';
+    const argsRaw = params.get('args');
+    let parsedArgs: string[] = [];
+    if (argsRaw) {
+      try {
+        const j = JSON.parse(argsRaw);
+        if (Array.isArray(j)) parsedArgs = j.map((x) => String(x));
+        else parsedArgs = [argsRaw];
+      } catch {
+        parsedArgs = argsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+    }
+    const background = params.get('background') === '1' || params.get('background') === 'true';
+    pendingUrlShortcutRef.current = {
+      shortcutAction,
+      openTarget,
+      script,
+      code,
+      args: parsedArgs,
+      background,
+    };
+    setViewMode('ide');
+    openPane('workflows');
+    const cleanedUrl = `${window.location.pathname}${window.location.hash}`;
+    window.history.replaceState(null, '', cleanedUrl || '/');
+  }, [openPane]);
+
+  useEffect(() => {
+    const pending = pendingUrlShortcutRef.current;
+    if (!pending || urlShortcutTriggeredRef.current) return;
+    if (!workspaceId || sandboxStatus !== 'ready') return;
+    urlShortcutTriggeredRef.current = true;
+    pendingUrlShortcutRef.current = null;
+    if (pending.shortcutAction === 'run' && (pending.script || pending.code)) {
+      void runWorkspaceShortcutRemote(workspaceId, {
+        script: pending.script || undefined,
+        code: pending.code || undefined,
+        args: pending.args,
+        background: pending.background,
+      })
+        .then((job) => {
+          if (!mountedRef.current) return;
+          setShortcutRefreshNonce((n) => n + 1);
+          const outText = (job.output || job.stdout || job.stderr || '').trim();
+          setShellLines((prev) =>
+            [
+              ...prev,
+              `Shortcuts futtatás (${pending.script || 'inline Python'}): státusz=${job.status}`,
+              ...(outText ? outText.split('\n').slice(0, 20) : []),
+            ].slice(-MAX_SHELL_LINES),
+          );
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          setWorkspaceError(
+            err instanceof Error ? err.message : 'Shortcuts szkript indítása sikertelen.',
+          );
+        });
+    }
+  }, [sandboxStatus, workspaceId]);
 
   const openFile = useCallback(
     (fileName: string) => {
@@ -3719,32 +4065,52 @@ export default function App() {
         setFiles(nextFiles);
 
         const activeWsId = workspaceIdRef.current;
+        const originAppId = activeAppIdRef.current;
         if (activeWsId) {
+          const mutGens = new Map<string, number>();
           for (const name of touchedNames) {
             cancelPendingWriteForFile(activeWsId, name);
-            bumpFileGeneration(activeWsId, name);
+            mutGens.set(name, bumpFileGeneration(activeWsId, name));
           }
           void (async () => {
             for (const mut of mutations) {
+              const queueKey = `${activeWsId}::${mut.fileName}`;
+              const expectedGen = mutGens.get(mut.fileName);
               try {
                 if (mut.type === 'delete') {
-                  await enqueueFileOperation(activeWsId, mut.fileName, () =>
-                    deleteRemoteFile(activeWsId, toRemoteWorkspacePath(mut.fileName)),
-                  );
+                  await enqueueFileOperation(activeWsId, mut.fileName, async () => {
+                    if (
+                      expectedGen !== undefined &&
+                      (fileWriteGenRef.current.get(queueKey) ?? 0) !== expectedGen
+                    ) {
+                      return;
+                    }
+                    await deleteRemoteFile(activeWsId, toRemoteWorkspacePath(mut.fileName));
+                  });
                 } else {
                   const updated = getOwnFile(nextFiles, mut.fileName);
                   if (updated) {
-                    await enqueueFileOperation(activeWsId, mut.fileName, () =>
-                      writeRemoteFile(
+                    await enqueueFileOperation(activeWsId, mut.fileName, async () => {
+                      if (
+                        expectedGen !== undefined &&
+                        (fileWriteGenRef.current.get(queueKey) ?? 0) !== expectedGen
+                      ) {
+                        return;
+                      }
+                      await writeRemoteFile(
                         activeWsId,
                         toRemoteWorkspacePath(mut.fileName),
                         updated.content,
-                      ),
-                    );
+                      );
+                    });
                   }
                 }
               } catch (err) {
-                if (mountedRef.current && workspaceIdRef.current === activeWsId) {
+                if (
+                  mountedRef.current &&
+                  activeAppIdRef.current === originAppId &&
+                  workspaceIdRef.current === activeWsId
+                ) {
                   setWorkspaceError(
                     err instanceof Error
                       ? err.message
@@ -4083,6 +4449,33 @@ export default function App() {
       if (activeWsId) {
         scheduleQueuedRemoteWrite(activeWsId, fileName, content, 350);
       }
+
+      const extLink = externalLinkedFilesRef.current[fileName];
+      if (extLink) {
+        const prevTimer = externalSyncTimersRef.current.get(fileName);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const timer = window.setTimeout(() => {
+          externalSyncTimersRef.current.delete(fileName);
+          const bookmark = folderBookmarksRef.current.find((b) => b.id === extLink.bookmarkId);
+          if (!bookmark) return;
+          const permApi = bookmark.handle as FileSystemDirectoryHandle & {
+            queryPermission?: (opts: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
+          };
+          void (async () => {
+            try {
+              if (typeof permApi.queryPermission === 'function') {
+                const state = await permApi.queryPermission({ mode: 'readwrite' });
+                if (state !== 'granted') return;
+              }
+              await writeExternalBookmarkFileText(bookmark.handle, extLink.relPath, content);
+            } catch {
+            }
+          })();
+        }, 700);
+        externalSyncTimersRef.current.set(fileName, timer);
+      }
     },
     [scheduleQueuedRemoteWrite],
   );
@@ -4284,6 +4677,43 @@ export default function App() {
             },
             ...prevSecrets,
           ];
+      setSecrets(next);
+      const activeWsId = workspaceIdRef.current;
+      if (activeWsId) {
+        void enqueueEnvSync(activeWsId, next, new Set(), true);
+      }
+    },
+    [enqueueEnvSync],
+  );
+
+  const handleSaveSecretsBulk = useCallback(
+    (entries: Array<{ key: string; value: string }>, isConfig: boolean) => {
+      if (entries.length === 0) return;
+      const now = Date.now();
+      const prevSecrets = secretsRef.current;
+      const byKey = new Map<string, SecretEntry>();
+      for (const s of prevSecrets) {
+        byKey.set(s.key, s);
+      }
+      const added: SecretEntry[] = [];
+      for (const { key, value } of entries) {
+        const existing = byKey.get(key);
+        if (existing) {
+          byKey.set(key, { ...existing, value, isConfig, updatedAt: now });
+        } else {
+          const created: SecretEntry = {
+            id: generateUniqueId('var'),
+            key,
+            value,
+            isConfig,
+            updatedAt: now,
+          };
+          added.push(created);
+          byKey.set(key, created);
+        }
+      }
+      const updatedExisting = prevSecrets.map((s) => byKey.get(s.key) ?? s);
+      const next = [...added.reverse(), ...updatedExisting];
       setSecrets(next);
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
@@ -5347,13 +5777,11 @@ export default function App() {
     (appId: string, newName: string) => {
       const trimmed = newName.trim();
       if (!trimmed) return;
-      let targetWsId: string | null = null;
+      const targetWsId = appsRef.current.find((a) => a.id === appId)?.cloudWorkspaceId ?? null;
       setApps((prev) =>
-        prev.map((a) => {
-          if (a.id !== appId) return a;
-          targetWsId = a.cloudWorkspaceId ?? null;
-          return { ...a, name: trimmed, updatedAt: Date.now() };
-        }),
+        prev.map((a) =>
+          a.id === appId ? { ...a, name: trimmed, updatedAt: Date.now() } : a,
+        ),
       );
       if (targetWsId && targetWsId === workspaceIdRef.current) {
         void enqueueEditorStateSave(targetWsId, appId, trimmed, buildPersistedEditorState());
@@ -5369,13 +5797,20 @@ export default function App() {
 
   const handleDeleteApp = useCallback(
     (appId: string) => {
+      if (deletingAppIdsRef.current.has(appId)) return;
       const currentApps = appsRef.current;
       if (currentApps.length <= 1) return;
       const victim = currentApps.find((a) => a.id === appId);
-      const remaining = currentApps.filter((a) => a.id !== appId);
-      if (remaining.length === 0) return;
+      if (!victim) return;
+      deletingAppIdsRef.current.add(appId);
 
       const finalizeLocalDelete = () => {
+        deletingAppIdsRef.current.delete(appId);
+        if (!mountedRef.current) return;
+        const latestApps = appsRef.current;
+        if (latestApps.length <= 1) return;
+        const remaining = latestApps.filter((a) => a.id !== appId);
+        if (remaining.length === 0) return;
         if (appId === activeAppIdRef.current && remaining[0]) {
           switchWorkspaceAppState(remaining[0].id, false);
         }
@@ -5387,15 +5822,18 @@ export default function App() {
         }
       };
 
-      if (victim?.cloudWorkspaceId) {
+      if (victim.cloudWorkspaceId) {
         void terminateWorkspaceSession(victim.cloudWorkspaceId)
           .then(finalizeLocalDelete)
           .catch((err: unknown) => {
-            setWorkspaceError(
-              err instanceof Error
-                ? err.message
-                : 'Nem sikerült törölni a távoli sandbox munkamenetet.',
-            );
+            deletingAppIdsRef.current.delete(appId);
+            if (mountedRef.current) {
+              setWorkspaceError(
+                err instanceof Error
+                  ? err.message
+                  : 'Nem sikerült törölni a távoli sandbox munkamenetet.',
+              );
+            }
           });
       } else {
         finalizeLocalDelete();
@@ -5654,6 +6092,7 @@ export default function App() {
           <SecretsPane
             secrets={secrets}
             onSaveSecret={handleSaveSecret}
+            onSaveSecretsBulk={handleSaveSecretsBulk}
             onDeleteSecret={handleDeleteSecret}
           />
         );
@@ -5671,8 +6110,12 @@ export default function App() {
         return (
           <WorkflowsPane
             workflows={workflows}
+            workspaceId={workspaceId}
+            files={files}
             onCreateWorkflow={handleCreateWorkflow}
             onRunWorkflow={handleRunWorkflow}
+            onOpenFile={openFile}
+            shortcutRefreshNonce={shortcutRefreshNonce}
           />
         );
 
@@ -6449,6 +6892,98 @@ export default function App() {
             onBack={() => setShowFileDrawer(false)}
             onRefreshFiles={workspaceId ? () => triggerWorkspaceFileSync(true) : undefined}
             isRefreshingFiles={isSyncingFiles}
+            bookmarks={folderBookmarks}
+            externalLinkedFiles={externalLinkedFiles}
+            onAddBookmark={async () => {
+              const created = await addFolderBookmark();
+              if (created && mountedRef.current) {
+                setFolderBookmarks((prev) => [created, ...prev.filter((b) => b.id !== created.id)]);
+              }
+            }}
+            onRemoveBookmark={async (id) => {
+              await removeFolderBookmark(id);
+              if (mountedRef.current) {
+                setFolderBookmarks((prev) => prev.filter((b) => b.id !== id));
+              }
+            }}
+            onOpenExternalBookmarkFile={async (bookmark, item: ExternalBookmarkFileItem) => {
+              const granted = await ensureDirectoryPermission(bookmark.handle, 'readwrite');
+              if (!granted) {
+                throw new Error('Olvasási/írási engedély megtagadva ehhez a külső mappához.');
+              }
+              const text = await readExternalBookmarkFileText(item.handle);
+              const candidate = item.path.replace(/^\/+/, '');
+              const wsFile: WorkspaceFile = {
+                name: candidate,
+                content: text,
+                language: getLanguageForFile(candidate),
+                category: getFileCategory(candidate),
+                modifiedAt: Date.now(),
+              };
+              setFiles((prev) => ({ ...prev, [candidate]: wsFile }));
+              setExternalLinkedFiles((prev) => ({
+                ...prev,
+                [candidate]: {
+                  bookmarkId: bookmark.id,
+                  bookmarkName: bookmark.name,
+                  relPath: item.path,
+                },
+              }));
+              const activeWsId = workspaceIdRef.current;
+              if (activeWsId) {
+                await enqueueFileOperation(activeWsId, candidate, () =>
+                  writeRemoteFile(activeWsId, toRemoteWorkspacePath(candidate), text),
+                );
+              }
+              openFile(candidate);
+              setShowFileDrawer(false);
+            }}
+            onSaveBackExternalFile={async (fileName) => {
+              const link = externalLinkedFilesRef.current[fileName];
+              if (!link) return;
+              const bookmark = folderBookmarksRef.current.find((b) => b.id === link.bookmarkId);
+              if (!bookmark) {
+                throw new Error('A hivatkozott mappa-könyvjelző már nem található.');
+              }
+              const current = getOwnFile(filesRef.current, fileName);
+              await writeExternalBookmarkFileText(
+                bookmark.handle,
+                link.relPath,
+                current?.content ?? '',
+              );
+            }}
+            onImportFromFilesApp={async (imported) => {
+              if (imported.length === 0) return;
+              const activeWsId = workspaceIdRef.current;
+              const updates: Record<string, WorkspaceFile> = {};
+              let lastName = '';
+              for (const item of imported) {
+                const cleaned = item.name.replace(/^\/+/, '').trim();
+                if (!cleaned) continue;
+                updates[cleaned] = {
+                  name: cleaned,
+                  content: item.content,
+                  language: getLanguageForFile(cleaned),
+                  category: getFileCategory(cleaned),
+                  modifiedAt: Date.now(),
+                };
+                lastName = cleaned;
+                if (activeWsId) {
+                  await enqueueFileOperation(activeWsId, cleaned, () =>
+                    writeRemoteFile(activeWsId, toRemoteWorkspacePath(cleaned), item.content),
+                  );
+                }
+              }
+              if (!lastName) return;
+              setFiles((prev) => ({ ...prev, ...updates }));
+              openFile(lastName);
+              setShowFileDrawer(false);
+            }}
+            onExportFile={async (fileName) => {
+              const current = getOwnFile(filesRef.current, fileName);
+              if (!current) return;
+              await exportTextFileToDevice(fileName, current.content);
+            }}
           />
         </div>
       )}
@@ -6530,6 +7065,8 @@ export default function App() {
         }}
         onClose={() => setPipActive(false)}
       />
+
+      <DeviceBridgeOverlay task={deviceOverlayQueue[0] ?? null} />
     </div>
   );
 }

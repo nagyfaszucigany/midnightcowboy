@@ -6,16 +6,24 @@ import {
   computeWorkspaceMetrics,
   encodeOpenSshEd25519PublicKey,
   encodePkcs8PrivateKeyPem,
+  formatBulkSecrets,
   getNixConfigFileNames,
   normalizeAndValidatePublishDomain,
+  parseBulkSecretsInput,
   validateEnvVarKey,
+  type BulkSecretFormat,
 } from '../../lib/workspaceLogic';
-import type {
-  NixSearchResult,
-  PackageManagerId,
-  WorkspaceNixInstallResponse,
-  WorkspacePythonInstallResponse,
-  WorkspaceRuntimeEntry,
+import {
+  cancelShortcutJobRemote,
+  fetchShortcutJobsRemote,
+  runWorkspaceShortcutRemote,
+  type NixSearchResult,
+  type PackageManagerId,
+  type ShortcutInputFilePayload,
+  type ShortcutJobEntry,
+  type WorkspaceNixInstallResponse,
+  type WorkspacePythonInstallResponse,
+  type WorkspaceRuntimeEntry,
 } from '../../lib/workspaceApi';
 import type {
   DeploymentRecord,
@@ -483,12 +491,22 @@ export function PreviewPane({
 interface SecretsPaneProps {
   secrets: SecretEntry[];
   onSaveSecret: (key: string, value: string, isConfig: boolean) => void;
+  onSaveSecretsBulk?: (entries: Array<{ key: string; value: string }>, isConfig: boolean) => void;
   onDeleteSecret: (id: string) => void;
 }
 
-export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPaneProps) {
+export function SecretsPane({
+  secrets,
+  onSaveSecret,
+  onSaveSecretsBulk,
+  onDeleteSecret,
+}: SecretsPaneProps) {
+  const [entryMode, setEntryMode] = useState<'single' | 'bulk'>('single');
   const [keyInput, setKeyInput] = useState('');
   const [valInput, setValInput] = useState('');
+  const [bulkFormatMode, setBulkFormatMode] = useState<'auto' | BulkSecretFormat>('auto');
+  const [bulkInput, setBulkInput] = useState('');
+  const [bulkNotice, setBulkNotice] = useState('');
   const [isConfig, setIsConfig] = useState(false);
   const [error, setError] = useState('');
   const [showAllValues, setShowAllValues] = useState(false);
@@ -496,6 +514,8 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
   const [copyError, setCopyError] = useState('');
 
   const keyInputRef = useRef<HTMLInputElement>(null);
+  const bulkTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const bulkFileInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -521,18 +541,130 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
     }
   };
 
-  const handleAdd = (e: React.FormEvent) => {
-    e.preventDefault();
-    const result = validateEnvVarKey(keyInput);
-    if (!result.ok) {
-      setError(result.error);
-      keyInputRef.current?.focus();
+  const bulkParse = useMemo(
+    () => parseBulkSecretsInput(bulkInput, bulkFormatMode),
+    [bulkInput, bulkFormatMode],
+  );
+
+  const handleBulkFormatNow = () => {
+    if (!bulkInput.trim()) return;
+    if (!bulkParse.ok) {
+      setError(bulkParse.error);
+      bulkTextareaRef.current?.focus();
       return;
     }
-    onSaveSecret(result.key, valInput, isConfig);
-    setKeyInput('');
-    setValInput('');
+    setBulkInput(bulkParse.formatted);
     setError('');
+    setBulkNotice(
+      `Automatikusan formázva (${bulkParse.format === 'json' ? 'JSON' : '.env'}, ${bulkParse.entries.length} db).`,
+    );
+  };
+
+  const handleSwitchBulkFormat = (nextMode: 'auto' | BulkSecretFormat) => {
+    setBulkFormatMode(nextMode);
+    setError('');
+    setBulkNotice('');
+    if (!bulkInput.trim()) return;
+    const currentParsed = parseBulkSecretsInput(bulkInput, 'auto');
+    if (currentParsed.ok && nextMode !== 'auto') {
+      const converted = formatBulkSecrets(currentParsed.entries, nextMode);
+      setBulkInput(converted);
+      setBulkNotice(
+        `Átalakítva és formázva: ${nextMode === 'json' ? 'JSON' : '.env'} (${currentParsed.entries.length} db).`,
+      );
+    } else if (currentParsed.ok && nextMode === 'auto') {
+      setBulkInput(currentParsed.formatted);
+    }
+  };
+
+  const handleBulkPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text');
+    if (!pasted) return;
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? bulkInput.length;
+    const end = el.selectionEnd ?? bulkInput.length;
+    const nextRaw = bulkInput.slice(0, start) + pasted + bulkInput.slice(end);
+    const parsed = parseBulkSecretsInput(nextRaw, bulkFormatMode);
+    if (parsed.ok && parsed.entries.length > 0) {
+      e.preventDefault();
+      setBulkInput(parsed.formatted);
+      setError('');
+      setBulkNotice(
+        `Beillesztve és automatikusan formázva (${parsed.format === 'json' ? 'JSON' : '.env'}, ${parsed.entries.length} db).`,
+      );
+    }
+  };
+
+  const handleAdd = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (entryMode === 'single') {
+      const result = validateEnvVarKey(keyInput);
+      if (!result.ok) {
+        setError(result.error);
+        keyInputRef.current?.focus();
+        return;
+      }
+      onSaveSecret(result.key, valInput, isConfig);
+      setKeyInput('');
+      setValInput('');
+      setError('');
+      return;
+    }
+
+    if (!bulkInput.trim()) {
+      setError('Illessz be JSON vagy .env formátumú változókat a tömeges mentéshez.');
+      bulkTextareaRef.current?.focus();
+      return;
+    }
+    if (!bulkParse.ok) {
+      setError(bulkParse.error);
+      bulkTextareaRef.current?.focus();
+      return;
+    }
+    if (bulkParse.entries.length === 0) {
+      setError('Nem található érvényes kulcs-érték pár.');
+      bulkTextareaRef.current?.focus();
+      return;
+    }
+
+    setBulkInput(bulkParse.formatted);
+    if (onSaveSecretsBulk) {
+      onSaveSecretsBulk(bulkParse.entries, isConfig);
+    } else {
+      for (const item of bulkParse.entries) {
+        onSaveSecret(item.key, item.value, isConfig);
+      }
+    }
+    setBulkNotice(`${bulkParse.entries.length} változó mentve (${bulkParse.format === 'json' ? 'JSON' : '.env'}).`);
+    setBulkInput('');
+    setError('');
+  };
+
+  const handleCopyAllAs = async (format: BulkSecretFormat) => {
+    const formatted = formatBulkSecrets(
+      secrets.map((s) => ({ key: s.key, value: s.value })),
+      format,
+    );
+    try {
+      await navigator.clipboard.writeText(formatted);
+      announceCopy(
+        `Összes változó (${secrets.length} db) másolva ${format === 'json' ? 'JSON' : '.env'} formátumban.`,
+      );
+    } catch {
+      announceCopy('Nem sikerült másolni: a vágólap nem érhető el.', true);
+    }
+  };
+
+  const handleLoadExistingIntoBulk = () => {
+    const targetFormat: BulkSecretFormat = bulkFormatMode === 'json' ? 'json' : 'env';
+    const formatted = formatBulkSecrets(
+      secrets.map((s) => ({ key: s.key, value: s.value })),
+      targetFormat,
+    );
+    setEntryMode('bulk');
+    setBulkInput(formatted);
+    setError('');
+    setBulkNotice(`Betöltve ${secrets.length} meglévő változó ${targetFormat === 'json' ? 'JSON' : '.env'} formátumban.`);
   };
 
   return (
@@ -549,10 +681,45 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
         noValidate
         className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-3.5 space-y-3"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold">
-            {isConfig ? 'Konfigurációs változó hozzáadása' : 'Titok hozzáadása'}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="Beviteli mód"
+            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={entryMode === 'single'}
+              onClick={() => {
+                setEntryMode('single');
+                setError('');
+                setBulkNotice('');
+              }}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                entryMode === 'single'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
+            >
+              Egyesével
+            </button>
+            <button
+              type="button"
+              aria-pressed={entryMode === 'bulk'}
+              onClick={() => {
+                setEntryMode('bulk');
+                setError('');
+              }}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                entryMode === 'bulk'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+              }`}
+            >
+              Tömeges (JSON / .env)
+            </button>
+          </div>
+
           <div
             role="group"
             aria-label="Változó típusa"
@@ -585,44 +752,190 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div>
-            <label htmlFor="secret-key-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Változó kulcsa
-            </label>
-            <input
-              ref={keyInputRef}
-              id="secret-key-input"
-              type="text"
-              value={keyInput}
-              onChange={(e) => {
-                setKeyInput(e.target.value);
-                setError('');
-              }}
-              placeholder="KULCS_NEVE"
-              required
-              aria-invalid={Boolean(error)}
-              aria-describedby={error ? 'secret-form-error' : undefined}
-              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
-            />
+        {entryMode === 'single' ? (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <label htmlFor="secret-key-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+                Változó kulcsa
+              </label>
+              <input
+                ref={keyInputRef}
+                id="secret-key-input"
+                type="text"
+                value={keyInput}
+                onChange={(e) => {
+                  setKeyInput(e.target.value);
+                  setError('');
+                }}
+                placeholder="KULCS_NEVE"
+                required
+                aria-invalid={Boolean(error)}
+                aria-describedby={error ? 'secret-form-error' : undefined}
+                className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+              />
+            </div>
+            <div>
+              <label htmlFor="secret-value-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
+                Változó értéke
+              </label>
+              <input
+                id="secret-value-input"
+                type={isConfig ? 'text' : 'password'}
+                value={valInput}
+                onChange={(e) => {
+                  setValInput(e.target.value);
+                  setError('');
+                }}
+                placeholder={isConfig ? 'Érték (üres is lehet)' : 'Titkos érték'}
+                className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+              />
+            </div>
           </div>
-          <div>
-            <label htmlFor="secret-value-input" className="block text-[11px] font-medium text-[var(--ide-text-secondary)] mb-1">
-              Változó értéke
-            </label>
-            <input
-              id="secret-value-input"
-              type={isConfig ? 'text' : 'password'}
-              value={valInput}
-              onChange={(e) => {
-                setValInput(e.target.value);
-                setError('');
-              }}
-              placeholder={isConfig ? 'Érték (üres is lehet)' : 'Titkos érték'}
-              className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
-            />
+        ) : (
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                role="group"
+                aria-label="Tömeges formátum"
+                className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
+              >
+                {(['auto', 'env', 'json'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    aria-pressed={bulkFormatMode === fmt}
+                    onClick={() => handleSwitchBulkFormat(fmt)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                      bulkFormatMode === fmt
+                        ? 'bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                        : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
+                    }`}
+                  >
+                    {fmt === 'auto' ? 'Automatikus' : fmt === 'json' ? 'JSON' : '.env'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  ref={bulkFileInputRef}
+                  type="file"
+                  accept=".env,.env.*,.json,.txt,text/plain,application/json"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    try {
+                      if (file.size > 512 * 1024) {
+                        throw new Error('A fájl túl nagy (max 512 KB).');
+                      }
+                      const rawText = await file.text();
+                      const hint: 'auto' | BulkSecretFormat = file.name.toLowerCase().endsWith('.json')
+                        ? 'json'
+                        : file.name.toLowerCase().includes('.env')
+                          ? 'env'
+                          : bulkFormatMode;
+                      const parsed = parseBulkSecretsInput(rawText, hint);
+                      if (!parsed.ok) {
+                        setBulkInput(rawText);
+                        setError(parsed.error);
+                        setBulkNotice('');
+                      } else {
+                        setBulkFormatMode(parsed.format);
+                        setBulkInput(parsed.formatted);
+                        setError('');
+                        setBulkNotice(
+                          `${file.name} betöltve és formázva (${parsed.entries.length} változó).`,
+                        );
+                      }
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Fájlbeolvasási hiba.');
+                    } finally {
+                      e.target.value = '';
+                    }
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => bulkFileInputRef.current?.click()}
+                  className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                >
+                  Fájl (.env / .json)
+                </button>
+                {secrets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleLoadExistingIntoBulk}
+                    className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                  >
+                    Jelenlegiek betöltése
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleBulkFormatNow}
+                  disabled={!bulkInput.trim()}
+                  className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-accent)] hover:bg-[var(--ide-surface-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  Formázás
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="secret-bulk-input" className="sr-only">
+                Tömeges titkok JSON vagy .env formátumban
+              </label>
+              <textarea
+                ref={bulkTextareaRef}
+                id="secret-bulk-input"
+                rows={7}
+                spellCheck={false}
+                value={bulkInput}
+                onChange={(e) => {
+                  setBulkInput(e.target.value);
+                  setError('');
+                  setBulkNotice('');
+                }}
+                onPaste={handleBulkPaste}
+                onBlur={() => {
+                  if (!bulkInput.trim()) return;
+                  if (bulkParse.ok && bulkParse.formatted !== bulkInput) {
+                    setBulkInput(bulkParse.formatted);
+                    setError('');
+                  }
+                }}
+                placeholder={
+                  bulkFormatMode === 'json'
+                    ? '{\n  "API_KEY": "sk-...",\n  "DATABASE_URL": "postgres://..."\n}'
+                    : 'API_KEY=sk-...\nDATABASE_URL="postgres://..."\n\nvagy JSON:\n{"API_KEY": "sk-..."}'
+                }
+                aria-invalid={Boolean(error) || (!bulkParse.ok && Boolean(bulkInput.trim()))}
+                aria-describedby={error ? 'secret-form-error' : undefined}
+                className="w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-xs leading-relaxed text-[var(--ide-text-primary)] placeholder:text-[var(--ide-text-muted)]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              {bulkInput.trim() ? (
+                bulkParse.ok ? (
+                  <span className="text-[var(--ide-green)] font-medium">
+                    Felismerve: {bulkParse.entries.length} változó ({bulkParse.format === 'json' ? 'JSON' : '.env'})
+                  </span>
+                ) : (
+                  <span className="text-[var(--ide-red)]">{bulkParse.error}</span>
+                )
+              ) : (
+                <span className="text-[var(--ide-text-muted)]">
+                  Beillesztéskor és fókuszvesztéskor automatikusan formázza a kulcsokat és értékeket.
+                </span>
+              )}
+              {bulkNotice && (
+                <span className="text-[var(--ide-text-secondary)]">{bulkNotice}</span>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {error && (
           <p id="secret-form-error" role="alert" className="text-xs text-[var(--ide-red)]">
@@ -635,7 +948,15 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
           className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:bg-[var(--ide-accent-hover)] cursor-pointer whitespace-nowrap"
         >
           <SvgIcon d={ICONS.plus} size={14} />
-          <span>{isConfig ? 'Konfig mentése' : 'Titok mentése'}</span>
+          <span>
+            {entryMode === 'single'
+              ? isConfig
+                ? 'Konfig mentése'
+                : 'Titok mentése'
+              : `${isConfig ? 'Konfigok mentése tömegesen' : 'Titkok mentése tömegesen'}${
+                  bulkParse.ok && bulkParse.entries.length > 0 ? ` (${bulkParse.entries.length} db)` : ''
+                }`}
+          </span>
         </button>
       </form>
 
@@ -654,11 +975,27 @@ export function SecretsPane({ secrets, onSaveSecret, onDeleteSecret }: SecretsPa
           onShowValuesChange={setShowAllValues}
           className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]"
         >
-          <EnvironmentVariablesHeader className="border-[var(--ide-border)] px-3.5 py-2.5">
+          <EnvironmentVariablesHeader className="flex-wrap gap-2 border-[var(--ide-border)] px-3.5 py-2.5">
             <EnvironmentVariablesTitle className="text-xs font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
               Tárolt változók ({secrets.length})
             </EnvironmentVariablesTitle>
-            <EnvironmentVariablesToggle aria-label="Titkos értékek megjelenítése vagy elrejtése" />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyAllAs('env')}
+                className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+              >
+                Másolás .env
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyAllAs('json')}
+                className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+              >
+                Másolás JSON
+              </button>
+              <EnvironmentVariablesToggle aria-label="Titkos értékek megjelenítése vagy elrejtése" />
+            </div>
           </EnvironmentVariablesHeader>
           <EnvironmentVariablesContent className="divide-[var(--ide-border-subtle)]">
             {secrets.map((item) => (
@@ -970,7 +1307,6 @@ interface PublishingPaneProps {
   deployments: DeploymentRecord[];
   onPublish: (payload: {
     domain: string;
-    access: 'Public' | 'Private';
     deploymentType: 'Autoscale' | 'Reserved VM' | 'Static';
     buildCommand: string;
     runCommand: string;
@@ -994,7 +1330,6 @@ export function PublishingPane({
 }: PublishingPaneProps) {
   const [domain, setDomain] = useState('');
   const [domainError, setDomainError] = useState('');
-  const [access, setAccess] = useState<'Public' | 'Private'>('Public');
   const [deploymentType, setDeploymentType] =
     useState<'Autoscale' | 'Reserved VM' | 'Static'>('Autoscale');
   const [buildCommand, setBuildCommand] = useState('');
@@ -1008,7 +1343,6 @@ export function PublishingPane({
   const [logsById, setLogsById] = useState<
     Record<string, { status: string; buildLog: string; runtimeLog: string }>
   >({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const domainInputRef = useRef<HTMLInputElement>(null);
 
@@ -1031,7 +1365,6 @@ export function PublishingPane({
     try {
       const res = await onPublish({
         domain: validation.host,
-        access,
         deploymentType,
         buildCommand,
         runCommand,
@@ -1068,19 +1401,6 @@ export function PublishingPane({
       } catch {
       }
     }
-  };
-
-  const formatShareHref = (d: DeploymentRecord): string => {
-    const base = d.url;
-    if (d.access === 'Private' && d.accessToken && base.startsWith('/apps/')) {
-      return `${base}?token=${encodeURIComponent(d.accessToken)}`;
-    }
-    return base;
-  };
-
-  const accessLabels: Record<'Public' | 'Private', string> = {
-    Public: 'Nyilvános',
-    Private: 'Privát',
   };
 
   const deployTypeLabels: Record<'Autoscale' | 'Reserved VM' | 'Static', string> = {
@@ -1147,38 +1467,6 @@ export function PublishingPane({
               {domainError}
             </p>
           )}
-        </div>
-
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <p id="publish-access-label" className="text-xs font-medium">
-              Hozzáférés
-            </p>
-            <p className="text-[11px] text-[var(--ide-text-muted)]">
-              A privát végpontok generált hozzáférési tokent igényelnek a /apps/ útvonalon.
-            </p>
-          </div>
-          <div
-            role="group"
-            aria-labelledby="publish-access-label"
-            className="flex items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] p-0.5"
-          >
-            {(['Public', 'Private'] as const).map((opt) => (
-              <button
-                key={opt}
-                type="button"
-                aria-pressed={access === opt}
-                onClick={() => setAccess(opt)}
-                className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
-                  access === opt
-                    ? 'bg-[var(--ide-accent)] text-white'
-                    : 'text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)]'
-                }`}
-              >
-                {accessLabels[opt]}
-              </button>
-            ))}
-          </div>
         </div>
 
         <button
@@ -1304,7 +1592,6 @@ export function PublishingPane({
         </h3>
         {deployments.map((d) => {
           const statusLabel = d.status ?? 'Live';
-          const liveHref = formatShareHref(d);
           const logData = logsById[d.id];
           const isExpanded = expandedLogsId === d.id;
           return (
@@ -1316,14 +1603,14 @@ export function PublishingPane({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <a
-                      href={liveHref}
+                      href={d.url}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="truncate font-mono text-xs font-semibold text-[var(--ide-accent)] hover:underline"
                     >
                       {d.url}
                     </a>
-                    {d.directUrl && d.access === 'Public' && (
+                    {d.directUrl && (
                       <a
                         href={d.directUrl}
                         target="_blank"
@@ -1335,7 +1622,7 @@ export function PublishingPane({
                     )}
                   </div>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    {deployTypeLabels[d.deploymentType] ?? d.deploymentType} · {accessLabels[d.access] ?? d.access}
+                    {deployTypeLabels[d.deploymentType] ?? d.deploymentType}
                     {d.portMapping ? ` · ${d.portMapping}` : ''} ·{' '}
                     {new Date(d.publishedAt).toLocaleString('hu-HU')}
                   </p>
@@ -1353,20 +1640,6 @@ export function PublishingPane({
                   >
                     {statusLabels[statusLabel] ?? statusLabel}
                   </span>
-                  {d.access === 'Private' && d.accessToken && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const fullUrl = `${window.location.origin}${liveHref}`;
-                        void navigator.clipboard?.writeText(fullUrl);
-                        setCopiedId(d.id);
-                        setTimeout(() => setCopiedId(null), 1500);
-                      }}
-                      className="rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-1 text-[11px] hover:border-[var(--ide-accent)] cursor-pointer"
-                    >
-                      {copiedId === d.id ? 'Másolva!' : 'Token URL másolása'}
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => void handleToggleLogs(d.id)}
@@ -1422,14 +1695,63 @@ export function PublishingPane({
 
 interface WorkflowsPaneProps {
   workflows: WorkflowItem[];
+  workspaceId?: string | null;
+  files?: Record<string, WorkspaceFile>;
   onCreateWorkflow: (name: string, command: string, description: string) => void;
   onRunWorkflow: (id: string) => void;
+  onOpenFile?: (fileName: string) => void;
+  shortcutRefreshNonce?: number;
+}
+
+const DEVICE_BRIDGE_SNIPPETS: Array<{ label: string; summary: string; code: string }> = [
+  {
+    label: 'Vágólap + Értesítés + Dialógus',
+    summary: 'Olvasás/írás a vágólapra, megerősítés kérése, natív értesítés küldése',
+    code: `import device_bridge\n\nclip = device_bridge.clipboard.get()\nif device_bridge.dialogs.confirm("Feldolgozás", f"Vágólap: {clip}"):\n    device_bridge.clipboard.set(str(clip).upper())\n    device_bridge.notifications.send("Kész", "A vágólap tartalma frissítve.")\n`,
+  },
+  {
+    label: 'Fotó / Névjegy / Megosztás',
+    summary: 'Média- és névjegy-választó megnyitása, majd megosztási lap indítása',
+    code: `import device_bridge\n\nfoto = device_bridge.photos.pick(multiple=False)\nif isinstance(foto, dict) and foto.get("dataUrl"):\n    device_bridge.preview.image(foto["dataUrl"], title=foto.get("name", "Kiválasztott kép"))\n    device_bridge.share.text("Feldolgozva a munkaterületről", title=foto.get("name", "Kép"))\n`,
+  },
+  {
+    label: 'GPS + Mozgás + Eszközadatok',
+    summary: 'Helyzet, gyorsulásmérő és böngésző eszközinformációk lekérése',
+    code: `import json\nimport device_bridge\n\ninfo = device_bridge.device.info()\npos = device_bridge.location.get()\nmotion = device_bridge.motion.sample(duration_ms=400)\nprint(json.dumps({"info": info, "location": pos, "motion": motion}, indent=2))\n`,
+  },
+  {
+    label: 'Shortcuts argumentumok és fájlok',
+    summary: 'Apple Shortcuts-ból átadott paraméterek és csatolt fájlok beolvasása',
+    code: `import json\nimport device_bridge\n\nargs = device_bridge.shortcut.args()\nin_files = device_bridge.shortcut.input_files()\nprint(json.dumps({"args": args, "files": in_files}, ensure_ascii=False))\n`,
+  },
+];
+
+function readDeviceUploadFile(file: File): Promise<ShortcutInputFilePayload> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : '';
+      resolve({
+        name: file.name,
+        content: base64,
+        encoding: 'base64',
+      });
+    };
+    reader.onerror = () => reject(new Error(`Nem sikerült beolvasni: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
 }
 
 export function WorkflowsPane({
   workflows,
+  workspaceId = null,
+  files = {},
   onCreateWorkflow,
   onRunWorkflow,
+  onOpenFile,
+  shortcutRefreshNonce = 0,
 }: WorkflowsPaneProps) {
   const [search, setSearch] = useState('');
   const [showNew, setShowNew] = useState(false);
@@ -1441,8 +1763,140 @@ export function WorkflowsPane({
     message: string;
   } | null>(null);
 
+  const pythonFiles = useMemo(
+    () =>
+      Object.keys(files)
+        .filter((f) => f.toLowerCase().endsWith('.py'))
+        .sort((a, b) => a.localeCompare(b)),
+    [files],
+  );
+
+  const [shortcutMode, setShortcutMode] = useState<'script' | 'code'>('script');
+  const [shortcutScript, setShortcutScript] = useState<string>(() => pythonFiles[0] || 'main.py');
+  const [shortcutCode, setShortcutCode] = useState<string>(
+    'import device_bridge\nprint("Shortcuts kimenet:", device_bridge.shortcut.args())',
+  );
+  const [shortcutArgsText, setShortcutArgsText] = useState<string>('');
+  const [shortcutInputFiles, setShortcutInputFiles] = useState<ShortcutInputFilePayload[]>([]);
+  const [shortcutBackground, setShortcutBackground] = useState<boolean>(false);
+  const [shortcutRunning, setShortcutRunning] = useState<boolean>(false);
+  const [shortcutError, setShortcutError] = useState<string>('');
+  const [shortcutJobs, setShortcutJobs] = useState<ShortcutJobEntry[]>([]);
+  const [copiedKey, setCopiedKey] = useState<string>('');
+
   const nameInputRef = useRef<HTMLInputElement>(null);
   const commandInputRef = useRef<HTMLInputElement>(null);
+  const shortcutFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (pythonFiles.length > 0 && !pythonFiles.includes(shortcutScript)) {
+      setShortcutScript(pythonFiles[0]!);
+    }
+  }, [pythonFiles, shortcutScript]);
+
+  const hasRunningShortcutJob = shortcutJobs.some((j) => j.status === 'running');
+
+  useEffect(() => {
+    if (!workspaceId) {
+      setShortcutJobs([]);
+      return;
+    }
+    let cancelled = false;
+    const loadJobs = async () => {
+      try {
+        const res = await fetchShortcutJobsRemote(workspaceId);
+        if (!cancelled) {
+          setShortcutJobs(res.jobs);
+        }
+      } catch {
+      }
+    };
+    void loadJobs();
+    const timer = window.setInterval(
+      () => void loadJobs(),
+      hasRunningShortcutJob ? 2000 : 10_000,
+    );
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [workspaceId, shortcutRefreshNonce, hasRunningShortcutJob]);
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const shortcutEndpointUrl = workspaceId
+    ? `${origin}/api/workspaces/${encodeURIComponent(workspaceId)}/shortcuts/run`
+    : `${origin}/api/shortcuts/run`;
+  const parsedArgsList = shortcutArgsText
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const siriOpenUrl = `${origin}/?shortcut=run&${
+    shortcutMode === 'script'
+      ? `script=${encodeURIComponent(shortcutScript || 'main.py')}`
+      : `code=${encodeURIComponent(shortcutCode)}`
+  }${parsedArgsList.length > 0 ? `&args=${encodeURIComponent(JSON.stringify(parsedArgsList))}` : ''}${
+    shortcutBackground ? '&background=1' : ''
+  }`;
+  const sampleJsonPayload = JSON.stringify(
+    shortcutMode === 'script'
+      ? {
+          script: shortcutScript || 'main.py',
+          args: parsedArgsList.length > 0 ? parsedArgsList : ['pelda_arg'],
+          background: shortcutBackground,
+        }
+      : {
+          code: shortcutCode,
+          args: parsedArgsList,
+          background: shortcutBackground,
+        },
+    null,
+    2,
+  );
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? '' : prev)), 2000);
+    } catch {
+    }
+  };
+
+  const handleRunShortcut = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!workspaceId) {
+      setShortcutError('Előbb csatlakozz egy aktív felhő sandboxhoz.');
+      return;
+    }
+    setShortcutError('');
+    setShortcutRunning(true);
+    try {
+      const job = await runWorkspaceShortcutRemote(workspaceId, {
+        script: shortcutMode === 'script' ? shortcutScript : undefined,
+        code: shortcutMode === 'code' ? shortcutCode : undefined,
+        args: parsedArgsList,
+        files: shortcutInputFiles,
+        background: shortcutBackground,
+      });
+      setShortcutJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
+    } catch (err) {
+      setShortcutError(
+        err instanceof Error ? err.message : 'Nem sikerült elindítani a Shortcuts futtatást.',
+      );
+    } finally {
+      setShortcutRunning(false);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    if (!workspaceId) return;
+    try {
+      const updated = await cancelShortcutJobRemote(workspaceId, jobId);
+      setShortcutJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+    } catch (err) {
+      setShortcutError(err instanceof Error ? err.message : 'Nem sikerült leállítani a feladatot.');
+    }
+  };
 
   const filtered = workflows.filter(
     (w) =>
@@ -1476,8 +1930,323 @@ export function WorkflowsPane({
   };
 
   return (
-    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-4">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex h-full w-full flex-col overflow-y-auto bg-[var(--ide-bg-primary)] p-4 text-[var(--ide-text-primary)] space-y-5">
+      <section className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Apple Shortcuts, Siri és Háttérfuttatás</h2>
+            <p className="text-xs text-[var(--ide-text-muted)]">
+              Indíts .py szkripteket vagy Python kódot URL-ből vagy az „URL tartalmának lekérése” (POST JSON) művelettel argumentumokkal és fájlokkal, visszaadva a kimenetet a következő Shortcut lépésnek.
+            </p>
+          </div>
+          {shortcutScript && pythonFiles.includes(shortcutScript) && onOpenFile && (
+            <button
+              type="button"
+              onClick={() => onOpenFile(shortcutScript)}
+              className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
+            >
+              {shortcutScript} szerkesztése
+            </button>
+          )}
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[var(--ide-text-secondary)]">
+                Shortcuts HTTP végpont (POST / GET)
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyText('endpoint', shortcutEndpointUrl)}
+                className="text-[11px] font-medium text-[var(--ide-accent)] hover:underline cursor-pointer"
+              >
+                {copiedKey === 'endpoint' ? 'Másolva' : 'Másolás'}
+              </button>
+            </div>
+            <p className="break-all font-mono text-[11px] text-[var(--ide-text-muted)]">
+              {shortcutEndpointUrl}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[var(--ide-text-secondary)]">
+                Siri / Open URL parancslink
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyText('siri', siriOpenUrl)}
+                className="text-[11px] font-medium text-[var(--ide-accent)] hover:underline cursor-pointer"
+              >
+                {copiedKey === 'siri' ? 'Másolva' : 'Másolás'}
+              </button>
+            </div>
+            <p className="break-all font-mono text-[11px] text-[var(--ide-text-muted)]">
+              {siriOpenUrl}
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2.5 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-[var(--ide-text-secondary)]">
+              JSON törzs az Apple Shortcuts „Get Contents of URL” művelethez
+            </span>
+            <button
+              type="button"
+              onClick={() => void copyText('payload', sampleJsonPayload)}
+              className="text-[11px] font-medium text-[var(--ide-accent)] hover:underline cursor-pointer"
+            >
+              {copiedKey === 'payload' ? 'Másolva' : 'JSON másolása'}
+            </button>
+          </div>
+          <pre className="overflow-x-auto font-mono text-[11px] text-[var(--ide-text-secondary)]">
+            {sampleJsonPayload}
+          </pre>
+        </div>
+
+        <form onSubmit={handleRunShortcut} className="space-y-2.5 border-t border-[var(--ide-border-subtle)] pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShortcutMode('script')}
+              className={`h-8 rounded-lg px-3 text-xs font-medium cursor-pointer ${
+                shortcutMode === 'script'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-secondary)]'
+              }`}
+            >
+              .py fájl futtatása
+            </button>
+            <button
+              type="button"
+              onClick={() => setShortcutMode('code')}
+              className={`h-8 rounded-lg px-3 text-xs font-medium cursor-pointer ${
+                shortcutMode === 'code'
+                  ? 'bg-[var(--ide-accent)] text-white'
+                  : 'border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-secondary)]'
+              }`}
+            >
+              Inline Python kód
+            </button>
+          </div>
+
+          {shortcutMode === 'script' ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {pythonFiles.length > 0 ? (
+                <select
+                  value={shortcutScript}
+                  onChange={(e) => setShortcutScript(e.target.value)}
+                  aria-label="Futtatandó Python szkript"
+                  className="h-9 flex-1 min-w-[180px] rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-mono"
+                >
+                  {pythonFiles.map((file) => (
+                    <option key={file} value={file}>
+                      {file}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={shortcutScript}
+                  onChange={(e) => setShortcutScript(e.target.value)}
+                  placeholder="main.py"
+                  className="h-9 flex-1 min-w-[180px] rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs font-mono"
+                />
+              )}
+            </div>
+          ) : (
+            <textarea
+              value={shortcutCode}
+              onChange={(e) => setShortcutCode(e.target.value)}
+              rows={4}
+              spellCheck={false}
+              aria-label="Inline Python kód Shortcuts futtatáshoz"
+              className="w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-editor)] p-2.5 font-mono text-xs text-[var(--ide-text-primary)]"
+            />
+          )}
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              value={shortcutArgsText}
+              onChange={(e) => setShortcutArgsText(e.target.value)}
+              placeholder="Argumentumok (vesszővel elválasztva, pl. foo, bar)"
+              aria-label="Shortcut argumentumok"
+              className="h-9 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+            />
+            <div className="flex items-center gap-2">
+              <input
+                ref={shortcutFileInputRef}
+                type="file"
+                multiple
+                onChange={async (e) => {
+                  const selected = e.target.files;
+                  if (!selected || selected.length === 0) return;
+                  try {
+                    const loaded = await Promise.all(
+                      Array.from(selected)
+                        .slice(0, 10)
+                        .map((f) => readDeviceUploadFile(f)),
+                    );
+                    setShortcutInputFiles(loaded);
+                  } catch (err) {
+                    setShortcutError(
+                      err instanceof Error ? err.message : 'Fájlcsatolási hiba.',
+                    );
+                  } finally {
+                    e.target.value = '';
+                  }
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => shortcutFileInputRef.current?.click()}
+                className="h-9 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+              >
+                {shortcutInputFiles.length > 0
+                  ? `${shortcutInputFiles.length} bemeneti fájl csatolva`
+                  : 'Bemeneti fájlok csatolása'}
+              </button>
+              {shortcutInputFiles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShortcutInputFiles([])}
+                  className="text-xs text-[var(--ide-text-muted)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+                >
+                  Ürítés
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs text-[var(--ide-text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={shortcutBackground}
+                onChange={(e) => setShortcutBackground(e.target.checked)}
+                className="h-4 w-4 rounded border-[var(--ide-border)] accent-[var(--ide-accent)]"
+              />
+              <span>Hosszú futtatás a háttérben (nem blokkoló)</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={shortcutRunning || !workspaceId}
+              className="flex h-9 items-center gap-1.5 rounded-lg bg-[var(--ide-green)] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              <SvgIcon d={ICONS.playSmall} size={11} />
+              <span>{shortcutRunning ? 'Futtatás...' : 'Teszt indítása'}</span>
+            </button>
+          </div>
+
+          {shortcutError && (
+            <p role="alert" className="text-xs text-[var(--ide-red)]">
+              {shortcutError}
+            </p>
+          )}
+        </form>
+
+        {shortcutJobs.length > 0 && (
+          <div className="space-y-2 border-t border-[var(--ide-border-subtle)] pt-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ide-text-muted)]">
+              Shortcuts futtatások ({shortcutJobs.length})
+            </p>
+            {shortcutJobs.slice(0, 8).map((job) => (
+              <div
+                key={job.jobId}
+                className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-2.5 space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        job.status === 'completed'
+                          ? 'bg-[var(--ide-green-soft)] text-[var(--ide-green)]'
+                          : job.status === 'running'
+                            ? 'bg-[var(--ide-amber-soft)] text-[var(--ide-amber)]'
+                            : 'bg-[var(--ide-red-soft)] text-[var(--ide-red)]'
+                      }`}
+                    >
+                      {job.status === 'completed'
+                        ? 'Kész'
+                        : job.status === 'running'
+                          ? 'Háttérben fut'
+                          : job.status === 'cancelled'
+                            ? 'Leállítva'
+                            : 'Hiba'}
+                    </span>
+                    <span className="truncate font-mono text-xs font-medium">
+                      {job.script ?? 'inline Python'}
+                    </span>
+                    {job.exitCode !== null && (
+                      <span className="text-[11px] text-[var(--ide-text-muted)] tabular-nums">
+                        kilépési kód: {job.exitCode}
+                      </span>
+                    )}
+                  </div>
+                  {job.status === 'running' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelJob(job.jobId)}
+                      className="h-7 rounded-md border border-[var(--ide-red)] px-2 text-[11px] font-medium text-[var(--ide-red)] cursor-pointer"
+                    >
+                      Leállítás
+                    </button>
+                  )}
+                </div>
+                {(job.output || job.stdout || job.stderr) && (
+                  <pre className="max-h-40 overflow-auto rounded border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-editor)] p-2 font-mono text-[11px] text-[var(--ide-text-secondary)]">
+                    {(job.output || job.stdout || job.stderr).trim()}
+                  </pre>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
+        <div>
+          <h2 className="text-sm font-semibold">Python Eszköz-híd (device_bridge)</h2>
+          <p className="text-xs text-[var(--ide-text-muted)]">
+            A felhő Python szkriptek WebSocketen keresztül kommunikálnak a nyitott böngésző/iPhone eszköz Web API-jaival (vágólap, GPS, mozgásérzékelők, névjegyek, fotók/videók, hang/beszéd, értesítések, megosztási lap, Bluetooth, dialógusok, teljes képernyős előnézetek).
+          </p>
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          {DEVICE_BRIDGE_SNIPPETS.map((snippet) => (
+            <div
+              key={snippet.label}
+              className="rounded-lg border border-[var(--ide-border-subtle)] bg-[var(--ide-bg-primary)] p-3 flex flex-col justify-between gap-2"
+            >
+              <div>
+                <p className="text-xs font-semibold">{snippet.label}</p>
+                <p className="mt-0.5 text-[11px] text-[var(--ide-text-muted)]">
+                  {snippet.summary}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText(`snip-${snippet.label}`, snippet.code)}
+                className="self-start rounded-md border border-[var(--ide-border)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+              >
+                {copiedKey === `snip-${snippet.label}` ? 'Kód másolva' : 'Példakód másolása'}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="rounded-lg border border-[var(--ide-amber-border)] bg-[var(--ide-amber-soft)] p-2.5 text-[11px] leading-relaxed text-[var(--ide-text-secondary)]">
+          Valós webes korlát: ebben a böngésző + Linux sandbox architektúrában a natív iOS rendszer-binárisokhoz kötött API-k (iOS Keychain, EventKit Emlékeztetők, Objective-C / UIKit / Foundation híd és offline Swift AppIntents) nem érhetők el. A vágólap, helymeghatározás, mozgásérzékelők, fotók/média előnézet, hang, értesítések, megosztás, Fájlok import/export és az IndexedDB külső mappa-könyvjelzők valódi böngésző Web API-kon futnak.
+        </div>
+      </section>
+
+      <div className="flex items-center justify-between gap-2 pt-1">
         <div>
           <h2 className="text-base font-semibold">Munkafolyamatok</h2>
           <p className="text-xs text-[var(--ide-text-muted)]">
@@ -1539,7 +2308,7 @@ export function WorkflowsPane({
                 setCommand(e.target.value);
                 if (formError?.field === 'command') setFormError(null);
               }}
-              placeholder="Parancs (pl. ls -l, grep TODO, run)"
+              placeholder="Parancs (pl. ls -l, grep main, run)"
               required
               aria-invalid={formError?.field === 'command'}
               aria-describedby={formError?.field === 'command' ? 'workflow-form-error' : undefined}
@@ -1824,13 +2593,24 @@ export function UserSettingsPane({ settings, onUpdate }: UserSettingsPaneProps) 
           <label htmlFor="settings-forward-ports" className="block text-xs font-semibold mb-1">
             Megnyitott portok továbbítása
           </label>
-          <input
+          <select
             id="settings-forward-ports"
-            type="text"
-            value={settings.forwardPorts}
+            value={
+              settings.forwardPorts === 'automatic' ||
+              settings.forwardPorts === 'manual' ||
+              settings.forwardPorts === 'off' ||
+              settings.forwardPorts === 'disabled'
+                ? settings.forwardPorts
+                : 'automatic'
+            }
             onChange={(e) => onUpdate('forwardPorts', e.target.value)}
-            className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 font-mono text-xs"
-          />
+            className="h-9 w-full rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2.5 text-xs"
+          >
+            <option value="automatic">Automatikus (automatic)</option>
+            <option value="manual">Kézi (manual)</option>
+            <option value="off">Kikapcsolva (off)</option>
+            <option value="disabled">Letiltva (disabled)</option>
+          </select>
         </div>
       </div>
     </div>
@@ -2049,6 +2829,7 @@ export function DeveloperPane({
   const [pkgSnapMsg, setPkgSnapMsg] = useState('');
 
   const copyTimerRef = useRef<number | null>(null);
+  const copyWsTimerRef = useRef<number | null>(null);
   const refreshRuntimesRef = useRef(onRefreshRuntimes);
   refreshRuntimesRef.current = onRefreshRuntimes;
 
@@ -2062,6 +2843,9 @@ export function DeveloperPane({
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (copyWsTimerRef.current !== null) {
+        window.clearTimeout(copyWsTimerRef.current);
       }
     };
   }, []);
@@ -2090,7 +2874,13 @@ export function DeveloperPane({
     try {
       await navigator.clipboard.writeText(workspaceId);
       setCopiedWsId(true);
-      window.setTimeout(() => setCopiedWsId(false), 1500);
+      if (copyWsTimerRef.current !== null) {
+        window.clearTimeout(copyWsTimerRef.current);
+      }
+      copyWsTimerRef.current = window.setTimeout(() => {
+        setCopiedWsId(false);
+        copyWsTimerRef.current = null;
+      }, 1500);
     } catch {
     }
   };
