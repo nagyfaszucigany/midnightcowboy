@@ -1094,6 +1094,7 @@ interface ShellPaneProps {
   cloudTabNonce?: number;
   onConnectWorkspace?: () => void;
   onSyncWorkspaceFiles?: () => void;
+  onSessionInvalid?: () => void;
   isSyncingFiles?: boolean;
 }
 
@@ -1102,12 +1103,14 @@ export function ShellPane({
   onExecute,
   onClear,
   workspaceId = null,
+  workspaceStatus = 'idle',
   theme = 'Dark',
   ptyReconnectNonce = 0,
   preferredCloudTab,
   cloudTabNonce = 0,
   onConnectWorkspace,
   onSyncWorkspaceFiles,
+  onSessionInvalid,
   isSyncingFiles = false,
 }: ShellPaneProps) {
   const [command, setCommand] = useState('');
@@ -1211,12 +1214,19 @@ export function ShellPane({
         </div>
 
         <div className={`flex-1 min-h-0 ${cloudTab === 'terminal' ? 'block' : 'hidden'}`}>
-          <PtyTerminal
-            workspaceId={workspaceId}
-            theme={theme}
-            reconnectNonce={ptyReconnectNonce}
-            onWorkspaceActivity={onSyncWorkspaceFiles}
-          />
+          {workspaceStatus === 'ready' ? (
+            <PtyTerminal
+              workspaceId={workspaceId}
+              theme={theme}
+              reconnectNonce={ptyReconnectNonce}
+              onWorkspaceActivity={onSyncWorkspaceFiles}
+              onSessionInvalid={onSessionInvalid}
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center p-4 text-xs text-[var(--ide-text-muted)] font-mono">
+              Terminál előkészítése...
+            </div>
+          )}
         </div>
         {cloudTab === 'console' && (
           <Terminal

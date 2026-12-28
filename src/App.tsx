@@ -487,13 +487,18 @@ function normalizeRemoteErrorIsNotFound(err: unknown): boolean {
   const msg = err.message.toLowerCase();
   return (
     msg.includes('404') ||
+    msg.includes('400') ||
     msg.includes('not found') ||
     msg.includes('no such file') ||
     msg.includes('enoent') ||
     msg.includes('nem található') ||
     msg.includes('expired') ||
     msg.includes('terminated') ||
-    msg.includes('no longer exists')
+    msg.includes('no longer exists') ||
+    msg.includes('does not exist') ||
+    msg.includes('invalid sandbox') ||
+    msg.includes('invalid id') ||
+    msg.includes('bad request')
   );
 }
 
@@ -928,17 +933,18 @@ function loadAppSnapshot(appId: string, appRecord?: WorkspaceAppRecord | null): 
     [],
     isDeploymentRecord,
   );
-  const tabs = readTabsStorage(getAppStorageKey(appId, 'tabs'), files, DEFAULT_TABS);
+  const storedTabs = readTabsStorage(getAppStorageKey(appId, 'tabs'), files, DEFAULT_TABS);
+  const agentTab = storedTabs.find((t) => t.pane === 'agent') ?? {
+    id: 'tab-agent',
+    pane: 'agent' as const,
+    title: 'Ügynök',
+    timestamp: Date.now(),
+  };
+  const tabs = storedTabs.some((t) => t.pane === 'agent')
+    ? storedTabs
+    : [agentTab, ...storedTabs];
 
-  let activeTabId = tabs[0]?.id ?? 'tab-agent';
-  try {
-    const rawTab = window.localStorage.getItem(getAppStorageKey(appId, 'activeTabId'));
-    const parsed = rawTab ? (JSON.parse(rawTab) as unknown) : null;
-    if (typeof parsed === 'string' && tabs.some((t) => t.id === parsed)) {
-      activeTabId = parsed;
-    }
-  } catch {
-  }
+  const activeTabId = agentTab.id;
 
   let storedActiveFile: string | null = null;
   try {
@@ -1670,6 +1676,7 @@ export default function App() {
 
   const mountedRef = useRef<boolean>(true);
   const isDesktopRef = useRef<boolean>(isDesktop);
+  const userNavigatedTabRef = useRef<boolean>(false);
   const deviceOverlayQueueRef = useRef<DeviceOverlayTask[]>(deviceOverlayQueue);
   const folderBookmarksRef = useRef<ExternalFolderBookmark[]>(folderBookmarks);
   const externalLinkedFilesRef = useRef(externalLinkedFiles);
@@ -3154,9 +3161,19 @@ export default function App() {
             };
             const normalized = normalizeRemoteTabs(st, effectiveFiles);
             if (normalized.tabs.length > 0) {
-              setTabs(normalized.tabs);
-              if (normalized.activeTabId) {
-                setActiveTabId(normalized.activeTabId);
+              const ensuredAgent = normalized.tabs.find((t) => t.pane === 'agent') ?? {
+                id: 'tab-agent',
+                pane: 'agent' as const,
+                title: 'Ügynök',
+                timestamp: Date.now(),
+              };
+              const restoredTabs = normalized.tabs.some((t) => t.pane === 'agent')
+                ? normalized.tabs
+                : [ensuredAgent, ...normalized.tabs];
+              setTabs(restoredTabs);
+              if (!userNavigatedTabRef.current) {
+                activeTabIdRef.current = ensuredAgent.id;
+                setActiveTabId(ensuredAgent.id);
               }
             }
             if (st.activeFileName && hasOwnFile(effectiveFiles, st.activeFileName)) {
@@ -3933,9 +3950,7 @@ export default function App() {
         tabsRef.current = nextTabs;
         setTabs(nextTabs);
       }
-      if (pane === 'agent' && isDesktopRef.current && nextTabs.some((t) => t.pane !== 'agent')) {
-        return;
-      }
+      userNavigatedTabRef.current = true;
       activeTabIdRef.current = id;
       setActiveTabId(id);
     },
@@ -6117,6 +6132,7 @@ export default function App() {
         setDeployments(snap.deployments);
         tabsRef.current = snap.tabs;
         setTabs(snap.tabs);
+        userNavigatedTabRef.current = false;
         activeTabIdRef.current = snap.activeTabId;
         setActiveTabId(snap.activeTabId);
         activeFileNameRef.current = snap.activeFileName;
@@ -6653,6 +6669,22 @@ export default function App() {
             cloudTabNonce={shellTabRequest.nonce}
             onConnectWorkspace={() => void connectWorkspace(workspaceId ?? undefined)}
             onSyncWorkspaceFiles={workspaceId ? () => triggerWorkspaceFileSync(false) : undefined}
+            onSessionInvalid={() => {
+              const originAppId = activeAppIdRef.current;
+              workspaceIdRef.current = null;
+              setWorkspaceId(null);
+              setSandboxId(null);
+              try {
+                window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
+              } catch {
+              }
+              setApps((prev) =>
+                prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
+              );
+              if (e2bConfiguredRef.current) {
+                void connectWorkspace(undefined, true, true);
+              }
+            }}
             isSyncingFiles={isSyncingFiles}
           />
         );

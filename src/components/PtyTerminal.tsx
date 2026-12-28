@@ -11,6 +11,7 @@ interface PtyTerminalProps {
   fontSize?: number;
   reconnectNonce?: number;
   onWorkspaceActivity?: () => void;
+  onSessionInvalid?: () => void;
 }
 
 const DARK_TERMINAL_THEME: ITheme = {
@@ -67,6 +68,7 @@ export function PtyTerminal({
   fontSize = 13,
   reconnectNonce = 0,
   onWorkspaceActivity,
+  onSessionInvalid,
 }: PtyTerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -80,6 +82,8 @@ export function PtyTerminal({
   const pendingActivitySyncRef = useRef<boolean>(false);
   const onWorkspaceActivityRef = useRef<(() => void) | undefined>(onWorkspaceActivity);
   onWorkspaceActivityRef.current = onWorkspaceActivity;
+  const onSessionInvalidRef = useRef<(() => void) | undefined>(onSessionInvalid);
+  onSessionInvalidRef.current = onSessionInvalid;
   const attemptRef = useRef<number>(0);
   const disposedRef = useRef<boolean>(false);
   const copiedTimerRef = useRef<number | null>(null);
@@ -272,20 +276,23 @@ export function PtyTerminal({
       }
     };
 
+    let stopReconnect = false;
+
     const scheduleReconnect = () => {
-      if (disposedRef.current) return;
+      if (disposedRef.current || stopReconnect) return;
       clearReconnectTimer();
       const attempt = attemptRef.current;
+      if (attempt >= 12) return;
       attemptRef.current = attempt + 1;
-      const delay = Math.min(1500, 120 * 2 ** Math.min(attempt, 4));
+      const delay = Math.min(8000, 250 * 2 ** Math.min(attempt, 5));
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
-        if (!disposedRef.current) connect();
+        if (!disposedRef.current && !stopReconnect) connect();
       }, delay);
     };
 
     const connect = () => {
-      if (disposedRef.current) return;
+      if (disposedRef.current || stopReconnect) return;
       clearReconnectTimer();
       const previous = activeWs;
       if (previous) {
@@ -324,6 +331,16 @@ export function PtyTerminal({
         if (activeWs !== ws) return;
         try {
           const msg = JSON.parse(String(event.data)) as { type?: string; data?: string };
+          if (msg.type === 'session_invalid') {
+            stopReconnect = true;
+            clearReconnectTimer();
+            try {
+              ws.close(1000);
+            } catch {
+            }
+            onSessionInvalidRef.current?.();
+            return;
+          }
           if (msg.type === 'output' && typeof msg.data === 'string') {
             term.write(msg.data);
             if (pendingActivitySyncRef.current) {
@@ -335,9 +352,15 @@ export function PtyTerminal({
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (activeWs !== ws) return;
-        if (disposedRef.current) return;
+        if (disposedRef.current || stopReconnect) return;
+        if (event.code === 4404 || event.code === 1008) {
+          stopReconnect = true;
+          clearReconnectTimer();
+          onSessionInvalidRef.current?.();
+          return;
+        }
         scheduleReconnect();
       };
 

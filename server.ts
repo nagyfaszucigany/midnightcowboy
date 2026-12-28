@@ -650,6 +650,29 @@ function classifySandboxError(err: unknown, defaultStatus = 502): HttpStatusErro
   return new HttpStatusError(defaultStatus, msg);
 }
 
+function isMissingOrInvalidSandboxError(err: unknown): boolean {
+  const classified = classifySandboxError(err);
+  const msg = classified.message.toLowerCase();
+  return (
+    classified.status === 404 ||
+    classified.status === 400 ||
+    msg.includes('not found') ||
+    msg.includes('invalid sandbox') ||
+    msg.includes('invalid id') ||
+    msg.includes('malformed') ||
+    msg.includes('does not exist') ||
+    msg.includes('no longer exists') ||
+    msg.includes('expired') ||
+    msg.includes('terminated')
+  );
+}
+
+function looksLikeUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value.trim(),
+  );
+}
+
 const inFlightCreateById = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
 const inFlightCreateByAppId = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
 const inFlightAwakeByWorkspaceId = new Map<string, Promise<WorkspaceSession>>();
@@ -1230,7 +1253,7 @@ async function createOrResumeWorkspaceInner(opts?: {
         };
       } catch (err) {
         const classified = classifySandboxError(err);
-        if (classified.status === 404) {
+        if (isMissingOrInvalidSandboxError(err)) {
           sessions.delete(requestedId);
           const idxEntry = persistedIndex.get(requestedId);
           if (idxEntry) {
@@ -1246,6 +1269,9 @@ async function createOrResumeWorkspaceInner(opts?: {
     const indexed = persistedIndex.get(requestedId);
     if (indexed?.status === 'terminated') {
       throw new HttpStatusError(404, 'Workspace has been terminated.');
+    }
+    if (!indexed && looksLikeUuid(requestedId)) {
+      throw new HttpStatusError(404, 'Workspace session not found.');
     }
     const targetSandboxId = indexed?.sandboxId || requestedId;
     try {
@@ -1280,7 +1306,7 @@ async function createOrResumeWorkspaceInner(opts?: {
       };
     } catch (err) {
       const classified = classifySandboxError(err);
-      if (classified.status === 404) {
+      if (isMissingOrInvalidSandboxError(err)) {
         if (indexed) {
           indexed.status = 'terminated';
           savePersistedIndex();
@@ -1400,13 +1426,14 @@ async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession>
           });
         } catch (err) {
           const classified = classifySandboxError(err);
-          if (classified.status === 404) {
+          if (isMissingOrInvalidSandboxError(err)) {
             sessions.delete(workspaceId);
             const indexed = persistedIndex.get(workspaceId);
             if (indexed) {
               indexed.status = 'terminated';
               savePersistedIndex();
             }
+            throw new HttpStatusError(404, classified.message);
           }
           throw classified;
         }
@@ -1422,6 +1449,9 @@ async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession>
     const indexed = persistedIndex.get(workspaceId);
     if (indexed?.status === 'terminated') {
       throw new HttpStatusError(404, 'Workspace has been terminated.');
+    }
+    if (!indexed && looksLikeUuid(workspaceId)) {
+      throw new HttpStatusError(404, 'Workspace session not found.');
     }
     const sandboxId = indexed?.sandboxId || workspaceId;
     try {
@@ -1445,9 +1475,12 @@ async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession>
       return session;
     } catch (err) {
       const classified = classifySandboxError(err);
-      if (classified.status === 404 && indexed) {
-        indexed.status = 'terminated';
-        savePersistedIndex();
+      if (isMissingOrInvalidSandboxError(err)) {
+        if (indexed) {
+          indexed.status = 'terminated';
+          savePersistedIndex();
+        }
+        throw new HttpStatusError(404, classified.message);
       }
       throw classified;
     }
@@ -1494,8 +1527,7 @@ async function getWorkspaceStatus(workspaceId: string) {
       savePersistedIndex();
     }
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message.toLowerCase() : '';
-    if (message.includes('not found') || message.includes('404')) {
+    if (isMissingOrInvalidSandboxError(err)) {
       sessions.delete(workspaceId);
       persistedIndex.delete(workspaceId);
       savePersistedIndex();
@@ -2767,13 +2799,18 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
     session = await getOrAwakeSession(workspaceId);
   } catch (err) {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(
-        JSON.stringify({
-          type: 'output',
-          data: `${err instanceof Error ? err.message : 'Unable to connect workspace'}\r\n`,
-        }),
-      );
-      ws.close(1008);
+      if (isMissingOrInvalidSandboxError(err)) {
+        ws.send(JSON.stringify({ type: 'session_invalid' }));
+        ws.close(4404);
+      } else {
+        ws.send(
+          JSON.stringify({
+            type: 'output',
+            data: `${err instanceof Error ? err.message : 'Unable to connect workspace'}\r\n`,
+          }),
+        );
+        ws.close(1011);
+      }
     }
     return;
   }
