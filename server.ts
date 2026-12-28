@@ -584,7 +584,7 @@ function requireE2bApiKey(): string {
   if (!key) {
     throw new HttpStatusError(
       503,
-      'E2B_API_KEY is not configured. Add E2B_API_KEY to .env or Secrets to run persistent cloud sandboxes.',
+      'Nincs konfigurálva a munkaterület háttérkulcs (E2B_API_KEY).',
     );
   }
   return key;
@@ -728,7 +728,7 @@ const RUNTIME_PATH_PREFIX =
   'export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; export PYTHONPATH="/home/user/workspace/.device_bridge${PYTHONPATH:+:$PYTHONPATH}"; export DEVICE_BRIDGE_DIR="/tmp/.device_rpc"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
 
 const ENSURE_SHELL_PROFILE_SNIPPET =
-  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "WORKSPACE_IDE_PATHS" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_IDE_PATHS=1\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; done;';
+  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "WORKSPACE_IDE_PATHS" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_IDE_PATHS=1\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; if ! grep -q "WORKSPACE_ENV_AUTO" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_ENV_AUTO=1\\nWORKSPACE_SYNC_ENV() { [ -f /home/user/workspace/.env ] && { set -a; . /home/user/workspace/.env >/dev/null 2>&1 || true; set +a; }; }\\nWORKSPACE_SYNC_ENV\\ncase \\";\\${PROMPT_COMMAND:-};\\" in *WORKSPACE_SYNC_ENV*) ;; *) PROMPT_COMMAND=\\"WORKSPACE_SYNC_ENV\\${PROMPT_COMMAND:+;\\$PROMPT_COMMAND}\\";; esac\\n" >> "$rc"; fi; done;';
 
 const ENSURE_UV_SNIPPET =
   'if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; fi;';
@@ -1103,11 +1103,24 @@ async function ensureWorkspaceReady(
 ): Promise<void> {
   await sandbox.files.makeDir(WORKSPACE_ROOT);
   await ensureDeviceBridgeFiles(sandbox).catch(() => undefined);
-  if (!bootstrapPython) return;
+
+  const ensureDotenvCmd = [
+    RUNTIME_PATH_PREFIX,
+    ENSURE_SHELL_PROFILE_SNIPPET,
+    'if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (python3 -m pip install -q --break-system-packages python-dotenv || python3 -m pip install -q python-dotenv || (command -v uv >/dev/null 2>&1 && uv pip install --system -q --python "$(command -v python3)" python-dotenv)) >/dev/null 2>&1 || true; fi',
+    'if [ -f /home/user/workspace/package.json ] && command -v npm >/dev/null 2>&1 && [ ! -d /home/user/workspace/node_modules/dotenv ]; then npm install --no-audit --no-fund --silent dotenv >/dev/null 2>&1 || true; fi',
+  ].join(' ');
+
+  if (!bootstrapPython) {
+    await runSandboxCommand(sandbox, `sh -lc ${shellQuote(ensureDotenvCmd)}`, WORKSPACE_ROOT, 25_000).catch(
+      () => undefined,
+    );
+    return;
+  }
 
   const probe = await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 && command -v uv >/dev/null 2>&1'`,
+    `sh -lc '${RUNTIME_PATH_PREFIX} command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 && command -v uv >/dev/null 2>&1 && python3 -c "import dotenv" >/dev/null 2>&1 && grep -q "WORKSPACE_ENV_AUTO" "$HOME/.bashrc" 2>/dev/null'`,
     WORKSPACE_ROOT,
     20_000,
   );
@@ -1115,7 +1128,7 @@ async function ensureWorkspaceReady(
 
   await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} ${ENSURE_SHELL_PROFILE_SNIPPET} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v python3 >/dev/null 2>&1 || ! python3 -m pip --version >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.python3 nixpkgs.python3Packages.pip >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 || true; fi; if command -v python3 >/dev/null 2>&1 && ! python3 -m pip --version >/dev/null 2>&1; then python3 -m ensurepip --upgrade >/dev/null 2>&1 || true; fi; fi; if ! command -v uv >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 || true; fi'`,
+    `sh -lc '${RUNTIME_PATH_PREFIX} ${ENSURE_SHELL_PROFILE_SNIPPET} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v python3 >/dev/null 2>&1 || ! python3 -m pip --version >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.python3 nixpkgs.python3Packages.pip >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 || true; fi; if command -v python3 >/dev/null 2>&1 && ! python3 -m pip --version >/dev/null 2>&1; then python3 -m ensurepip --upgrade >/dev/null 2>&1 || true; fi; fi; if ! command -v uv >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 || true; fi; if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (python3 -m pip install -q --break-system-packages python-dotenv || python3 -m pip install -q python-dotenv || (command -v uv >/dev/null 2>&1 && uv pip install --system -q --python "$(command -v python3)" python-dotenv)) >/dev/null 2>&1 || true; fi; if [ -f /home/user/workspace/package.json ] && command -v npm >/dev/null 2>&1 && [ ! -d /home/user/workspace/node_modules/dotenv ]; then npm install --no-audit --no-fund --silent dotenv >/dev/null 2>&1 || true; fi'`,
     WORKSPACE_ROOT,
     180_000,
   );
@@ -2252,7 +2265,7 @@ async function installWorkspacePackages(
       return `if python3 -m pip --version >/dev/null 2>&1; then if python3 -m pip install --help 2>/dev/null | grep -q -- '--break-system-packages'; then python3 -m pip install --break-system-packages ${quoted}; else python3 -m pip install ${quoted}; fi; else ${ENSURE_UV_SNIPPET} uv pip install --system --python "$(command -v python3)" ${quoted}; fi`;
     }
     if (manager === 'npm') {
-      return `if [ ! -f package.json ]; then npm init -y; fi && npm install ${quoted}`;
+      return `SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v npm >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.nodejs >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm >/dev/null 2>&1 || true; fi; fi; if [ ! -f package.json ]; then npm init -y >/dev/null 2>&1; fi && npm install --no-audit --no-fund ${quoted}`;
     }
     if (manager === 'cargo') {
       return `if [ -f Cargo.toml ]; then cargo add ${quoted}; else cargo install ${quoted}; fi`;
@@ -2549,7 +2562,7 @@ async function streamPreviewHttpProxy(
         .status(502)
         .type('html')
         .send(
-          `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nincs futó szerver</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A sandbox fut, de a(z) ${p}-es porton nincs nyitott szerver</h1><p>Indítsd el az alkalmazás szerverét ezen a porton (pl. a Futtatás gombbal), vagy válts egy másik portra (pl. 3000, 5173, 8000).</p></div></body></html>`,
+          `<!doctype html><html lang="hu"><head><meta charset="utf-8"><title>Nincs futó szerver</title><style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}.card{max-width:440px;border:1px solid #2b313d;background:#181c24;border-radius:12px;padding:20px}h1{margin:0 0 8px;font-size:15px}p{margin:0;font-size:13px;line-height:1.5;color:#9ca3af}</style></head><body><div class="card"><h1>A(z) ${p}-es porton még nincs nyitott szerver</h1><p>Indítsd el az alkalmazás szerverét ezen a porton (pl. a Futtatás gombbal), vagy válts egy másik portra (pl. 3000, 5173, 8000).</p></div></body></html>`,
         );
       return;
     }
@@ -2904,15 +2917,18 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
         listeners: new Set(),
         handle: null,
       };
+      const envMap = await readSandboxEnvMap(session.sandbox).catch(() => new Map<string, string>());
+      const ptyEnvs: Record<string, string> = {
+        ...Object.fromEntries(envMap),
+        PYTHONPATH: DEVICE_BRIDGE_ROOT,
+        DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
+      };
       const created = await session.sandbox.pty.create({
         cols: 80,
         rows: 24,
         cwd: WORKSPACE_ROOT,
         timeoutMs: 0,
-        envs: {
-          PYTHONPATH: DEVICE_BRIDGE_ROOT,
-          DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
-        },
+        envs: ptyEnvs,
         onData: (chunk) => {
           const text = decoder.decode(chunk, { stream: true });
           if (text) appendPtyOutput(createdEntry, text);
@@ -5006,7 +5022,7 @@ async function ensureGitAvailable(sandbox: Sandbox): Promise<void> {
   if (installRes.exitCode !== 0) {
     throw new HttpStatusError(
       500,
-      installRes.stderr.trim() || 'A git telepítése nem sikerült a sandboxban.',
+      installRes.stderr.trim() || 'A git telepítése nem sikerült.',
     );
   }
 }
@@ -5486,7 +5502,7 @@ app.post('/api/workspaces', async (req: Request, res: Response) => {
     });
     res.json(result);
   } catch (err) {
-    sendRouteError(res, err, 'Failed to initialize workspace sandbox.');
+    sendRouteError(res, err, 'Failed to initialize workspace.');
   }
 });
 
@@ -5765,7 +5781,7 @@ app.post(
       }
       res.json(await runWorkspaceCommand(workspaceId, body.command));
     } catch (err) {
-      sendRouteError(res, err, 'Failed to execute sandbox command.');
+      sendRouteError(res, err, 'Failed to execute command.');
     }
   },
 );
@@ -8000,7 +8016,7 @@ async function resolveDefaultShortcutWorkspaceId(
     } catch {
     }
   }
-  throw new HttpStatusError(404, 'Nincs elérhető élő munkaterület-sandbox.');
+  throw new HttpStatusError(404, 'Nincs elérhető aktív munkaterület.');
 }
 
 async function runWorkspaceShortcut(

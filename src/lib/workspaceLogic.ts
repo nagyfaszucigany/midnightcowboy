@@ -3741,18 +3741,21 @@ export function executeShellCommand(
         };
       }
 
-      case 'env':
+      case 'env': {
         if (args.length) return shellFailure('env: unsupported operand', 2);
-
+        const byKey = new Map<string, { value: string; isConfig: boolean }>();
+        for (const pair of parseDotenvEntries(files['.env']?.content ?? '')) {
+          byKey.set(pair.key, { value: pair.value, isConfig: true });
+        }
+        for (const secret of ctx.secrets) {
+          byKey.set(secret.key, { value: secret.value, isConfig: Boolean(secret.isConfig) });
+        }
         return shellSuccess(
-          ctx.secrets
-            .map((secret) =>
-              secret.isConfig
-                ? `${secret.key}=${secret.value}\n`
-                : `${secret.key}=[REDACTED_SECRET]\n`,
-            )
+          Array.from(byKey.entries())
+            .map(([k, v]) => (v.isConfig ? `${k}=${v.value}\n` : `${k}=[REDACTED_SECRET]\n`))
             .join(''),
         );
+      }
 
       case 'run':
         if (args.length) return shellFailure('run: váratlan paraméter', 2);
@@ -4919,6 +4922,37 @@ export function computePreviewAssetSignature(
     .sort()
     .map((name) => `${name}:${hashPreviewContent(files[name]?.content ?? '')}`)
     .join('|');
+}
+
+export function parseDotenvEntries(raw: string): Array<{ key: string; value: string }> {
+  if (!raw || !raw.trim()) return [];
+  const parsed = parseBulkSecretsInput(raw);
+  if (parsed.ok) {
+    return parsed.entries;
+  }
+  const byKey = new Map<string, string>();
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const withoutExport = trimmed.startsWith('export ') || trimmed.startsWith('export\t')
+      ? trimmed.slice(6).trimStart()
+      : trimmed;
+    const eq = withoutExport.indexOf('=');
+    if (eq <= 0) continue;
+    const key = withoutExport.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = withoutExport.slice(eq + 1).trim();
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      val = unescapeDoubleQuotedEnv(val.slice(1, -1));
+    } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+      val = val.slice(1, -1);
+    } else {
+      val = stripTrailingEnvComment(val);
+    }
+    byKey.set(key, val);
+  }
+  return Array.from(byKey.entries()).map(([key, value]) => ({ key, value }));
 }
 
 

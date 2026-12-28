@@ -157,8 +157,8 @@ if __name__ == "__main__":
     modifiedAt: 1,
     content: `# Kezdő munkaterület
 
-- **Előnézet**: Lokálisan jeleníti meg az \`index.html\` fájlt vagy csatlakozik a megnyitott sandbox portokhoz.
-- **Futtatás**: Elindítja a munkaterület belépési pontját a felhős sandboxban.
+- **Előnézet**: Lokálisan jeleníti meg az \`index.html\` fájlt vagy csatlakozik a megnyitott portokhoz.
+- **Futtatás**: Elindítja a munkaterület belépési pontját.
 - **Ügynök**: Átnézi, szerkeszti a fájlokat és parancsokat futtat a munkaterületeden.
 `,
   },
@@ -490,7 +490,7 @@ if __name__ == "__main__":
         language: 'Text',
         category: 'packager',
         modifiedAt: now,
-        content: '',
+        content: 'python-dotenv\n',
       },
       'README.md': {
         name: 'README.md',
@@ -523,6 +523,13 @@ if __name__ == "__main__":
     main()
 `,
       },
+      'requirements.txt': {
+        name: 'requirements.txt',
+        language: 'Text',
+        category: 'packager',
+        modifiedAt: now,
+        content: 'python-dotenv\n',
+      },
       'README.md': {
         name: 'README.md',
         language: 'Markdown',
@@ -553,6 +560,9 @@ Python szkript munkaterület. Nyomd meg a Futtatás gombot a \`main.py\` indít�
             type: 'module',
             scripts: {
               start: 'node index.js',
+            },
+            dependencies: {
+              dotenv: '^16.4.7',
             },
           },
           null,

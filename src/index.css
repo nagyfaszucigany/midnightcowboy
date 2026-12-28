@@ -149,7 +149,7 @@
     height: 100%;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
-    touch-action: pan-y;
+    touch-action: pan-x pan-y;
     overscroll-behavior: none;
     @apply font-sans;
   }
@@ -169,6 +169,7 @@
     overflow: hidden;
     overscroll-behavior: none;
     -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
     user-select: none;
     -webkit-user-select: none;
   }
@@ -394,6 +395,22 @@
   .drawer-slide-up,
   .menu-animate {
     animation: none !important;
+  }
+}
+
+@supports (-webkit-touch-callout: none) {
+  input:not([type='checkbox']):not([type='radio']),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+@media (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']),
+  textarea,
+  select {
+    font-size: 16px !important;
   }
 }
 

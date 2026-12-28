@@ -254,10 +254,10 @@ export function HomePage({
                       <span aria-hidden="true">·</span>
                       <span>
                         {activeApp.cloudWorkspaceId
-                          ? 'Felhős sandbox csatlakoztatva'
+                          ? 'Aktív'
                           : e2bConfigured
-                            ? 'Felhős sandbox kész'
-                            : 'Böngészős munkaterület'}
+                            ? 'Kész'
+                            : 'Helyi'}
                       </span>
                     </div>
                   </div>
@@ -292,7 +292,7 @@ export function HomePage({
                         Új alkalmazás létrehozása
                       </h2>
                       <span className="text-xs text-[var(--ide-text-muted)]">
-                        {e2bConfigured ? 'E2B sandbox engedélyezve' : 'Helyi + Ügynök kész'}
+                        {e2bConfigured ? 'Automatikus' : 'Helyi'}
                       </span>
                     </div>
 

@@ -8,6 +8,7 @@ import {
   ChatsDrawer,
   CommandPalette,
   FloatingPipPreview,
+  FullscreenMenuDrawer,
   QuickActionDrawer,
   type PaletteItem,
 } from './components/Overlays';
@@ -96,12 +97,13 @@ import {
   hasOwnFile,
   isLikelyWebProject,
   parseAgentFileEdits,
+  parseDotenvEntries,
   prioritizeWorkspaceFilesForAgent,
   validateNewFileName,
 } from './lib/workspaceLogic';
 import {
   autoInstallWorkspaceImports,
-  scanWorkspacePythonImports,
+  scanWorkspaceDependencies,
 } from './lib/autoInstall';
 import type {
   AgentActionItem,
@@ -495,10 +497,27 @@ function normalizeRemoteErrorIsNotFound(err: unknown): boolean {
   );
 }
 
-function computePythonFilesHash(files: Record<string, WorkspaceFile>): string {
+function isDependencyRelevantFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  const base = lower.split('/').pop() ?? lower;
+  return (
+    lower.endsWith('.py') ||
+    lower.endsWith('.js') ||
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.cjs') ||
+    lower.endsWith('.ts') ||
+    lower.endsWith('.tsx') ||
+    lower.endsWith('.jsx') ||
+    base === 'requirements.txt' ||
+    base === 'pyproject.toml' ||
+    base === 'package.json'
+  );
+}
+
+function computeDependencyFilesHash(files: Record<string, WorkspaceFile>): string {
   const entries: string[] = [];
   for (const name of Object.keys(files).sort()) {
-    if (!name.endsWith('.py')) continue;
+    if (!isDependencyRelevantFile(name)) continue;
     const f = files[name];
     if (!f) continue;
     entries.push(`${name}:${hashText(f.content)}`);
@@ -1635,11 +1654,13 @@ export default function App() {
   const [sendingChatIds, setSendingChatIds] = useState<Record<string, boolean>>({});
 
   const [showFileDrawer, setShowFileDrawer] = useState<boolean>(false);
+  const [showMenuDrawer, setShowMenuDrawer] = useState<boolean>(false);
   const [isSyncingFiles, setIsSyncingFiles] = useState<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
   const [showAppSwitcher, setShowAppSwitcher] = useState<boolean>(false);
   const [showChatsDrawer, setShowChatsDrawer] = useState<boolean>(false);
   const [quickActionDrawer, setQuickActionDrawer] = useState<QuickActionId | null>(null);
+  const swipeTouchStartRef = useRef<{ x: number; y: number; ignored: boolean } | null>(null);
   const [deviceOverlayQueue, setDeviceOverlayQueue] = useState<DeviceOverlayTask[]>([]);
   const [folderBookmarks, setFolderBookmarks] = useState<ExternalFolderBookmark[]>([]);
   const [externalLinkedFiles, setExternalLinkedFiles] = useState<
@@ -2666,6 +2687,42 @@ export default function App() {
             if (!isRunningRef.current) return merged;
             return prev;
           });
+          const remoteEnvFile = getOwnFile(merged, '.env');
+          if (remoteEnvFile) {
+            const parsedEntries = parseDotenvEntries(remoteEnvFile.content);
+            if (parsedEntries.length > 0) {
+              setSecrets((prevSecrets) => {
+                const byKey = new Map(prevSecrets.map((s) => [s.key, s]));
+                let dirty = false;
+                const now = Date.now();
+                const added: SecretEntry[] = [];
+                for (const { key, value } of parsedEntries) {
+                  const existing = byKey.get(key);
+                  if (!existing) {
+                    const entry: SecretEntry = {
+                      id: generateUniqueId('var'),
+                      key,
+                      value,
+                      isConfig:
+                        key === 'PGHOST' ||
+                        key === 'PGPORT' ||
+                        key === 'PGUSER' ||
+                        key === 'PGDATABASE',
+                      updatedAt: now,
+                    };
+                    added.push(entry);
+                    byKey.set(key, entry);
+                    dirty = true;
+                  } else if (existing.value !== value) {
+                    byKey.set(key, { ...existing, value, updatedAt: now });
+                    dirty = true;
+                  }
+                }
+                if (!dirty) return prevSecrets;
+                return [...added.reverse(), ...prevSecrets.map((s) => byKey.get(s.key) ?? s)];
+              });
+            }
+          }
           const deletedTabIds = tabsRef.current
             .filter((t) => t.pane === 'codeEditor' && (!t.fileName || !hasOwnFile(merged, t.fileName)))
             .map((t) => t.id);
@@ -2679,7 +2736,7 @@ export default function App() {
         }
         if (failedNames.size > 0) {
           setWorkspaceError(
-            `Néhány távoli fájl olvasása sikertelen (${Array.from(failedNames).slice(0, 4).join(', ')}). A helyi példányuk megmaradt.`,
+            `Néhány fájl olvasása sikertelen (${Array.from(failedNames).slice(0, 4).join(', ')}). A helyi példány megmaradt.`,
           );
         }
         return changed ? merged : latestFiles;
@@ -2898,6 +2955,28 @@ export default function App() {
     [],
   );
 
+  const applySecretsToLocalEnvFile = useCallback(
+    (nextSecrets: SecretEntry[], removedKeys: Set<string>) => {
+      setFiles((prev) => {
+        const existing = getOwnFile(prev, '.env')?.content ?? null;
+        const nextContent = mergeEnvFileContent(existing, nextSecrets, removedKeys);
+        if (!existing && !nextContent) return prev;
+        if (existing === nextContent) return prev;
+        return {
+          ...prev,
+          '.env': {
+            name: '.env',
+            content: nextContent,
+            language: getLanguageForFile('.env'),
+            category: getFileCategory('.env'),
+            modifiedAt: Date.now(),
+          },
+        };
+      });
+    },
+    [],
+  );
+
   const enqueueEnvSync = useCallback(
     (
       wsId: string,
@@ -2932,12 +3011,18 @@ export default function App() {
             await writeRemoteFile(wsId, `${REMOTE_WORKSPACE_ROOT}/.env`, mergedEnv);
             if (updateLocalFile && mountedRef.current && workspaceIdRef.current === wsId) {
               setFiles((prev) => {
-                if (!hasOwnFile(prev, '.env')) return prev;
-                const existing = prev['.env']!;
-                if (existing.content === mergedEnv) return prev;
+                const existing = getOwnFile(prev, '.env');
+                if (!existing && !mergedEnv) return prev;
+                if (existing?.content === mergedEnv) return prev;
                 return {
                   ...prev,
-                  '.env': { ...existing, content: mergedEnv, modifiedAt: Date.now() },
+                  '.env': {
+                    name: '.env',
+                    content: mergedEnv,
+                    language: getLanguageForFile('.env'),
+                    category: getFileCategory('.env'),
+                    modifiedAt: Date.now(),
+                  },
                 };
               });
             }
@@ -3030,7 +3115,7 @@ export default function App() {
         try {
           window.localStorage.setItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'), wsId);
         } catch {
-          handleStorageError('Nem sikerült menteni a sandbox munkaterület azonosítóját.');
+          handleStorageError('Nem sikerült menteni a munkaterület azonosítóját.');
         }
         setApps((prev) =>
           prev.map((a) =>
@@ -3120,10 +3205,12 @@ export default function App() {
         if (!mountedRef.current || connectGenRef.current !== connGen || activeAppIdRef.current !== originAppId) {
           return false;
         }
-        const msg =
-          err instanceof Error ? err.message : 'Nem sikerült csatlakozni az E2B munkaterülethez.';
-        setWorkspaceError(msg);
-        setSandboxStatus('error');
+        if (!silent) {
+          const msg =
+            err instanceof Error ? err.message : 'Nem sikerült csatlakozni a munkaterülethez.';
+          setWorkspaceError(msg);
+          setSandboxStatus('error');
+        }
         return false;
       }
     },
@@ -3226,7 +3313,7 @@ export default function App() {
       try {
         window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
       } catch {
-        handleStorageError('Nem sikerült törölni a sandbox azonosítóját a tárhelyről.');
+        handleStorageError('Nem sikerült törölni a munkaterület azonosítóját a tárhelyről.');
       }
       setApps((prev) =>
         prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
@@ -3255,7 +3342,7 @@ export default function App() {
         setSandboxStatus(e2bConfiguredRef.current ? 'idle' : 'unconfigured');
       }
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Nem sikerült leállítani a sandboxot.');
+      setWorkspaceError(err instanceof Error ? err.message : 'Nem sikerült leállítani a környezetet.');
     }
   }, [handleStorageError, resetAutoInstallState, stopRunSessionLocally, workspaceId]);
 
@@ -3268,7 +3355,7 @@ export default function App() {
   const handleInstallRuntime = useCallback(
     async (runtimeId: string) => {
       if (!workspaceId) {
-        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
+        throw new Error('A munkaterület még nem áll készen.');
       }
       const res = await installWorkspaceRuntime(workspaceId, runtimeId);
       await refreshRuntimes(workspaceId);
@@ -3280,7 +3367,7 @@ export default function App() {
   const handleInstallPackages = useCallback(
     async (manager: PackageManagerId, packages: string[]) => {
       if (!workspaceId) {
-        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
+        throw new Error('A munkaterület még nem áll készen.');
       }
       const flushRes = await flushPendingRemoteWrites(false, workspaceId);
       if (!flushRes.ok) {
@@ -3299,7 +3386,7 @@ export default function App() {
   const handleInstallPythonVersion = useCallback(
     async (version: string) => {
       if (!workspaceId) {
-        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
+        throw new Error('A munkaterület még nem áll készen.');
       }
       const res = await installPythonVersionRemote(workspaceId, version);
       await refreshRuntimes(workspaceId);
@@ -3311,7 +3398,7 @@ export default function App() {
   const handleInstallNixPackages = useCallback(
     async (packages: string[]) => {
       if (!workspaceId) {
-        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
+        throw new Error('A munkaterület még nem áll készen.');
       }
       const res = await installNixPackagesRemote(workspaceId, packages);
       await refreshRuntimes(workspaceId);
@@ -3323,7 +3410,7 @@ export default function App() {
   const handleSearchNixPackages = useCallback(
     async (query: string) => {
       if (!workspaceId) {
-        throw new Error('Előbb indíts el vagy csatlakoztass egy sandboxot.');
+        throw new Error('A munkaterület még nem áll készen.');
       }
       return searchNixPackagesRemote(workspaceId, query);
     },
@@ -3348,18 +3435,12 @@ export default function App() {
           return;
         }
         const savedId = workspaceIdRef.current || undefined;
-        await connectWorkspaceRef.current?.(savedId);
-      } catch (err) {
+        await connectWorkspaceRef.current?.(savedId, false, true);
+      } catch {
         if (cancelled || !mountedRef.current) return;
-        setSandboxStatus('error');
-        setWorkspaceError(
-          err instanceof Error
-            ? err.message
-            : 'A munkaterület háttérszolgáltatás ellenőrzése sikertelen.',
-        );
         if (attempt < 3) {
           attempt += 1;
-          const retryDelay = attempt * 5000;
+          const retryDelay = attempt * 4000;
           configRetryTimerRef.current = window.setTimeout(() => {
             configRetryTimerRef.current = null;
             if (!cancelled && mountedRef.current) {
@@ -3428,18 +3509,17 @@ export default function App() {
           if (!mountedRef.current || workspaceIdRef.current !== targetWsId) return;
           if (userPausedRef.current.has(targetWsId)) return;
           const normalized = String(res.status || '').toLowerCase();
-          if (normalized === 'paused' || normalized === 'starting') {
-            if (sandboxStatusRef.current !== 'connecting') {
-              void connectWorkspaceRef.current?.(targetWsId, false, true);
-            }
-          } else if (
+          if (
+            normalized === 'paused' ||
+            normalized === 'starting' ||
             normalized === 'stopped' ||
             normalized === 'killed' ||
             normalized === 'error' ||
             normalized === 'not_found'
           ) {
-            setSandboxStatus('error');
-            setWorkspaceError('A sandbox munkamenet leállt vagy nem érhető el.');
+            if (sandboxStatusRef.current !== 'connecting') {
+              void connectWorkspaceRef.current?.(targetWsId, false, true);
+            }
           }
         })
         .catch(() => {
@@ -3447,10 +3527,11 @@ export default function App() {
           if (
             mountedRef.current &&
             workspaceIdRef.current === targetWsId &&
-            failureCount >= 3
+            failureCount >= 2 &&
+            sandboxStatusRef.current !== 'connecting'
           ) {
-            setSandboxStatus('error');
-            setWorkspaceError('Nem sikerült elérni a sandbox státusz-végpontját.');
+            failureCount = 0;
+            void connectWorkspaceRef.current?.(targetWsId, false, true);
           }
         })
         .finally(() => {
@@ -3548,11 +3629,7 @@ export default function App() {
     [tabs, activeTabId],
   );
 
-  const visibleDesktopMainPane = useMemo(() => {
-    if (!isDesktop) return activeTab?.pane;
-    if (activeTab && activeTab.pane !== 'agent') return activeTab.pane;
-    return tabs.find((t) => t.pane !== 'agent')?.pane ?? activeTab?.pane;
-  }, [activeTab, isDesktop, tabs]);
+  const visibleDesktopMainPane = activeTab?.pane;
 
   useEffect(() => {
     if (!workspaceId || sandboxStatus !== 'ready') return;
@@ -3578,10 +3655,10 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [visibleDesktopMainPane, isRunning, isRunningScript, pipActive, sandboxStatus, scanWorkspacePorts, viewMode, workspaceId]);
 
-  const pythonFilesHash = useMemo(() => computePythonFilesHash(files), [files]);
+  const dependencyFilesHash = useMemo(() => computeDependencyFilesHash(files), [files]);
 
-  const pythonImportsInfo = useMemo(() => {
-    if (!pythonFilesHash) {
+  const dependencyImportsInfo = useMemo(() => {
+    if (!dependencyFilesHash) {
       return {
         contentHash: '',
         packages: [] as string[],
@@ -3589,13 +3666,7 @@ export default function App() {
         signature: '',
       };
     }
-    const pyFiles: Record<string, WorkspaceFile> = {};
-    for (const [name, file] of Object.entries(files)) {
-      if (name.endsWith('.py')) {
-        pyFiles[name] = file;
-      }
-    }
-    const scan = scanWorkspacePythonImports(pyFiles);
+    const scan = scanWorkspaceDependencies(files);
     const sortedPkgs = [...scan.packages].sort((a, b) => a.localeCompare(b));
     const sortedDirs = [...scan.directories].sort((a, b) => a.localeCompare(b));
     const signature =
@@ -3603,18 +3674,18 @@ export default function App() {
         ? `${sortedPkgs.join(',')}||${sortedDirs.join(',')}`
         : '';
     return {
-      contentHash: pythonFilesHash,
+      contentHash: dependencyFilesHash,
       packages: sortedPkgs,
       directories: sortedDirs,
       signature,
     };
-  }, [files, pythonFilesHash]);
+  }, [files, dependencyFilesHash]);
 
   useEffect(() => {
-    cachedPythonScanRef.current = pythonImportsInfo;
-  }, [pythonImportsInfo]);
+    cachedPythonScanRef.current = dependencyImportsInfo;
+  }, [dependencyImportsInfo]);
 
-  const runBackgroundPythonAutoInstall = useCallback(
+  const runBackgroundAutoInstall = useCallback(
     async (wsId: string, forceRetry = false): Promise<void> => {
       const originAppId = activeAppIdRef.current;
       const state = autoInstallRef.current;
@@ -3626,7 +3697,7 @@ export default function App() {
 
       const computeCurrentScan = () => {
         const currentFiles = filesRef.current;
-        const hash = computePythonFilesHash(currentFiles);
+        const hash = computeDependencyFilesHash(currentFiles);
         if (!hash) {
           return { currentFiles, hash: '', packages: [] as string[], signature: '' };
         }
@@ -3638,13 +3709,7 @@ export default function App() {
             signature: cachedPythonScanRef.current.signature,
           };
         }
-        const pyFiles: Record<string, WorkspaceFile> = {};
-        for (const [name, file] of Object.entries(currentFiles)) {
-          if (name.endsWith('.py')) {
-            pyFiles[name] = file;
-          }
-        }
-        const scan = scanWorkspacePythonImports(pyFiles);
+        const scan = scanWorkspaceDependencies(currentFiles);
         const sortedPkgs = [...scan.packages].sort((a, b) => a.localeCompare(b));
         const sortedDirs = [...scan.directories].sort((a, b) => a.localeCompare(b));
         const signature =
@@ -3692,7 +3757,7 @@ export default function App() {
       if (scanInfo.packages.length > 0 && activeAppIdRef.current === originAppId) {
         showAutoInstallBanner(
           'installing',
-          `Python csomagok automatikus ellenőrzése / telepítése: ${previewLabel}${extraCount}`,
+          `Csomagok ellenőrzése / telepítése: ${previewLabel}${extraCount}`,
         );
       }
 
@@ -3722,9 +3787,9 @@ export default function App() {
             setShellLines((prev) =>
               [
                 ...prev,
-                `Automatikusan telepített Python csomagok: ${installedList}`,
+                `Telepített csomagok: ${installedList}`,
                 ...(snapshotFailed
-                  ? ['Figyelmeztetés: a telepített csomagok pillanatképe nem mentődött el.']
+                  ? ['Figyelmeztetés: a csomaglista pillanatképe nem mentődött el.']
                   : []),
               ].slice(-MAX_SHELL_LINES),
             );
@@ -3733,9 +3798,7 @@ export default function App() {
           if (res.failedPackages.length > 0) {
             const failedList = res.failedPackages.join(', ');
             setShellLines((prev) =>
-              [...prev, `Sikertelen automatikus Python csomagtelepítés: ${failedList}`].slice(
-                -MAX_SHELL_LINES,
-              ),
+              [...prev, `Sikertelen csomagtelepítés: ${failedList}`].slice(-MAX_SHELL_LINES),
             );
             showAutoInstallBanner(
               'error',
@@ -3751,8 +3814,8 @@ export default function App() {
               snapshotFailed ? 'error' : 'done',
               snapshotFailed
                 ? `Telepítve (${installedList}), de a csomaglista mentése sikertelen.`
-                : `Automatikusan telepítve: ${installedList}`,
-              snapshotFailed ? 6000 : 4500,
+                : `Telepítve: ${installedList}`,
+              snapshotFailed ? 6000 : 4000,
             );
           } else {
             if (autoInstallRef.current === state) {
@@ -3766,11 +3829,7 @@ export default function App() {
             activeAppIdRef.current === originAppId &&
             workspaceIdRef.current === wsId
           ) {
-            showAutoInstallBanner(
-              'error',
-              'A háttérben futó Python csomagtelepítés megszakadt.',
-              5000,
-            );
+            showAutoInstallBanner('idle', '');
           }
         } finally {
           if (autoInstallRef.current === state) {
@@ -3780,7 +3839,7 @@ export default function App() {
               state.queued = false;
               const currentWs = workspaceIdRef.current;
               if (mountedRef.current && currentWs && activeAppIdRef.current === originAppId) {
-                void runBackgroundPythonAutoInstall(currentWs, false);
+                void runBackgroundAutoInstall(currentWs, false);
               }
             }
           }
@@ -3794,34 +3853,34 @@ export default function App() {
 
   useEffect(() => {
     if (!workspaceId || sandboxStatus !== 'ready') return;
-    if (!pythonImportsInfo.signature) return;
+    if (!dependencyImportsInfo.signature) return;
     const state = autoInstallRef.current;
     if (
       state.workspaceId === workspaceId &&
-      state.signature === pythonImportsInfo.signature
+      state.signature === dependencyImportsInfo.signature
     ) {
       return;
     }
     if (
       state.workspaceId === workspaceId &&
-      state.attemptedSignature === pythonImportsInfo.signature &&
-      lastAutoInstallContentHashRef.current === pythonImportsInfo.contentHash
+      state.attemptedSignature === dependencyImportsInfo.signature &&
+      lastAutoInstallContentHashRef.current === dependencyImportsInfo.contentHash
     ) {
       return;
     }
 
     const timer = window.setTimeout(() => {
       if (mountedRef.current && workspaceIdRef.current === workspaceId) {
-        void runBackgroundPythonAutoInstall(workspaceId, false);
+        void runBackgroundAutoInstall(workspaceId, false);
       }
     }, 900);
     return () => window.clearTimeout(timer);
   }, [
     workspaceId,
     sandboxStatus,
-    pythonImportsInfo.contentHash,
-    pythonImportsInfo.signature,
-    runBackgroundPythonAutoInstall,
+    dependencyImportsInfo.contentHash,
+    dependencyImportsInfo.signature,
+    runBackgroundAutoInstall,
   ]);
 
   useEffect(() => {
@@ -4499,7 +4558,7 @@ export default function App() {
             [
               ...prev,
               `$ ${localRunCommand}`,
-              'Helyi (sandbox nélküli) módban a parancs nem futtatható közvetlenül. Csatlakoztass egy sandboxot a teljes futtatáshoz.',
+              'Helyi módban ez a parancs nem futtatható közvetlenül.',
             ].slice(-MAX_SHELL_LINES),
           );
         }
@@ -4510,7 +4569,6 @@ export default function App() {
       if (sandboxStatusRef.current !== 'ready') {
         const ok = (await connectWorkspaceRef.current?.(activeWsId, false, true)) ?? false;
         if (!ok) {
-          setWorkspaceError('A sandbox nem érhető el. Újrapróbálkozás 5 másodperc múlva...');
           if (runRetryTimerRef.current !== null) {
             window.clearTimeout(runRetryTimerRef.current);
           }
@@ -4519,7 +4577,7 @@ export default function App() {
             if (mountedRef.current && activeAppIdRef.current === originAppId) {
               void connectWorkspaceRef.current?.(workspaceIdRef.current ?? undefined, false, true);
             }
-          }, 5000);
+          }, 4000);
           return;
         }
         activeWsId = workspaceIdRef.current;
@@ -4548,9 +4606,11 @@ export default function App() {
         currentFiles = ensured.files;
       }
 
-      const hasPythonFiles = Object.keys(currentFiles).some((name) => name.endsWith('.py'));
-      if (hasPythonFiles) {
-        await runBackgroundPythonAutoInstall(activeWsId, true);
+      const hasInstallableFiles = Object.keys(currentFiles).some((name) =>
+        isDependencyRelevantFile(name),
+      );
+      if (hasInstallableFiles) {
+        await runBackgroundAutoInstall(activeWsId, true);
         if (activeAppIdRef.current !== originAppId || workspaceIdRef.current !== activeWsId) return;
       }
 
@@ -4647,7 +4707,7 @@ export default function App() {
     openRunSocket,
     openShellTab,
     refreshPreviewInfo,
-    runBackgroundPythonAutoInstall,
+    runBackgroundAutoInstall,
     scanWorkspacePorts,
     stopRunSessionLocally,
     syncRemoteWorkspaceFiles,
@@ -4785,6 +4845,40 @@ export default function App() {
           [fileName]: { ...existing, content, modifiedAt: Date.now() },
         };
       });
+
+      if (fileName === '.env') {
+        const parsedEnv = parseDotenvEntries(content);
+        setSecrets((prevSecrets) => {
+          const byKey = new Map(prevSecrets.map((s) => [s.key, s]));
+          const now = Date.now();
+          let dirty = false;
+          const added: SecretEntry[] = [];
+          for (const { key, value } of parsedEnv) {
+            const existing = byKey.get(key);
+            if (!existing) {
+              const entry: SecretEntry = {
+                id: generateUniqueId('var'),
+                key,
+                value,
+                isConfig:
+                  key === 'PGHOST' ||
+                  key === 'PGPORT' ||
+                  key === 'PGUSER' ||
+                  key === 'PGDATABASE',
+                updatedAt: now,
+              };
+              added.push(entry);
+              byKey.set(key, entry);
+              dirty = true;
+            } else if (existing.value !== value) {
+              byKey.set(key, { ...existing, value, updatedAt: now });
+              dirty = true;
+            }
+          }
+          if (!dirty) return prevSecrets;
+          return [...added.reverse(), ...prevSecrets.map((s) => byKey.get(s.key) ?? s)];
+        });
+      }
 
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
@@ -5039,12 +5133,13 @@ export default function App() {
             ...prevSecrets,
           ];
       setSecrets(next);
+      applySecretsToLocalEnvFile(next, new Set());
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
         void enqueueEnvSync(activeWsId, next, new Set(), true);
       }
     },
-    [enqueueEnvSync],
+    [applySecretsToLocalEnvFile, enqueueEnvSync],
   );
 
   const handleSaveSecretsBulk = useCallback(
@@ -5076,12 +5171,13 @@ export default function App() {
       const updatedExisting = prevSecrets.map((s) => byKey.get(s.key) ?? s);
       const next = [...added.reverse(), ...updatedExisting];
       setSecrets(next);
+      applySecretsToLocalEnvFile(next, new Set());
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
         void enqueueEnvSync(activeWsId, next, new Set(), true);
       }
     },
-    [enqueueEnvSync],
+    [applySecretsToLocalEnvFile, enqueueEnvSync],
   );
 
   const handleDeleteSecret = useCallback(
@@ -5091,12 +5187,13 @@ export default function App() {
       if (!victim) return;
       const next = prevSecrets.filter((s) => s.id !== id);
       setSecrets(next);
+      applySecretsToLocalEnvFile(next, new Set([victim.key]));
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
         void enqueueEnvSync(activeWsId, next, new Set([victim.key]), true);
       }
     },
-    [enqueueEnvSync],
+    [applySecretsToLocalEnvFile, enqueueEnvSync],
   );
 
   const handleSyncEnvSecrets = useCallback(
@@ -5131,12 +5228,13 @@ export default function App() {
       const updatedExisting = prevSecrets.map((s) => byKey.get(s.key) ?? s);
       const next = [...added.reverse(), ...updatedExisting];
       setSecrets(next);
+      applySecretsToLocalEnvFile(next, new Set());
       const activeWsId = workspaceIdRef.current;
       if (activeWsId) {
         void enqueueEnvSync(activeWsId, next, new Set(), true);
       }
     },
-    [enqueueEnvSync],
+    [applySecretsToLocalEnvFile, enqueueEnvSync],
   );
 
   const handleCreateWorkflow = useCallback(
@@ -5173,7 +5271,7 @@ export default function App() {
                   ...w,
                   lastRunAt: Date.now(),
                   lastStatus: 'running',
-                  lastOutput: 'Futtatás a sandboxban...',
+                  lastOutput: 'Futtatás...',
                 }
               : w,
           ),
@@ -5838,7 +5936,7 @@ export default function App() {
       if (!activeWsId) {
         updateActionState(
           'error',
-          'A sandbox nincs csatlakoztatva. Add meg az E2B_API_KEY kulcsot, és indítsd el a sandboxot a Fejlesztő -> Erőforrások fülön.',
+          'A munkaterület még nem áll készen.',
         );
         return;
       }
@@ -6062,7 +6160,7 @@ export default function App() {
         if (openIntoIde) {
           if (e2bConfiguredRef.current) {
             setSandboxStatus('connecting');
-            void connectWorkspaceRef.current?.(snap.cloudWorkspaceId ?? undefined, false, false);
+            void connectWorkspaceRef.current?.(snap.cloudWorkspaceId ?? undefined, false, true);
           } else {
             setSandboxStatus(e2bConfiguredRef.current === false ? 'unconfigured' : 'checking');
           }
@@ -6075,7 +6173,7 @@ export default function App() {
         sandboxStatusRef.current !== 'ready' &&
         sandboxStatusRef.current !== 'connecting'
       ) {
-        void connectWorkspaceRef.current?.(workspaceIdRef.current ?? undefined, false, false);
+        void connectWorkspaceRef.current?.(workspaceIdRef.current ?? undefined, false, true);
       }
 
       if (openIntoIde) {
@@ -6116,6 +6214,7 @@ export default function App() {
       void enqueueEditorStateSave(wsId, currentId, label, buildPersistedEditorState());
     }
     setShowFileDrawer(false);
+    setShowMenuDrawer(false);
     setShowCommandPalette(false);
     setShowAppSwitcher(false);
     setShowChatsDrawer(false);
@@ -6302,8 +6401,8 @@ export default function App() {
             if (!normalizeRemoteErrorIsNotFound(err) && mountedRef.current) {
               setWorkspaceError(
                 err instanceof Error
-                  ? `Az app törölve lett helyben, de a távoli sandbox leállítása hibát jelzett: ${err.message}`
-                  : 'Az app törölve lett helyben, de a távoli sandbox leállítása nem volt megerősíthető.',
+                  ? `Az app törölve lett helyben, de a távoli leállítás hibát jelzett: ${err.message}`
+                  : 'Az app törölve lett helyben.',
               );
             }
           });
@@ -6356,34 +6455,8 @@ export default function App() {
   const orderedTabs = useMemo(() => {
     const agentTabs = tabs.filter((t) => t.pane === 'agent');
     const otherTabs = tabs.filter((t) => t.pane !== 'agent');
-    return settings.agentPosition === 'rightSidebar'
-      ? [...otherTabs, ...agentTabs]
-      : [...agentTabs, ...otherTabs];
-  }, [settings.agentPosition, tabs]);
-
-  const nonAgentTabs = useMemo(
-    () => orderedTabs.filter((t) => t.pane !== 'agent'),
-    [orderedTabs],
-  );
-
-  const agentTab = useMemo<OpenTab>(
-    () =>
-      orderedTabs.find((t) => t.pane === 'agent') ?? {
-        id: 'tab-agent',
-        pane: 'agent',
-        title: 'Ügynök',
-        timestamp: 0,
-      },
-    [orderedTabs],
-  );
-
-  const desktopActiveMainTab = useMemo(
-    () =>
-      activeTab && activeTab.pane !== 'agent'
-        ? activeTab
-        : nonAgentTabs[0] ?? null,
-    [activeTab, nonAgentTabs],
-  );
+    return [...agentTabs, ...otherTabs];
+  }, [tabs]);
 
   const renderPane = (
     tab: OpenTab,
@@ -6660,14 +6733,14 @@ export default function App() {
             onFetchLogs={async (deployId) => {
               const targetWs = workspaceIdRef.current;
               if (!targetWs) {
-                throw new Error('A naplók lekéréséhez csatlakozz egy sandbox munkaterülethez.');
+                throw new Error('A naplók lekéréséhez csatlakozz a munkaterülethez.');
               }
               return fetchDeploymentLogsRemote(targetWs, deployId);
             }}
             onPublish={async (payload) => {
               const targetWs = workspaceIdRef.current;
               if (!targetWs) {
-                throw new Error('Publikálás előtt csatlakozz egy felhős munkaterület-sandboxhoz.');
+                throw new Error('Publikálás előtt csatlakozz a munkaterülethez.');
               }
               await flushPendingRemoteWrites(false, targetWs);
               const secretsObj: Record<string, string> = {};
@@ -7063,18 +7136,16 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowCommandPalette(true)}
-            aria-label="Parancspaletta megnyitása"
-            className="flex h-9 items-center gap-2 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
-          >
-            <SvgIcon d={ICONS.search} size={14} />
-            <span className="hidden sm:inline">Keresés fájlokban és eszközökben</span>
-            <kbd className="hidden md:inline rounded border border-[var(--ide-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ide-text-muted)]">
-              {shortcutHint}
-            </kbd>
-          </button>
+          {activeTab && activeTab.pane !== 'agent' && (
+            <button
+              type="button"
+              onClick={() => openPane('agent')}
+              className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            >
+              <AgentIcon size={15} />
+              <span>Ügynök</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -7095,28 +7166,12 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => openPane('developer')}
-            aria-label="Sandbox beállítások megnyitása"
-            className="hidden sm:flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            onClick={() => setShowMenuDrawer(true)}
+            aria-label="Menü megnyitása"
+            className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
-            <SvgIcon d={ICONS.cube} size={15} />
-            <span>
-              {sandboxStatus === 'connecting'
-                ? 'Csatlakozás...'
-                : sandboxStatus === 'unconfigured'
-                  ? 'Nincs sandbox'
-                  : 'Sandbox'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setQuickActionDrawer('newTab')}
-            aria-label="Munkaterület eszközeinek megnyitása"
-            className="hidden lg:flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
-          >
-            <SvgIcon d={ICONS.plus} size={15} />
-            <span>Eszközök</span>
+            <SvgIcon d={ICONS.menu} size={16} />
+            <span className="hidden sm:inline">Menü</span>
           </button>
 
           <button
@@ -7183,250 +7238,64 @@ export default function App() {
           className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ide-red-border)] bg-[var(--ide-red-soft)] px-3 py-1.5 text-xs text-[var(--ide-red)] shrink-0"
         >
           <span>{workspaceError}</span>
-          <div className="flex items-center gap-2">
-            {e2bConfigured && (
-              <button
-                type="button"
-                onClick={() => void connectWorkspace(undefined, true)}
-                className="rounded bg-[var(--ide-red-soft-strong)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
-              >
-                Új sandbox
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setWorkspaceError('')}
-              className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
-            >
-              Bezárás
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setWorkspaceError('')}
+            className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--ide-red-soft-strong)] cursor-pointer"
+          >
+            Bezárás
+          </button>
         </div>
       )}
 
       <main
         id="main-workspace"
-        className={`flex flex-1 min-h-0 w-full overflow-hidden bg-[var(--ide-bg-primary)] ${
-          isDesktop ? 'flex-row' : 'flex-col'
-        }`}
+        onTouchStart={(e) => {
+          if (e.touches.length !== 1) {
+            swipeTouchStartRef.current = null;
+            return;
+          }
+          const target = e.target as HTMLElement | null;
+          const ignored = Boolean(
+            target?.closest('input, textarea, select, .xterm, [data-no-swipe="true"]'),
+          );
+          swipeTouchStartRef.current = {
+            x: e.touches[0]!.clientX,
+            y: e.touches[0]!.clientY,
+            ignored,
+          };
+        }}
+        onTouchEnd={(e) => {
+          const start = swipeTouchStartRef.current;
+          swipeTouchStartRef.current = null;
+          if (!start || start.ignored || e.changedTouches.length === 0) return;
+          const touch = e.changedTouches[0]!;
+          const dx = touch.clientX - start.x;
+          const dy = Math.abs(touch.clientY - start.y);
+          if (dy > 85) return;
+          if (dx <= -65 && Math.abs(dx) > dy * 1.25) {
+            setShowMenuDrawer(true);
+          } else if (dx >= 75 && Math.abs(dx) > dy * 1.25 && activeTab?.pane !== 'agent') {
+            openPane('agent');
+          }
+        }}
+        className="flex flex-1 min-h-0 w-full flex-col overflow-hidden bg-[var(--ide-bg-primary)]"
       >
-        {isDesktop ? (
-          <>
-            <aside
-              aria-label="Ügynök oldalsáv"
-              className={`h-full w-[380px] xl:w-[420px] shrink-0 overflow-hidden bg-[var(--ide-bg-primary)] border-[var(--ide-border)] ${
-                settings.agentPosition === 'rightSidebar'
-                  ? 'order-last border-l'
-                  : 'order-first border-r'
-              }`}
-            >
-              <div key={agentTab.id} className="h-full w-full">
-                {renderPane(agentTab)}
+        <div className="flex-1 min-h-0 w-full overflow-hidden">
+          {orderedTabs.map((tab) => {
+            const isTabActive = tab.id === activeTab?.id;
+            return (
+              <div
+                key={tab.id}
+                aria-hidden={!isTabActive}
+                className={isTabActive ? 'h-full w-full pane-enter' : 'hidden'}
+              >
+                {renderPane(tab, () => openPane('agent'))}
               </div>
-            </aside>
-
-            <div className="flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden">
-              <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--ide-border)] bg-[var(--ide-bg-tertiary)] px-2 py-1.5 shrink-0">
-                {nonAgentTabs.map((tab) => {
-                  const isActive = tab.id === desktopActiveMainTab?.id;
-                  const displayTitle = tab.title || tab.fileName || PANE_TITLES[tab.pane];
-                  return (
-                    <div
-                      key={tab.id}
-                      ref={(el) => {
-                        if (el) {
-                          tabButtonRefs.current[tab.id] = el;
-                        } else {
-                          delete tabButtonRefs.current[tab.id];
-                        }
-                      }}
-                      className={`group flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium shrink-0 ${
-                        isActive
-                          ? 'border-[var(--ide-border)] bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)]'
-                          : 'border-transparent text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveTabId(tab.id);
-                          if (tab.fileName && hasOwnFile(files, tab.fileName)) {
-                            setActiveFileName(tab.fileName);
-                          }
-                        }}
-                        className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                      >
-                        {tab.fileName ? (
-                          <FileTypeGlyph fileName={tab.fileName} size={14} />
-                        ) : null}
-                        <span>{displayTitle}</span>
-                      </button>
-                      {tabs.length > 1 && (
-                        <button
-                          type="button"
-                          aria-label={`${displayTitle} bezárása`}
-                          onClick={() => closeTab(tab.id)}
-                          className="flex h-5 w-5 items-center justify-center rounded text-[var(--ide-text-muted)] hover:text-[var(--ide-red)] cursor-pointer"
-                        >
-                          <SvgIcon d={ICONS.close} size={11} />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-
-                <button
-                  type="button"
-                  onClick={() => setQuickActionDrawer('newTab')}
-                  aria-label="Új eszközlap megnyitása"
-                  className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ide-text-muted)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
-                >
-                  <SvgIcon d={ICONS.plus} size={14} />
-                </button>
-              </div>
-
-              <div className="flex-1 min-h-0 w-full overflow-hidden">
-                {nonAgentTabs.length > 0 ? (
-                  nonAgentTabs.map((tab) => {
-                    const isTabActive = tab.id === desktopActiveMainTab?.id;
-                    return (
-                      <div
-                        key={tab.id}
-                        aria-hidden={!isTabActive}
-                        className={isTabActive ? 'h-full w-full pane-enter' : 'hidden'}
-                      >
-                        {renderPane(tab)}
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs text-[var(--ide-text-muted)]">
-                    <p>Nincs nyitott munkaterület-lap. Nyiss meg egy fájlt vagy eszközt.</p>
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowFileDrawer(true)}
-                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
-                      >
-                        Fájlok megnyitása
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openPane('preview')}
-                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
-                      >
-                        Előnézet
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openPane('shell')}
-                        className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
-                      >
-                        Terminál
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </>
-        ) : (
-          <div className="flex-1 min-h-0 w-full overflow-hidden">
-            {orderedTabs.map((tab) => {
-              const isTabActive = tab.id === activeTab?.id;
-              return (
-                <div
-                  key={tab.id}
-                  aria-hidden={!isTabActive}
-                  className={isTabActive ? 'h-full w-full pane-enter' : 'hidden'}
-                >
-                  {renderPane(tab, () => openPane('agent'))}
-                </div>
-              );
-            })}
-          </div>
-        )}
+            );
+          })}
+        </div>
       </main>
-
-      {!isDesktop && (
-        <nav
-          aria-label="Mobil munkaterület-navigáció"
-          className="flex h-15 items-center justify-around border-t border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 shrink-0"
-        >
-          <button
-            type="button"
-            onClick={() => openPane('agent')}
-            className={`flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-              activeTab?.pane === 'agent'
-                ? 'text-[var(--ide-accent)]'
-                : 'text-[var(--ide-text-muted)]'
-            }`}
-          >
-            <AgentIcon size={18} />
-            <span>Ügynök</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (activeFileName && hasOwnFile(files, activeFileName)) {
-                openFile(activeFileName);
-              } else {
-                const first = Object.keys(files)[0];
-                if (first) {
-                  openFile(first);
-                } else {
-                  setShowFileDrawer(true);
-                }
-              }
-            }}
-            className={`flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-              activeTab?.pane === 'codeEditor'
-                ? 'text-[var(--ide-accent)]'
-                : 'text-[var(--ide-text-muted)]'
-            }`}
-          >
-            <SvgIcon d={ICONS.codeAngleBrackets} size={18} />
-            <span>Kód</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openPane('preview')}
-            className={`flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-              activeTab?.pane === 'preview'
-                ? 'text-[var(--ide-accent)]'
-                : 'text-[var(--ide-text-muted)]'
-            }`}
-          >
-            <SvgIcon d={ICONS.monitor} size={18} />
-            <span>Előnézet</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openPane('shell')}
-            className={`flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-              activeTab?.pane === 'shell'
-                ? 'text-[var(--ide-accent)]'
-                : 'text-[var(--ide-text-muted)]'
-            }`}
-          >
-            <SvgIcon d={ICONS.shell} size={18} />
-            <span>Terminál</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowAppSwitcher(true)}
-            aria-label="Munkaterület lapok és eszközök megnyitása"
-            className="flex h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium text-[var(--ide-text-muted)] cursor-pointer"
-          >
-            <SvgIcon d={ICONS.appSwitcher} size={18} />
-            <span>Lapok ({tabs.length})</span>
-          </button>
-        </nav>
-      )}
 
       {showFileDrawer && (
         <div
@@ -7657,6 +7526,34 @@ export default function App() {
           openPane('preview');
         }}
         onClose={() => setPipActive(false)}
+      />
+
+      <FullscreenMenuDrawer
+        open={showMenuDrawer}
+        activePane={activeTab?.pane ?? 'agent'}
+        filesCount={Object.keys(files).length}
+        secretsCount={secrets.length}
+        appName={activeApp?.name ?? 'Munkaterület IDE'}
+        onSelectPane={(pane) => {
+          if (pane === 'codeEditor') {
+            if (activeFileName && hasOwnFile(files, activeFileName)) {
+              openFile(activeFileName);
+            } else {
+              const first = Object.keys(files)[0];
+              if (first) {
+                openFile(first);
+              } else {
+                setShowFileDrawer(true);
+              }
+            }
+            return;
+          }
+          openPane(pane);
+        }}
+        onOpenFiles={() => setShowFileDrawer(true)}
+        onOpenSearch={() => setShowCommandPalette(true)}
+        onOpenHome={handleGoHome}
+        onClose={() => setShowMenuDrawer(false)}
       />
 
       <DeviceBridgeOverlay task={deviceOverlayQueue[0] ?? null} />

@@ -150,7 +150,7 @@ export function DatabasePane({
   if (!workspaceId) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-[var(--ide-bg-primary)] p-6 text-center text-xs text-[var(--ide-text-muted)]">
-        Csatlakozz egy felhős munkaterület-sandboxhoz az adatbázisok létrehozásához és kezeléséhez.
+        Csatlakozz a munkaterülethez az adatbázisok létrehozásához és kezeléséhez.
       </div>
     );
   }

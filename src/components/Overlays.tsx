@@ -728,3 +728,197 @@ export function FloatingPipPreview({
     </div>
   );
 }
+
+interface FullscreenMenuDrawerProps {
+  open: boolean;
+  activePane: PaneType;
+  filesCount: number;
+  secretsCount: number;
+  appName: string;
+  onSelectPane: (pane: PaneType) => void;
+  onOpenFiles: () => void;
+  onOpenSearch: () => void;
+  onOpenHome: () => void;
+  onClose: () => void;
+}
+
+const MENU_DRAWER_ITEMS: Array<{ pane: PaneType; icon: string }> = [
+  { pane: 'agent', icon: ICONS.aiSparkle },
+  { pane: 'preview', icon: ICONS.monitor },
+  { pane: 'codeEditor', icon: ICONS.codeAngleBrackets },
+  { pane: 'shell', icon: ICONS.shell },
+  { pane: 'secrets', icon: ICONS.lock },
+  { pane: 'database', icon: ICONS.database },
+  { pane: 'workflows', icon: ICONS.bolt },
+  { pane: 'publishing', icon: ICONS.publish },
+  { pane: 'git', icon: ICONS.git },
+  { pane: 'developer', icon: ICONS.cube },
+  { pane: 'userSettings', icon: ICONS.gear },
+  { pane: 'readme', icon: ICONS.readme },
+];
+
+export function FullscreenMenuDrawer({
+  open,
+  activePane,
+  filesCount,
+  secretsCount,
+  appName,
+  onSelectPane,
+  onOpenFiles,
+  onOpenSearch,
+  onOpenHome,
+  onClose,
+}: FullscreenMenuDrawerProps) {
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Munkaterület menü"
+      onTouchStart={(e) => {
+        if (e.touches.length === 1) {
+          swipeStartRef.current = { x: e.touches[0]!.clientX, y: e.touches[0]!.clientY };
+        }
+      }}
+      onTouchEnd={(e) => {
+        const start = swipeStartRef.current;
+        swipeStartRef.current = null;
+        if (!start || e.changedTouches.length === 0) return;
+        const dx = e.changedTouches[0]!.clientX - start.x;
+        const dy = Math.abs(e.changedTouches[0]!.clientY - start.y);
+        if (dx > 60 && dy < 90) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex h-dvh w-screen flex-col bg-[var(--ide-bg-primary)] text-[var(--ide-text-primary)] menu-animate"
+    >
+      <div className="flex h-14 items-center justify-between gap-3 border-b border-[var(--ide-border)] px-4 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <AgentIcon size={20} />
+          <span className="truncate text-sm font-semibold">{appName}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Menü bezárása"
+          className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer shrink-0"
+        >
+          <SvgIcon d={ICONS.close} size={18} />
+        </button>
+      </div>
+
+      <div className="ios-scroll flex-1 overflow-y-auto px-3 py-3">
+        <div className="mx-auto w-full max-w-xl divide-y divide-[var(--ide-border-subtle)] overflow-hidden rounded-2xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenFiles();
+            }}
+            className="flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <SvgIcon d={ICONS.folder} size={18} className="text-[var(--ide-accent)] shrink-0" />
+              <span className="text-sm font-medium">Fájlok</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 text-xs text-[var(--ide-text-muted)]">
+              <span className="tabular-nums">{filesCount}</span>
+              <SvgIcon d={ICONS.chevronRight} size={15} />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenSearch();
+            }}
+            className="flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <SvgIcon d={ICONS.search} size={18} className="text-[var(--ide-text-secondary)] shrink-0" />
+              <span className="text-sm font-medium">Keresés</span>
+            </div>
+            <SvgIcon d={ICONS.chevronRight} size={15} className="text-[var(--ide-text-muted)] shrink-0" />
+          </button>
+
+          {MENU_DRAWER_ITEMS.map(({ pane, icon }) => {
+            const isSelected = activePane === pane;
+            const title = PANE_TITLES[pane];
+            const desc = PANE_DESCRIPTIONS[pane];
+            return (
+              <button
+                key={pane}
+                type="button"
+                onClick={() => {
+                  onSelectPane(pane);
+                  onClose();
+                }}
+                className={`flex min-h-[56px] w-full items-center justify-between gap-3 px-4 py-3 text-left cursor-pointer ${
+                  isSelected
+                    ? 'bg-[var(--ide-surface-active)] text-[var(--ide-text-primary)]'
+                    : 'hover:bg-[var(--ide-surface-hover)]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  {pane === 'agent' ? (
+                    <AgentIcon size={18} />
+                  ) : (
+                    <SvgIcon
+                      d={icon}
+                      size={18}
+                      className={isSelected ? 'text-[var(--ide-accent)] shrink-0' : 'text-[var(--ide-text-secondary)] shrink-0'}
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium truncate">{title}</div>
+                    {desc && (
+                      <div className="text-xs text-[var(--ide-text-muted)] truncate">{desc}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 text-xs text-[var(--ide-text-muted)]">
+                  {pane === 'secrets' && secretsCount > 0 && (
+                    <span className="tabular-nums">{secretsCount}</span>
+                  )}
+                  <SvgIcon d={ICONS.chevronRight} size={15} />
+                </div>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenHome();
+            }}
+            className="flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[var(--ide-surface-hover)] cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <SvgIcon d={ICONS.home} size={18} className="text-[var(--ide-text-secondary)] shrink-0" />
+              <span className="text-sm font-medium">Összes app</span>
+            </div>
+            <SvgIcon d={ICONS.chevronRight} size={15} className="text-[var(--ide-text-muted)] shrink-0" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+

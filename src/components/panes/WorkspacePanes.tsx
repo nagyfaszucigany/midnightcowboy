@@ -444,7 +444,7 @@ export function PreviewPane({
           ) : (
             <WebPreviewBody
               key={`${previewRevision}-${previewPort}-${proxyUrl ?? liveUrl ?? ''}`}
-              title="Élő sandbox alkalmazás előnézet"
+              title="Élő alkalmazás előnézet"
               src={proxyUrl || liveUrl || undefined}
               allow="clipboard-read; clipboard-write"
               className="border-0 bg-white"
@@ -469,8 +469,8 @@ export function PreviewPane({
           </h3>
           <p className="mt-1 max-w-xs text-xs leading-relaxed text-[var(--ide-text-muted)]">
             {workspaceId && previewSourceMode === 'live'
-              ? `Nyomd meg a Futtatás gombot az élő előnézet csatolásához a(z) ${previewPort} sandbox porthoz (WebSocket HMR továbbítással).`
-              : 'Nyomd meg a Futtatás gombot az index.html, styles.css és script.js élő előnézeti keretbe való csomagolásához.'}
+              ? `Nyomd meg a Futtatás gombot az élő előnézet csatolásához a(z) ${previewPort} porthoz.`
+              : 'Nyomd meg a Futtatás gombot az előnézet elindításához.'}
           </p>
           <div className="mt-4 flex items-center gap-2">
             <button
@@ -1168,7 +1168,7 @@ export function ShellPane({
           <div className="flex items-center gap-2 min-w-0">
             <SvgIcon d={ICONS.shell} size={14} className="text-[var(--ide-terminal-green)] shrink-0" />
             <span className="truncate font-mono text-xs font-semibold">
-              sandbox:{workspaceId.slice(0, 8)}
+              workspace:{workspaceId.slice(0, 8)}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1177,7 +1177,7 @@ export function ShellPane({
                 type="button"
                 onClick={onSyncWorkspaceFiles}
                 disabled={isSyncingFiles}
-                aria-label="Fájlok szinkronizálása a sandboxból"
+                aria-label="Fájlok szinkronizálása"
                 className="h-7 rounded-md border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2 text-[11px] font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
                 {isSyncingFiles ? 'Szinkron...' : 'Fájlok frissítése'}
@@ -1265,7 +1265,7 @@ export function ShellPane({
                 onClick={onConnectWorkspace}
                 className="h-7 rounded-md bg-[var(--ide-accent)] px-2.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer whitespace-nowrap"
               >
-                Sandbox csatlakoztatása
+                Munkaterület csatlakoztatása
               </button>
             )}
             <button
@@ -1439,7 +1439,7 @@ export function PublishingPane({
         <div>
           <h2 className="text-base font-semibold">Alkalmazás publikálása</h2>
           <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
-            Buildelj a felhős sandboxban, töltsd be a Titkokat a .env fájlba, és indíts élő végpontot.
+            Alkalmazás buildelése és élő végpont indítása.
           </p>
         </div>
         {workspaceId && (
@@ -1635,7 +1635,7 @@ export function PublishingPane({
                         rel="noopener noreferrer"
                         className="rounded border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--ide-text-secondary)] hover:border-[var(--ide-accent)]"
                       >
-                        Közvetlen E2B URL
+                        Közvetlen URL
                       </a>
                     )}
                   </div>
@@ -1900,7 +1900,7 @@ export function WorkflowsPane({
   const handleRunShortcut = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!workspaceId) {
-      setShortcutError('Előbb csatlakozz egy aktív felhő sandboxhoz.');
+      setShortcutError('Nincs aktív munkaterület.');
       return;
     }
     setShortcutError('');
@@ -2277,7 +2277,7 @@ export function WorkflowsPane({
         </div>
 
         <div className="rounded-lg border border-[var(--ide-amber-border)] bg-[var(--ide-amber-soft)] p-2.5 text-[11px] leading-relaxed text-[var(--ide-text-secondary)]">
-          Valós webes korlát: ebben a böngésző + Linux sandbox architektúrában a natív iOS rendszer-binárisokhoz kötött API-k (iOS Keychain, EventKit Emlékeztetők, Objective-C / UIKit / Foundation híd és offline Swift AppIntents) nem érhetők el. A vágólap, helymeghatározás, mozgásérzékelők, fotók/média előnézet, hang, értesítések, megosztás, Fájlok import/export és az IndexedDB külső mappa-könyvjelzők valódi böngésző Web API-kon futnak.
+          Valós webes korlát: ebben a böngésző + Linux futtatókörnyezetben a natív iOS rendszer-binárisokhoz kötött API-k (iOS Keychain, EventKit Emlékeztetők, Objective-C / UIKit / Foundation híd és offline Swift AppIntents) nem érhetők el. A vágólap, helymeghatározás, mozgásérzékelők, fotók/média előnézet, hang, értesítések, megosztás, Fájlok import/export és az IndexedDB külső mappa-könyvjelzők valódi böngésző Web API-kon futnak.
         </div>
       </section>
 
@@ -3084,7 +3084,7 @@ export function DeveloperPane({
       <div>
         <h2 className="text-base font-semibold">Fejlesztői eszközök és környezet</h2>
         <p className="mt-1 text-xs text-[var(--ide-text-muted)]">
-          Tartós E2B microVM kezelése (alapértelmezett Python), nyelvek és csomagok telepítése, nyitott portok figyelése és SSH-kulcsok kezelése.
+          Futtatókörnyezet kezelése, nyelvek és csomagok telepítése, nyitott portok és SSH-kulcsok.
         </p>
       </div>
 
@@ -3137,13 +3137,13 @@ export function DeveloperPane({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-2">
-                    <p className="text-xs font-semibold">Tartós felhős sandbox (E2B)</p>
+                    <p className="text-xs font-semibold">Felhős futtatókörnyezet</p>
                     <span className="rounded bg-[var(--ide-green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ide-green)]">
                       Alapértelmezett Python
                     </span>
                   </div>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    Üresjáratban automatikusan szünetel, és újraindítás után is visszaállítja a `/home/user/workspace` munkamenetet.
+                    Automatikusan menti és visszaállítja a `/home/user/workspace` munkamenetet.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -3162,7 +3162,7 @@ export function DeveloperPane({
 
               {e2bConfigured === false && (
                 <p className="rounded-lg border border-[var(--ide-amber-border)] bg-[var(--ide-amber-soft)] p-2.5 text-xs text-[var(--ide-amber)]">
-                  Állítsd be az <code>E2B_API_KEY</code> környezeti változót a tartós microVM sandboxok, PTY terminál és élő port-előnézet használatához.
+                  Add meg az <code>E2B_API_KEY</code> kulcsot a távoli futtatáshoz és terminálhoz.
                 </p>
               )}
 
@@ -3181,7 +3181,7 @@ export function DeveloperPane({
                     </p>
                     {sandboxId && (
                       <p className="truncate font-mono text-[10px] text-[var(--ide-text-muted)]">
-                        Sandbox: {sandboxId}
+                        Munkamenet: {sandboxId}
                       </p>
                     )}
                   </div>
@@ -3202,7 +3202,7 @@ export function DeveloperPane({
                     onClick={() => onConnectWorkspace()}
                     className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
                   >
-                    {workspaceId ? 'Folytatás / Újracsatlakozás' : 'Sandbox indítása'}
+                    {workspaceId ? 'Frissítés / Folytatás' : 'Környezet indítása'}
                   </button>
                 )}
                 {onNewWorkspace && (
@@ -3211,7 +3211,7 @@ export function DeveloperPane({
                     onClick={onNewWorkspace}
                     className="h-8 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 text-xs font-medium hover:bg-[var(--ide-surface-hover)] cursor-pointer"
                   >
-                    Új sandbox
+                    Új munkamenet
                   </button>
                 )}
                 {workspaceId && onPauseWorkspace && (
@@ -3402,7 +3402,7 @@ export function DeveloperPane({
                 <div>
                   <p className="text-xs font-semibold">Zig és Futhark fordító-futtató</p>
                   <p className="text-[11px] text-[var(--ide-text-muted)]">
-                    Fordíts és futtass <code>.zig</code>, <code>build.zig</code> vagy <code>.fut</code> fájlokat közvetlenül a sandboxban.
+                    Fordíts és futtass <code>.zig</code>, <code>build.zig</code> vagy <code>.fut</code> fájlokat.
                   </p>
                 </div>
 
@@ -3506,7 +3506,7 @@ export function DeveloperPane({
               {!workspaceId ? (
                 <div className="rounded-lg border border-dashed border-[var(--ide-border)] p-4 text-center space-y-2">
                   <p className="text-xs text-[var(--ide-text-muted)]">
-                    Csatlakoztass vagy indíts egy E2B sandboxot a nyelvek és csomagok észleléséhez és telepítéséhez.
+                    Csatlakozz a nyelvek és csomagok észleléséhez és telepítéséhez.
                   </p>
                   {onConnectWorkspace && e2bConfigured !== false && (
                     <button
@@ -3514,7 +3514,7 @@ export function DeveloperPane({
                       onClick={() => onConnectWorkspace()}
                       className="h-8 rounded-lg bg-[var(--ide-accent)] px-3 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
                     >
-                      Sandbox indítása
+                      Környezet indítása
                     </button>
                   )}
                 </div>
@@ -3589,7 +3589,7 @@ export function DeveloperPane({
                   })}
                   {runtimes.length === 0 && (
                     <p className="col-span-full text-xs text-[var(--ide-text-muted)]">
-                      {runtimesLoading ? 'Telepített futtatókörnyezetek keresése...' : 'Kattints a Frissítésre a sandbox környezetek lekérdezéséhez.'}
+                      {runtimesLoading ? 'Telepített futtatókörnyezetek keresése...' : 'Kattints a Frissítésre a környezet lekérdezéséhez.'}
                     </p>
                   )}
                 </div>
@@ -4111,7 +4111,7 @@ export function DeveloperPane({
         {section === 'networking' && (
           <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold">Aktív sandbox portok</p>
+              <p className="text-xs font-semibold">Aktív portok</p>
               {onScanPorts && workspaceId && (
                 <button
                   type="button"
@@ -4194,7 +4194,7 @@ export function DeveloperPane({
               <div className="rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] p-4 space-y-3">
                 <p className="text-xs font-semibold">Gyors Nixpkgs telepítés</p>
                 <p className="text-[11px] text-[var(--ide-text-muted)]">
-                  Telepíts bármilyen Nix nyelvet vagy csomagot közvetlenül a sandbox profilodba, vagy válts a Függőségek fülre a teljes Nixpkgs katalógus kereséséhez.
+                  Telepíts bármilyen Nix nyelvet vagy csomagot a munkaterületre, vagy válts a Függőségek fülre a teljes Nixpkgs katalógus kereséséhez.
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {NIX_LANGUAGE_PRESETS.slice(0, 10).map((attr) => (

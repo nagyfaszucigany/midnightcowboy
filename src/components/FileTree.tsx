@@ -691,7 +691,7 @@ export function FileTree({
               type="button"
               onClick={onRefreshFiles}
               disabled={isRefreshingFiles}
-              aria-label="Fájlok frissítése a sandboxból"
+              aria-label="Fájlok frissítése"
               className="flex h-8 items-center gap-1 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:bg-[var(--ide-surface-hover)] hover:text-[var(--ide-text-primary)] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
             >
               {isRefreshingFiles ? 'Szinkron...' : 'Frissítés'}

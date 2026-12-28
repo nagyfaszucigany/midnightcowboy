@@ -1014,6 +1014,62 @@ export interface PythonImportScanResult {
   directories: string[];
 }
 
+export interface WorkspaceDependencyScanResult {
+  pythonPackages: string[];
+  nodePackages: string[];
+  packages: string[];
+  directories: string[];
+}
+
+const SAFE_INSTALL_PACKAGE_REGEX = /^[a-zA-Z0-9._/@>=<~^!:\[\],+-]{1,160}$/;
+
+const NODE_BUILTINS = new Set([
+  'assert',
+  'async_hooks',
+  'buffer',
+  'child_process',
+  'cluster',
+  'console',
+  'constants',
+  'crypto',
+  'dgram',
+  'diagnostics_channel',
+  'dns',
+  'domain',
+  'events',
+  'fs',
+  'http',
+  'http2',
+  'https',
+  'inspector',
+  'module',
+  'net',
+  'os',
+  'path',
+  'perf_hooks',
+  'process',
+  'punycode',
+  'querystring',
+  'readline',
+  'repl',
+  'sqlite',
+  'stream',
+  'string_decoder',
+  'sys',
+  'test',
+  'timers',
+  'tls',
+  'trace_events',
+  'tty',
+  'url',
+  'util',
+  'v8',
+  'vm',
+  'wasi',
+  'worker_threads',
+  'zlib',
+]);
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
@@ -1395,6 +1451,207 @@ function collectPythonImportTargets(source: string): { roots: string[]; fullSpec
   };
 }
 
+function normalizePythonReqLine(rawLine: string): string {
+  const withoutComment = rawLine.replace(/\s+#.*$/, '').trim();
+  if (!withoutComment || withoutComment.startsWith('#') || withoutComment.startsWith('-')) {
+    return '';
+  }
+  if (/^(git\+|https?:\/\/|file:|\.)/i.test(withoutComment)) {
+    return '';
+  }
+  const beforeMarker = withoutComment.split(';')[0]?.replace(/\s+/g, '') ?? '';
+  if (!beforeMarker || beforeMarker.startsWith('-') || !SAFE_INSTALL_PACKAGE_REGEX.test(beforeMarker)) {
+    return '';
+  }
+  return beforeMarker;
+}
+
+function parseRequirementsTxt(content: string): string[] {
+  const specs = new Set<string>();
+  const joined = content.replace(/\\\r?\n/g, ' ');
+  for (const line of joined.split(/\r?\n/)) {
+    const cleaned = normalizePythonReqLine(line);
+    if (cleaned) specs.add(cleaned);
+  }
+  return Array.from(specs);
+}
+
+function parsePyprojectDependencies(content: string): string[] {
+  const specs = new Set<string>();
+  const arrayMatch = content.match(/\bdependencies\s*=\s*\[([\s\S]*?)\]/gi);
+  if (arrayMatch) {
+    for (const block of arrayMatch) {
+      const strRe = /["']([^"']+)["']/g;
+      let m: RegExpExecArray | null;
+      while ((m = strRe.exec(block)) !== null) {
+        const cleaned = normalizePythonReqLine(m[1] ?? '');
+        if (cleaned) specs.add(cleaned);
+      }
+    }
+  }
+  const poetrySection = content.match(/\[tool\.poetry\.dependencies\]([\s\S]*?)(?=\n\[|$)/i);
+  if (poetrySection && poetrySection[1]) {
+    for (const rawLine of poetrySection[1].split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (key.toLowerCase() === 'python') continue;
+      if (!key.startsWith('-') && SAFE_INSTALL_PACKAGE_REGEX.test(key)) {
+        specs.add(key);
+      }
+    }
+  }
+  return Array.from(specs);
+}
+
+function normalizeNodePackageSpecifier(rawSpecifier: string): string {
+  const spec = rawSpecifier.trim();
+  if (
+    !spec ||
+    spec.startsWith('.') ||
+    spec.startsWith('/') ||
+    spec.startsWith('#') ||
+    spec.startsWith('@/') ||
+    spec.startsWith('~/') ||
+    /^(node|bun|http|https|data|file|virtual|npm|jsr):/i.test(spec)
+  ) {
+    return '';
+  }
+  let pkgName = '';
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    if (parts.length < 2 || !parts[0] || !parts[1]) return '';
+    pkgName = `${parts[0]}/${parts[1]}`;
+  } else {
+    pkgName = spec.split('/')[0] ?? '';
+  }
+  if (!pkgName || NODE_BUILTINS.has(pkgName)) return '';
+  if (pkgName.startsWith('-') || !SAFE_INSTALL_PACKAGE_REGEX.test(pkgName)) return '';
+  return pkgName;
+}
+
+function stripJsCommentsPreserveStrings(source: string): string {
+  let out = '';
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = source[i]!;
+        out += c;
+        if (c === '\\' && i + 1 < len) {
+          out += source[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < len && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        i += 1;
+      }
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function extractNodeImportsFromSource(source: string): string[] {
+  const cleaned = stripJsCommentsPreserveStrings(source);
+  const found = new Set<string>();
+  const patterns = [
+    /(?:^|[\s;{}()])import\s+(?:[\s\S]*?\s+from\s+)?(['"])([^'"\n]+)\1/g,
+    /(?:^|[\s;{}()])export\s+[\s\S]*?\s+from\s+(['"])([^'"\n]+)\1/g,
+    /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
+    /\brequire\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(cleaned)) !== null) {
+      const normalized = normalizeNodePackageSpecifier(m[2] ?? '');
+      if (normalized) found.add(normalized);
+    }
+  }
+  return Array.from(found).sort();
+}
+
+function parsePackageJsonDeps(content: string): { declared: string[]; specs: string[] } {
+  try {
+    const parsed = JSON.parse(content) as {
+      dependencies?: Record<string, unknown>;
+      devDependencies?: Record<string, unknown>;
+    };
+    const specs: string[] = [];
+    const declared: string[] = [];
+    const seen = new Set<string>();
+    const addSection = (section?: Record<string, unknown>) => {
+      if (!section || typeof section !== 'object') return;
+      for (const [name, rawVer] of Object.entries(section)) {
+        const cleanName = name.trim();
+        if (!cleanName || cleanName.startsWith('-') || !SAFE_INSTALL_PACKAGE_REGEX.test(cleanName)) {
+          continue;
+        }
+        if (seen.has(cleanName)) continue;
+        seen.add(cleanName);
+        declared.push(cleanName);
+        const ver = typeof rawVer === 'string' ? rawVer.trim().replace(/\s+/g, '') : '';
+        if (
+          ver &&
+          !/^(file:|workspace:|link:|git:|http|https)/i.test(ver) &&
+          SAFE_INSTALL_PACKAGE_REGEX.test(`${cleanName}@${ver}`)
+        ) {
+          specs.push(`${cleanName}@${ver}`);
+        } else {
+          specs.push(cleanName);
+        }
+      }
+    };
+    addSection(parsed.dependencies);
+    addSection(parsed.devDependencies);
+    return { declared, specs };
+  } catch {
+    return { declared: [], specs: [] };
+  }
+}
+
+function extractNodePackageBaseName(spec: string): string {
+  const trimmed = spec.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('@')) {
+    const atIdx = trimmed.indexOf('@', 1);
+    return atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
+  }
+  const atIdx = trimmed.indexOf('@');
+  return atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
+}
+
+function extractPythonPackageBaseName(spec: string): string {
+  const m = spec.trim().match(/^([A-Za-z0-9._-]+)/);
+  return m?.[1] ? m[1] : spec.trim();
+}
+
 export function extractPythonImportsFromSource(source: string): string[] {
   return collectPythonImportTargets(source).roots;
 }
@@ -1406,11 +1663,16 @@ export function scanWorkspacePythonImports(
   const directories = new Set<string>();
   const localModuleNames = new Set<string>();
   const pythonPackageDirs = new Set<string>();
+  let hasPythonProjectFiles = false;
 
   for (const fileName of Object.keys(files)) {
     const normalizedPath = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
     const segments = normalizedPath.split('/').filter(Boolean);
-    const isPy = (segments[segments.length - 1] ?? '').toLowerCase().endsWith('.py');
+    const lastSeg = (segments[segments.length - 1] ?? '').toLowerCase();
+    const isPy = lastSeg.endsWith('.py');
+    if (isPy || lastSeg === 'requirements.txt' || lastSeg === 'pyproject.toml') {
+      hasPythonProjectFiles = true;
+    }
     if (segments.length > 1) {
       directories.add(segments.slice(0, -1).join('/'));
       if (isPy) {
@@ -1434,7 +1696,20 @@ export function scanWorkspacePythonImports(
 
   for (const file of Object.values(files)) {
     const fileName = file.name.replace(/\\/g, '/');
-    if (!fileName.toLowerCase().endsWith('.py')) continue;
+    const lowerName = fileName.toLowerCase();
+    if (lowerName === 'requirements.txt' || lowerName.endsWith('/requirements.txt')) {
+      for (const spec of parseRequirementsTxt(file.content)) {
+        packages.add(spec);
+      }
+      continue;
+    }
+    if (lowerName === 'pyproject.toml' || lowerName.endsWith('/pyproject.toml')) {
+      for (const spec of parsePyprojectDependencies(file.content)) {
+        packages.add(spec);
+      }
+      continue;
+    }
+    if (!lowerName.endsWith('.py')) continue;
     const extracted = collectPythonImportTargets(file.content);
     for (const moduleName of extracted.roots) {
       if (localModuleNames.has(moduleName)) continue;
@@ -1449,9 +1724,81 @@ export function scanWorkspacePythonImports(
     }
   }
 
+  if (hasPythonProjectFiles) {
+    packages.add('python-dotenv');
+  }
+
   return {
     modules: Array.from(modules).sort(),
     packages: Array.from(packages).sort(),
+    directories: Array.from(directories).sort(),
+  };
+}
+
+export function scanWorkspaceDependencies(
+  files: Record<string, WorkspaceFile>,
+): WorkspaceDependencyScanResult {
+  const pyScan = scanWorkspacePythonImports(files);
+  const nodeSpecs = new Map<string, string>();
+  const directories = new Set<string>(pyScan.directories);
+  let hasPackageJson = false;
+  let hasNodeRuntimeCode = false;
+
+  const pkgJsonFile = files['package.json'];
+  if (pkgJsonFile) {
+    hasPackageJson = true;
+    const { declared, specs } = parsePackageJsonDeps(pkgJsonFile.content);
+    for (let i = 0; i < declared.length; i += 1) {
+      const name = declared[i]!;
+      const spec = specs[i] ?? name;
+      nodeSpecs.set(name, spec);
+    }
+  }
+
+  for (const file of Object.values(files)) {
+    const normalizedPath = file.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    const lower = normalizedPath.toLowerCase();
+    const isJsTs =
+      lower.endsWith('.js') ||
+      lower.endsWith('.mjs') ||
+      lower.endsWith('.cjs') ||
+      lower.endsWith('.ts') ||
+      lower.endsWith('.tsx') ||
+      lower.endsWith('.jsx');
+    if (!isJsTs) continue;
+    const segments = normalizedPath.split('/').filter(Boolean);
+    if (segments.length > 1) {
+      directories.add(segments.slice(0, -1).join('/'));
+    }
+    if (
+      lower.endsWith('.ts') ||
+      lower.endsWith('.tsx') ||
+      lower.endsWith('.mjs') ||
+      lower.endsWith('.cjs') ||
+      /\bprocess\.env\b|\brequire\s*\(|\bmodule\.exports\b/.test(file.content)
+    ) {
+      hasNodeRuntimeCode = true;
+    }
+    const imports = extractNodeImportsFromSource(file.content);
+    if (imports.length > 0) {
+      hasNodeRuntimeCode = true;
+      for (const pkg of imports) {
+        if (!nodeSpecs.has(pkg)) {
+          nodeSpecs.set(pkg, pkg);
+        }
+      }
+    }
+  }
+
+  if ((hasPackageJson || hasNodeRuntimeCode) && !nodeSpecs.has('dotenv')) {
+    nodeSpecs.set('dotenv', 'dotenv');
+  }
+
+  const nodePackages = Array.from(nodeSpecs.values()).sort();
+  return {
+    pythonPackages: pyScan.packages,
+    nodePackages,
+    packages: [...pyScan.packages, ...nodePackages],
     directories: Array.from(directories).sort(),
   };
 }
@@ -1521,7 +1868,7 @@ export async function autoInstallWorkspaceImports(
   workspaceId: string,
   files: Record<string, WorkspaceFile>,
 ): Promise<AutoInstallResult> {
-  const scan = scanWorkspacePythonImports(files);
+  const scan = scanWorkspaceDependencies(files);
   const result: AutoInstallResult = {
     installedPackages: [],
     skippedPackages: [],
@@ -1536,7 +1883,9 @@ export async function autoInstallWorkspaceImports(
     `mkdir -p -- ${shellQuote(WORKSPACE_ROOT_PATH)}`,
   ).catch(() => undefined);
 
-  if (scan.packages.length === 0) return result;
+  if (scan.pythonPackages.length === 0 && scan.nodePackages.length === 0) {
+    return result;
+  }
 
   const ignoreCmd = [
     `cd ${shellQuote(WORKSPACE_ROOT_PATH)}`,
@@ -1547,6 +1896,7 @@ export async function autoInstallWorkspaceImports(
 
   const inspectCmd = [
     'python3 -c "import importlib.metadata as m, re, sys; print(\'PYVER:\' + str(sys.version_info[0]) + \'.\' + str(sys.version_info[1])); [print(\'DIST:\' + re.sub(r\'[-_.]+\', \'-\', d.metadata[\'Name\']).lower()) for d in m.distributions() if d.metadata.get(\'Name\')]" 2>/dev/null || true',
+    `node -e "const fs=require('fs'),p=require('path'),nm='/home/user/workspace/node_modules';if(fs.existsSync(nm)){for(const e of fs.readdirSync(nm)){if(e.startsWith('@')){try{for(const s of fs.readdirSync(p.join(nm,e)))console.log('NPKG:'+e+'/'+s)}catch{}}else if(!e.startsWith('.'))console.log('NPKG:'+e)}}" 2>/dev/null || true`,
     `cat ${shellQuote(PACKAGE_MARKER_FILE)} 2>/dev/null || true`,
   ].join('; ');
 
@@ -1558,6 +1908,7 @@ export async function autoInstallWorkspaceImports(
 
   let pyVer = 'unknown';
   const liveInstalledDists = new Set<string>();
+  const liveInstalledNodePkgs = new Set<string>();
   const markerLines = new Set<string>();
 
   for (const rawLine of probe.stdout.split(/\r?\n/)) {
@@ -1567,14 +1918,17 @@ export async function autoInstallWorkspaceImports(
       pyVer = line.slice(6).trim() || 'unknown';
     } else if (line.startsWith('DIST:')) {
       liveInstalledDists.add(normalizeDistName(line.slice(5)));
+    } else if (line.startsWith('NPKG:')) {
+      liveInstalledNodePkgs.add(line.slice(5).trim());
     } else {
       markerLines.add(line.toLowerCase());
     }
   }
 
-  const pending: string[] = [];
-  for (const pkg of scan.packages) {
-    const norm = normalizeDistName(pkg);
+  const pendingPython: string[] = [];
+  for (const pkg of scan.pythonPackages) {
+    const baseName = extractPythonPackageBaseName(pkg);
+    const norm = normalizeDistName(baseName);
     const taggedKey = pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase();
     const isPresentLive = liveInstalledDists.size > 0 && liveInstalledDists.has(norm);
     const isPresentInMarker =
@@ -1583,14 +1937,25 @@ export async function autoInstallWorkspaceImports(
     if (isPresentLive || isPresentInMarker) {
       result.skippedPackages.push(pkg);
     } else {
-      pending.push(pkg);
+      pendingPython.push(pkg);
     }
   }
 
-  if (pending.length === 0) return result;
+  const pendingNode: string[] = [];
+  for (const pkg of scan.nodePackages) {
+    const baseName = extractNodePackageBaseName(pkg);
+    if (liveInstalledNodePkgs.has(baseName)) {
+      result.skippedPackages.push(pkg);
+    } else {
+      pendingNode.push(pkg);
+    }
+  }
 
-  const batches = chunkPackageList(pending, 20);
-  for (const batch of batches) {
+  if (pendingPython.length === 0 && pendingNode.length === 0) return result;
+
+  const newlyInstalledMarkerTags: string[] = [];
+
+  for (const batch of chunkPackageList(pendingPython, 20)) {
     let batchOk = false;
     try {
       const res = await installWorkspacePackages(workspaceId, 'pip', batch);
@@ -1598,6 +1963,9 @@ export async function autoInstallWorkspaceImports(
       if (output) result.outputs.push(output.slice(-4000));
       if (res.exit_code === 0) {
         result.installedPackages.push(...batch);
+        newlyInstalledMarkerTags.push(
+          ...batch.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
+        );
         batchOk = true;
       }
     } catch {
@@ -1611,6 +1979,9 @@ export async function autoInstallWorkspaceImports(
       if (uvOutput) result.outputs.push(uvOutput.slice(-4000));
       if (uvRes.exit_code === 0) {
         result.installedPackages.push(...batch);
+        newlyInstalledMarkerTags.push(
+          ...batch.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
+        );
         continue;
       }
     } catch {
@@ -1636,6 +2007,9 @@ export async function autoInstallWorkspaceImports(
       }
       if (installed) {
         result.installedPackages.push(pkg);
+        newlyInstalledMarkerTags.push(
+          pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase(),
+        );
       } else {
         result.failedPackages.push(pkg);
         if (pkgErrors.length > 0) {
@@ -1645,11 +2019,47 @@ export async function autoInstallWorkspaceImports(
     }
   }
 
-  if (result.installedPackages.length > 0) {
-    const taggedInstalled = result.installedPackages.map((pkg) =>
-      pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase(),
-    );
-    const record = Array.from(new Set([...markerLines, ...taggedInstalled])).sort();
+  for (const batch of chunkPackageList(pendingNode, 20)) {
+    let batchOk = false;
+    try {
+      const res = await installWorkspacePackages(workspaceId, 'npm', batch);
+      const output = `${res.stdout}\n${res.stderr}`.trim();
+      if (output) result.outputs.push(output.slice(-4000));
+      if (res.exit_code === 0) {
+        result.installedPackages.push(...batch);
+        batchOk = true;
+      }
+    } catch {
+      batchOk = false;
+    }
+    if (batchOk) continue;
+
+    for (const pkg of batch) {
+      let installed = false;
+      const pkgErrors: string[] = [];
+      try {
+        const single = await installWorkspacePackages(workspaceId, 'npm', [pkg]);
+        const singleOut = `${single.stdout}\n${single.stderr}`.trim();
+        if (singleOut) pkgErrors.push(`[npm:${pkg}] ${singleOut.slice(-1000)}`);
+        if (single.exit_code === 0) {
+          installed = true;
+        }
+      } catch (err) {
+        pkgErrors.push(`[npm:${pkg}] ${err instanceof Error ? err.message : 'install failed'}`);
+      }
+      if (installed) {
+        result.installedPackages.push(pkg);
+      } else {
+        result.failedPackages.push(pkg);
+        if (pkgErrors.length > 0) {
+          result.outputs.push(pkgErrors.join('\n').slice(-4000));
+        }
+      }
+    }
+  }
+
+  if (newlyInstalledMarkerTags.length > 0) {
+    const record = Array.from(new Set([...markerLines, ...newlyInstalledMarkerTags])).sort();
     const bytes = new TextEncoder().encode(record.join('\n') + '\n');
     let binary = '';
     for (let i = 0; i < bytes.length; i += 1) {

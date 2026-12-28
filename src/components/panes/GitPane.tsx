@@ -264,7 +264,7 @@ export function GitPane({
         </div>
         {onConnectWorkspace && (
           <Button size="sm" onClick={onConnectWorkspace}>
-            Csatlakozás a sandboxhoz
+            Munkaterület csatlakoztatása
           </Button>
         )}
       </div>
