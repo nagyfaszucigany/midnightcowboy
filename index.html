@@ -24,15 +24,7 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <script>
-      (function () {
-        try {
-          var raw = window.localStorage.getItem('workspace_ide_settings_v1');
-          var theme = raw ? JSON.parse(raw).theme : 'Dark';
-          document.documentElement.classList.toggle('dark', theme !== 'Light');
-        } catch (e) {
-          document.documentElement.classList.add('dark');
-        }
-      })();
+      document.documentElement.classList.add('dark');
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

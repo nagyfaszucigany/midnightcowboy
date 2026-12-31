@@ -152,7 +152,15 @@ export const TerminalCopyButton = ({
   ...props
 }: TerminalCopyButtonProps) => {
   const { output } = useContext(TerminalContext);
-  const getText = useCallback(() => output, [output]);
+  const getText = useCallback(() => {
+    const selected =
+      typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
+    if (selected) {
+      return selected;
+    }
+    const safeOutput = typeof output === "string" ? output : String(output ?? "");
+    return safeOutput.replace(ANSI_ESCAPE_RE, "");
+  }, [output]);
   const { isCopied, copyToClipboard } = useCopyFeedback(getText, {
     onCopy,
     onError,
@@ -167,7 +175,8 @@ export const TerminalCopyButton = ({
         "size-7 shrink-0 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100",
         className
       )}
-      onClick={copyToClipboard}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => void copyToClipboard()}
       size="icon"
       variant="ghost"
       {...props}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { copyTextToClipboard } from "./clipboard";
 
 export function useCopyFeedback(
   getText: () => string,
@@ -13,13 +14,12 @@ export function useCopyFeedback(
   const timeoutRef = useRef<number>(0);
 
   const copyToClipboard = useCallback(async () => {
-    if (typeof window === "undefined" || !navigator?.clipboard?.writeText) {
-      onError?.(new Error("Clipboard API not available"));
-      return;
-    }
-
     try {
-      await navigator.clipboard.writeText(getText());
+      const ok = await copyTextToClipboard(getText());
+      if (!ok) {
+        onError?.(new Error("Nem sikerült a vágólapra másolni."));
+        return;
+      }
       window.clearTimeout(timeoutRef.current);
       setIsCopied(true);
       onCopy?.();

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import posixPath from 'node:path/posix';
 import crypto from 'node:crypto';
-import type { Duplex } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable, type Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   GoogleGenAI,
@@ -23,6 +24,7 @@ import {
   type EntryInfo,
 } from 'e2b';
 import WebSocket, { WebSocketServer } from 'ws';
+import Redis from 'ioredis';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -45,6 +47,10 @@ const SESSION_INDEX_FILE = path.resolve(
 const DEPLOYMENTS_INDEX_FILE = path.resolve(
   process.cwd(),
   '.workspace-deployments.json',
+);
+const IDE_STATE_DB_FILE = path.resolve(
+  process.cwd(),
+  '.workspace-ide.db',
 );
 
 const SAFE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
@@ -540,10 +546,22 @@ async function flushDeploymentsIndexNow(): Promise<void> {
   if (!deploymentsIndexLoadedCleanly) {
     return;
   }
-  const list = Array.from(deploymentsById.values()).sort(
-    (a, b) => b.publishedAt - a.publishedAt,
-  );
-  const payload = JSON.stringify(list.slice(0, 100), null, 2);
+  const list = Array.from(deploymentsById.values()).sort((a, b) => {
+    const aLive = a.status === 'Live' ? 1 : 0;
+    const bLive = b.status === 'Live' ? 1 : 0;
+    if (aLive !== bLive) return bLive - aLive;
+    return b.publishedAt - a.publishedAt;
+  });
+  const kept = list.slice(0, 100);
+  if (deploymentsById.size > kept.length) {
+    const keptIds = new Set(kept.map((d) => d.id));
+    for (const id of deploymentsById.keys()) {
+      if (!keptIds.has(id)) {
+        deploymentsById.delete(id);
+      }
+    }
+  }
+  const payload = JSON.stringify(kept, null, 2);
   const tmpFile = `${DEPLOYMENTS_INDEX_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   try {
     await fs.promises.writeFile(tmpFile, payload, 'utf-8');
@@ -676,6 +694,7 @@ function looksLikeUuid(value: string): boolean {
 const inFlightCreateById = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
 const inFlightCreateByAppId = new Map<string, Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>>();
 const inFlightAwakeByWorkspaceId = new Map<string, Promise<WorkspaceSession>>();
+const inFlightRunByWorkspaceId = new Map<string, Promise<void>>();
 
 async function renewSessionTimeout(
   session: WorkspaceSession,
@@ -748,13 +767,52 @@ const DEVICE_BRIDGE_ROOT = '/home/user/workspace/.device_bridge';
 const DEVICE_BRIDGE_RPC_DIR = '/tmp/.device_rpc';
 
 const RUNTIME_PATH_PREFIX =
-  'export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; export PYTHONPATH="/home/user/workspace/.device_bridge${PYTHONPATH:+:$PYTHONPATH}"; export DEVICE_BRIDGE_DIR="/tmp/.device_rpc"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
+  'export PATH="$HOME/.venv/bin:$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:$PATH"; if [ -d "$HOME/.venv/bin" ]; then export VIRTUAL_ENV="$HOME/.venv"; fi; export PYTHONPATH="/home/user/workspace/.device_bridge${PYTHONPATH:+:$PYTHONPATH}"; export DEVICE_BRIDGE_DIR="/tmp/.device_rpc"; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;';
 
-const ENSURE_SHELL_PROFILE_SNIPPET =
-  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do touch "$rc"; if ! grep -q "WORKSPACE_IDE_PATHS" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_IDE_PATHS=1\\nexport PATH=\\"\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"\\n[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true\\n[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true\\n" >> "$rc"; fi; if ! grep -q "DEVICE_BRIDGE_DIR" "$rc" 2>/dev/null; then printf "\\nexport PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"\\nexport DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"\\n" >> "$rc"; fi; if ! grep -q "WORKSPACE_ENV_AUTO" "$rc" 2>/dev/null; then printf "\\nexport WORKSPACE_ENV_AUTO=1\\nWORKSPACE_SYNC_ENV() { [ -f /home/user/workspace/.env ] && { set -a; . /home/user/workspace/.env >/dev/null 2>&1 || true; set +a; }; }\\nWORKSPACE_SYNC_ENV\\ncase \\";\\${PROMPT_COMMAND:-};\\" in *WORKSPACE_SYNC_ENV*) ;; *) PROMPT_COMMAND=\\"WORKSPACE_SYNC_ENV\\${PROMPT_COMMAND:+;\\$PROMPT_COMMAND}\\";; esac\\n" >> "$rc"; fi; done;';
+const ENSURE_SHELL_PROFILE_SNIPPET = [
+  'for rc in "$HOME/.bashrc" "$HOME/.profile"; do',
+  '  touch "$rc"',
+  '  if ! grep -q "WORKSPACE_IDE_PATHS_V3" "$rc" 2>/dev/null || ! sh -n "$rc" >/dev/null 2>&1; then',
+  "    awk '",
+  '      /^# >>> WORKSPACE_IDE_ENV >>>$/ { skip=1; next }',
+  '      /^# <<< WORKSPACE_IDE_ENV <<<$/ { skip=0; next }',
+  '      skip { next }',
+  '      /^export WORKSPACE_ENV_AUTO_V2=1$/ { in_env=1; next }',
+  '      /^WORKSPACE_SYNC_ENV\\(\\)/ { in_env=1; next }',
+  '      in_env && /^case ";\\$\\{PROMPT_COMMAND:-\\};" in/ { in_env=0; next }',
+  '      in_env { next }',
+  '      /^export WORKSPACE_IDE_PATHS(_V2)?=1$/ { next }',
+  '      /^export PATH="\\$HOME\\/(\\.venv|\\.local)\\/bin:/ { next }',
+  '      /^\\[ -d "\\$HOME\\/\\.venv\\/bin" \\] && export VIRTUAL_ENV=/ { next }',
+  '      /^\\[ -f \\/nix\\/var\\/nix\\/profiles\\/default\\/etc\\/profile\\.d\\/nix-daemon\\.sh \\]/ { next }',
+  '      /^\\[ -f "\\$HOME\\/\\.nix-profile\\/etc\\/profile\\.d\\/nix\\.sh" \\]/ { next }',
+  '      /^export PYTHONPATH="\\/home\\/user\\/workspace\\/\\.device_bridge/ { next }',
+  '      /^export DEVICE_BRIDGE_DIR="\\/tmp\\/\\.device_rpc"$/ { next }',
+  '      { print }',
+  '    \' "$rc" > "$rc.ws_tmp" && mv "$rc.ws_tmp" "$rc" || true',
+  '    printf "%s\\n" \\',
+  '      "# >>> WORKSPACE_IDE_ENV >>>" \\',
+  '      "export WORKSPACE_IDE_PATHS_V3=1" \\',
+  '      "export PATH=\\"\\$HOME/.venv/bin:\\$HOME/.local/bin:\\$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:\\$HOME/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:\\$PATH\\"" \\',
+  '      "if [ -d \\"\\$HOME/.venv/bin\\" ]; then export VIRTUAL_ENV=\\"\\$HOME/.venv\\"; fi" \\',
+  '      "[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true" \\',
+  '      "[ -f \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" ] && . \\"\\$HOME/.nix-profile/etc/profile.d/nix.sh\\" >/dev/null 2>&1 || true" \\',
+  '      "export PYTHONPATH=\\"/home/user/workspace/.device_bridge\\${PYTHONPATH:+:\\$PYTHONPATH}\\"" \\',
+  '      "export DEVICE_BRIDGE_DIR=\\"/tmp/.device_rpc\\"" \\',
+  '      "export WORKSPACE_ENV_AUTO_V3=1" \\',
+  '      "WORKSPACE_SYNC_ENV() { local f=/home/user/workspace/.env; if [ -f \\"\\$f\\" ]; then local m; m=\\$(stat -c \'%Y:%s\' \\"\\$f\\" 2>/dev/null || wc -c < \\"\\$f\\" 2>/dev/null || echo 1); if [ \\"\\$m\\" != \\"\\${_WS_ENV_STAMP:-}\\" ]; then _WS_ENV_STAMP=\\"\\$m\\"; set -a; . \\"\\$f\\" >/dev/null 2>&1 || true; set +a; fi; elif [ -n \\"\\${_WS_ENV_STAMP:-}\\" ]; then _WS_ENV_STAMP=\\"\\"; fi; }" \\',
+  '      "WORKSPACE_SYNC_ENV" \\',
+  '      "case \\";\\${PROMPT_COMMAND:-};\\" in *WORKSPACE_SYNC_ENV*) ;; *) PROMPT_COMMAND=\\"WORKSPACE_SYNC_ENV\\${PROMPT_COMMAND:+;\\$PROMPT_COMMAND}\\";; esac" \\',
+  '      "# <<< WORKSPACE_IDE_ENV <<<" >> "$rc"',
+  '  fi',
+  'done;',
+].join('\n');
 
 const ENSURE_UV_SNIPPET =
-  'if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; fi;';
+  'if ! command -v uv >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then (curl -LsSf https://astral.sh/uv/install.sh | sh) >/dev/null 2>&1 || true; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; fi;';
+
+const ENSURE_PYTHON_VENV_SNIPPET =
+  'WS_VENV="$HOME/.venv"; if [ ! -x "$WS_VENV/bin/python3" ]; then if command -v uv >/dev/null 2>&1; then uv venv --seed "$WS_VENV" >/dev/null 2>&1 || uv venv "$WS_VENV" >/dev/null 2>&1 || true; fi; if [ ! -x "$WS_VENV/bin/python3" ] && command -v python3 >/dev/null 2>&1; then python3 -m venv "$WS_VENV" >/dev/null 2>&1 || python3 -m venv --without-pip "$WS_VENV" >/dev/null 2>&1 || true; fi; fi; if [ -x "$WS_VENV/bin/python3" ]; then if ! "$WS_VENV/bin/python3" -m pip --version >/dev/null 2>&1; then "$WS_VENV/bin/python3" -m ensurepip --upgrade >/dev/null 2>&1 || true; fi; export VIRTUAL_ENV="$WS_VENV"; export PATH="$WS_VENV/bin:$PATH"; fi;';
 
 const ENSURE_NIX_SNIPPET =
   'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v nix >/dev/null 2>&1; then if command -v curl >/dev/null 2>&1; then curl --proto "=https" --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install linux --init none --no-confirm || { $SUDO mkdir -p /nix && $SUDO chown -R "$(id -u):$(id -g)" /nix && curl -L https://nixos.org/nix/install | sh -s -- --no-daemon --yes; }; else echo "curl is required to install Nix" >&2; exit 1; fi; fi; mkdir -p "$HOME/.config/nix"; if ! grep -q "experimental-features" "$HOME/.config/nix/nix.conf" 2>/dev/null; then echo "experimental-features = nix-command flakes" >> "$HOME/.config/nix/nix.conf"; fi; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi; export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH";';
@@ -1130,28 +1188,50 @@ async function ensureWorkspaceReady(
   const ensureDotenvCmd = [
     RUNTIME_PATH_PREFIX,
     ENSURE_SHELL_PROFILE_SNIPPET,
-    'if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (python3 -m pip install -q --break-system-packages python-dotenv || python3 -m pip install -q python-dotenv || (command -v uv >/dev/null 2>&1 && uv pip install --system -q --python "$(command -v python3)" python-dotenv)) >/dev/null 2>&1 || true; fi',
+    ENSURE_PYTHON_VENV_SNIPPET,
+    'if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (if [ -x "$HOME/.venv/bin/python3" ]; then if "$HOME/.venv/bin/python3" -m pip --version >/dev/null 2>&1; then "$HOME/.venv/bin/python3" -m pip install -q python-dotenv; elif command -v uv >/dev/null 2>&1; then uv pip install -q --python "$HOME/.venv/bin/python3" python-dotenv; fi; fi || python3 -m pip install -q --user --break-system-packages python-dotenv || python3 -m pip install -q --user python-dotenv || python3 -m pip install -q --break-system-packages python-dotenv || python3 -m pip install -q python-dotenv || (command -v uv >/dev/null 2>&1 && (uv pip install --system --break-system-packages -q --python "$(command -v python3)" python-dotenv || uv pip install --system -q --python "$(command -v python3)" python-dotenv))) >/dev/null 2>&1 || true; fi',
     'if [ -f /home/user/workspace/package.json ] && command -v npm >/dev/null 2>&1 && [ ! -d /home/user/workspace/node_modules/dotenv ]; then npm install --no-audit --no-fund --silent dotenv >/dev/null 2>&1 || true; fi',
   ].join(' ');
 
   if (!bootstrapPython) {
-    await runSandboxCommand(sandbox, `sh -lc ${shellQuote(ensureDotenvCmd)}`, WORKSPACE_ROOT, 25_000).catch(
+    await runSandboxCommand(sandbox, `sh -c ${shellQuote(ensureDotenvCmd)}`, WORKSPACE_ROOT, 25_000).catch(
       () => undefined,
     );
     return;
   }
 
+  const probeCmd = [
+    RUNTIME_PATH_PREFIX,
+    '[ -x "$HOME/.venv/bin/python3" ]',
+    'command -v uv >/dev/null 2>&1',
+    'python3 -c "import dotenv" >/dev/null 2>&1',
+    'grep -q "WORKSPACE_IDE_PATHS_V3" "$HOME/.bashrc" 2>/dev/null',
+    'grep -q "WORKSPACE_IDE_PATHS_V3" "$HOME/.profile" 2>/dev/null',
+    'sh -n "$HOME/.profile" >/dev/null 2>&1',
+  ].join(' && ');
+
   const probe = await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 && command -v uv >/dev/null 2>&1 && python3 -c "import dotenv" >/dev/null 2>&1 && grep -q "WORKSPACE_ENV_AUTO" "$HOME/.bashrc" 2>/dev/null'`,
+    `sh -c ${shellQuote(probeCmd)}`,
     WORKSPACE_ROOT,
     20_000,
   );
   if (probe.exitCode === 0) return;
 
+  const bootstrapCmd = [
+    RUNTIME_PATH_PREFIX,
+    ENSURE_SHELL_PROFILE_SNIPPET,
+    'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi',
+    'if ! command -v python3 >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.python3 nixpkgs.python3Packages.pip >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 || true; fi; fi',
+    ENSURE_UV_SNIPPET.replace(/;$/, ''),
+    ENSURE_PYTHON_VENV_SNIPPET.replace(/;$/, ''),
+    'if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (if [ -x "$HOME/.venv/bin/python3" ]; then if command -v uv >/dev/null 2>&1; then uv pip install -q --python "$HOME/.venv/bin/python3" python-dotenv; elif "$HOME/.venv/bin/python3" -m pip --version >/dev/null 2>&1; then "$HOME/.venv/bin/python3" -m pip install -q python-dotenv; fi; fi || python3 -m pip install -q --user --break-system-packages python-dotenv || python3 -m pip install -q --user python-dotenv || python3 -m pip install -q --break-system-packages python-dotenv || (command -v uv >/dev/null 2>&1 && (uv pip install --system --break-system-packages -q --python "$(command -v python3)" python-dotenv || uv pip install --system -q --python "$(command -v python3)" python-dotenv))) >/dev/null 2>&1 || true; fi',
+    'if [ -f /home/user/workspace/package.json ] && command -v npm >/dev/null 2>&1 && [ ! -d /home/user/workspace/node_modules/dotenv ]; then npm install --no-audit --no-fund --silent dotenv >/dev/null 2>&1 || true; fi',
+  ].join('\n');
+
   await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} ${ENSURE_SHELL_PROFILE_SNIPPET} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v python3 >/dev/null 2>&1 || ! python3 -m pip --version >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.python3 nixpkgs.python3Packages.pip >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 || true; fi; if command -v python3 >/dev/null 2>&1 && ! python3 -m pip --version >/dev/null 2>&1; then python3 -m ensurepip --upgrade >/dev/null 2>&1 || true; fi; fi; if ! command -v uv >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 || true; fi; if command -v python3 >/dev/null 2>&1 && ! python3 -c "import dotenv" >/dev/null 2>&1; then (python3 -m pip install -q --break-system-packages python-dotenv || python3 -m pip install -q python-dotenv || (command -v uv >/dev/null 2>&1 && uv pip install --system -q --python "$(command -v python3)" python-dotenv)) >/dev/null 2>&1 || true; fi; if [ -f /home/user/workspace/package.json ] && command -v npm >/dev/null 2>&1 && [ ! -d /home/user/workspace/node_modules/dotenv ]; then npm install --no-audit --no-fund --silent dotenv >/dev/null 2>&1 || true; fi'`,
+    `sh -c ${shellQuote(bootstrapCmd)}`,
     WORKSPACE_ROOT,
     180_000,
   );
@@ -1380,31 +1460,41 @@ async function createOrResumeWorkspace(opts?: {
   appId?: string;
   label?: string;
 }) {
-  const idKey = opts?.workspaceId?.trim();
-  const appKey = opts?.appId?.trim();
-  if (idKey) {
-    const inflight = inFlightCreateById.get(idKey);
-    if (inflight) return inflight;
-    const promise = createOrResumeWorkspaceInner(opts).finally(() => {
-      if (inFlightCreateById.get(idKey) === promise) {
-        inFlightCreateById.delete(idKey);
-      }
-    });
-    inFlightCreateById.set(idKey, promise);
-    return promise;
+  const idKey = opts?.workspaceId?.trim() || '';
+  const appKey = opts?.appId?.trim() || '';
+  const resolvedFromApp = !idKey && appKey ? findLatestSessionForApp(appKey)?.workspaceId : undefined;
+  const effectiveIdKey = idKey || resolvedFromApp || '';
+
+  if (effectiveIdKey) {
+    const existingById = inFlightCreateById.get(effectiveIdKey);
+    if (existingById) return existingById;
   }
   if (appKey) {
-    const inflight = inFlightCreateByAppId.get(appKey);
-    if (inflight) return inflight;
-    const promise = createOrResumeWorkspaceInner(opts).finally(() => {
-      if (inFlightCreateByAppId.get(appKey) === promise) {
-        inFlightCreateByAppId.delete(appKey);
-      }
-    });
-    inFlightCreateByAppId.set(appKey, promise);
-    return promise;
+    const existingByApp = inFlightCreateByAppId.get(appKey);
+    if (existingByApp) return existingByApp;
   }
-  return createOrResumeWorkspaceInner(opts);
+
+  if (!effectiveIdKey && !appKey) {
+    return createOrResumeWorkspaceInner(opts);
+  }
+
+  let promise: Promise<Awaited<ReturnType<typeof createOrResumeWorkspaceInner>>>;
+  promise = createOrResumeWorkspaceInner(opts).finally(() => {
+    if (effectiveIdKey && inFlightCreateById.get(effectiveIdKey) === promise) {
+      inFlightCreateById.delete(effectiveIdKey);
+    }
+    if (appKey && inFlightCreateByAppId.get(appKey) === promise) {
+      inFlightCreateByAppId.delete(appKey);
+    }
+  });
+
+  if (effectiveIdKey) {
+    inFlightCreateById.set(effectiveIdKey, promise);
+  }
+  if (appKey) {
+    inFlightCreateByAppId.set(appKey, promise);
+  }
+  return promise;
 }
 
 async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession> {
@@ -1529,8 +1619,10 @@ async function getWorkspaceStatus(workspaceId: string) {
   } catch (err: unknown) {
     if (isMissingOrInvalidSandboxError(err)) {
       sessions.delete(workspaceId);
-      persistedIndex.delete(workspaceId);
-      savePersistedIndex();
+      if (indexed) {
+        indexed.status = 'terminated';
+        savePersistedIndex();
+      }
       throw new HttpStatusError(404, 'Workspace sandbox no longer exists.');
     }
     throw classifySandboxError(err, 502);
@@ -1615,11 +1707,22 @@ async function terminateWorkspace(workspaceId: string) {
 
 function mapEntryInfo(entry: EntryInfo, parentPath: string) {
   const isDirectory = entry.type === FileType.DIR;
+  const rawModified = (entry as { modifiedTime?: unknown }).modifiedTime;
+  let mtimeMs: number | null = null;
+  if (rawModified instanceof Date && Number.isFinite(rawModified.getTime())) {
+    mtimeMs = rawModified.getTime();
+  } else if (typeof rawModified === 'number' && Number.isFinite(rawModified)) {
+    mtimeMs = rawModified;
+  } else if (typeof rawModified === 'string') {
+    const parsed = Date.parse(rawModified);
+    if (Number.isFinite(parsed)) mtimeMs = parsed;
+  }
   return {
     name: entry.name,
     path: entry.path || posixPath.join(parentPath, entry.name),
     is_directory: isDirectory,
     size: typeof entry.size === 'number' ? entry.size : null,
+    mtime_ms: mtimeMs,
   };
 }
 
@@ -1650,9 +1753,9 @@ async function listWorkspaceFiles(
   if (recursive) {
     try {
       const pruneExpr = PRUNED_SYNC_DIRS.map((dir) => `-name ${shellQuote(dir)}`).join(' -o ');
-      const findCmd = `find ${shellQuote(resolved)} -mindepth 1 \\( -type d \\( ${pruneExpr} \\) -prune \\) -o \\( -type f -o -type d -o -type l \\) -printf '%y\\t%s\\t%T@\\t%p\\0'`;
-      const res = await runSandboxCommand(session.sandbox, findCmd, resolved, 20_000);
-      if (res.exitCode === 0) {
+      const findCmd = `[ -d ${shellQuote(resolved)} ] && find -L ${shellQuote(resolved)} -mindepth 1 \\( -type d \\( ${pruneExpr} \\) -prune \\) -o \\( -type f -o -type d \\) -printf '%y\\t%s\\t%T@\\t%p\\0' 2>/dev/null`;
+      const res = await runSandboxCommand(session.sandbox, `sh -c ${shellQuote(findCmd)}`, resolved, 20_000);
+      if (res.exitCode === 0 || res.stdout.length > 0) {
         const records = res.stdout.split('\0');
         const mapped: Array<{
           name: string;
@@ -1688,17 +1791,42 @@ async function listWorkspaceFiles(
   }
   const depth = recursive ? 12 : 1;
   const entries = await session.sandbox.files.list(resolved, { depth });
-  return entries
-    .map((e) => mapEntryInfo(e, resolved))
-    .filter((entry) => {
-      if (!recursive) return true;
-      const rel = entry.path.startsWith(`${resolved}/`)
-        ? entry.path.slice(resolved.length + 1)
-        : entry.path;
-      const segments = rel.split('/');
-      const dirSegments = entry.is_directory ? segments : segments.slice(0, -1);
-      return !dirSegments.some((seg) => PRUNED_SYNC_DIR_SET.has(seg));
-    });
+  const mapped = entries.map((e) => mapEntryInfo(e, resolved));
+  const unresolvedLinks = entries.filter(
+    (e) =>
+      e.type !== FileType.DIR &&
+      typeof (e as { symlinkTarget?: unknown }).symlinkTarget === 'string' &&
+      Boolean((e as { symlinkTarget?: string }).symlinkTarget),
+  );
+  if (unresolvedLinks.length > 0) {
+    const dirCheckCmd = unresolvedLinks
+      .map((e) => {
+        const p = e.path || posixPath.join(resolved, e.name);
+        return `if [ -d ${shellQuote(p)} ]; then printf '%s\\0' ${shellQuote(p)}; fi`;
+      })
+      .join('; ');
+    const checkRes = await runSandboxCommand(
+      session.sandbox,
+      `sh -c ${shellQuote(dirCheckCmd)}`,
+      resolved,
+      5_000,
+    ).catch(() => ({ stdout: '', stderr: '', exitCode: 1 }));
+    const linkDirs = new Set(checkRes.stdout.split('\0').filter(Boolean));
+    for (const item of mapped) {
+      if (linkDirs.has(item.path)) {
+        item.is_directory = true;
+      }
+    }
+  }
+  return mapped.filter((entry) => {
+    if (!recursive) return true;
+    const rel = entry.path.startsWith(`${resolved}/`)
+      ? entry.path.slice(resolved.length + 1)
+      : entry.path;
+    const segments = rel.split('/');
+    const dirSegments = entry.is_directory ? segments : segments.slice(0, -1);
+    return !dirSegments.some((seg) => PRUNED_SYNC_DIR_SET.has(seg));
+  });
 }
 
 async function readWorkspaceFile(workspaceId: string, filePath: string) {
@@ -1765,7 +1893,7 @@ async function moveWorkspaceEntry(
   }
   const result = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(`if [ -e ${shellQuote(dst)} ] || [ -L ${shellQuote(dst)} ]; then echo "Destination already exists." >&2; exit 17; fi; mv -T -- ${shellQuote(src)} ${shellQuote(dst)}`)}`,
+    `sh -c ${shellQuote(`if [ -e ${shellQuote(dst)} ] || [ -L ${shellQuote(dst)} ]; then echo "Destination already exists." >&2; exit 17; fi; mv -T -- ${shellQuote(src)} ${shellQuote(dst)}`)}`,
   );
   if (result.exitCode !== 0) {
     const status = result.exitCode === 17 ? 409 : 400;
@@ -1796,7 +1924,7 @@ async function detectOpenWorkspacePorts(workspaceId: string) {
   const session = await getOrAwakeSession(workspaceId);
   const ssRes = await runSandboxCommand(
     session.sandbox,
-    "sh -lc 'if command -v ss >/dev/null 2>&1; then printf \"__SS__\\n\"; ss -tlnH 2>/dev/null || true; elif command -v netstat >/dev/null 2>&1; then printf \"__NETSTAT__\\n\"; netstat -tln 2>/dev/null || true; fi'",
+    "sh -c 'if command -v ss >/dev/null 2>&1; then printf \"__SS__\\n\"; ss -tlnH 2>/dev/null || true; elif command -v netstat >/dev/null 2>&1; then printf \"__NETSTAT__\\n\"; netstat -tln 2>/dev/null || true; fi'",
     WORKSPACE_ROOT,
     10_000,
   );
@@ -1926,7 +2054,7 @@ async function listWorkspaceRuntimes(workspaceId: string): Promise<{
 
   const res = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(probeScript)}`,
+    `sh -c ${shellQuote(probeScript)}`,
     WORKSPACE_ROOT,
     25_000,
   );
@@ -2015,13 +2143,15 @@ async function installPythonVersion(
     RUNTIME_PATH_PREFIX,
     ENSURE_SHELL_PROFILE_SNIPPET,
     ENSURE_UV_SNIPPET,
-    `uv python install ${quotedVer} --default || { uv python install ${quotedVer} && uv python pin ${quotedVer}; }`,
+    `uv python install ${quotedVer}`,
+    `uv python pin ${quotedVer} >/dev/null 2>&1 || true`,
+    `PY_BIN="$(uv python find ${quotedVer} 2>/dev/null || true)"; if [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; then mkdir -p "$HOME/.local/bin"; ln -sf "$PY_BIN" "$HOME/.local/bin/python3"; ln -sf "$PY_BIN" "$HOME/.local/bin/python"; fi`,
     'python3 --version 2>/dev/null || true',
   ].join('\n');
 
   const res = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(script)}`,
+    `sh -c ${shellQuote(script)}`,
     WORKSPACE_ROOT,
     240_000,
   );
@@ -2085,7 +2215,7 @@ async function installNixPackages(
 
   const res = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(script)}`,
+    `sh -c ${shellQuote(script)}`,
     WORKSPACE_ROOT,
     360_000,
   );
@@ -2120,12 +2250,12 @@ async function searchNixPackages(
     RUNTIME_PATH_PREFIX,
     ENSURE_SHELL_PROFILE_SNIPPET,
     ENSURE_NIX_SNIPPET,
-    `nix search nixpkgs ${quotedQuery} --json 2>/dev/null | head -c 262144`,
+    `nix search nixpkgs ${quotedQuery} --json 2>/dev/null | python3 -c "import json, sys; raw = sys.stdin.read().strip(); data = json.loads(raw) if raw else {}; print(json.dumps(dict(list(data.items())[:25])))"`,
   ].join('\n');
 
   const res = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(script)}`,
+    `sh -c ${shellQuote(script)}`,
     WORKSPACE_ROOT,
     180_000,
   );
@@ -2147,7 +2277,11 @@ async function searchNixPackages(
         });
         if (results.length >= 25) break;
       }
-    } catch {
+    } catch (parseErr) {
+      throw new HttpStatusError(
+        502,
+        parseErr instanceof Error ? `Nix keresési kimenet feldolgozása sikertelen: ${parseErr.message}` : 'Nix keresési kimenet feldolgozása sikertelen.',
+      );
     }
   }
 
@@ -2216,7 +2350,7 @@ async function installWorkspaceRuntime(
   const script = `${RUNTIME_PATH_PREFIX}\n${ENSURE_SHELL_PROFILE_SNIPPET}\n${sudoInit}\n${installSnippets[runtimeId]}`;
   const installRes = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(script)}`,
+    `sh -c ${shellQuote(script)}`,
     WORKSPACE_ROOT,
     300_000,
   );
@@ -2290,11 +2424,38 @@ async function installWorkspacePackages(
   const session = await getOrAwakeSession(workspaceId);
   const buildPackageCmd = (pkgList: string[]): string => {
     const quoted = pkgList.map(shellQuote).join(' ');
-    if (manager === 'uv') {
-      return `${ENSURE_UV_SNIPPET}\nif [ -n "$VIRTUAL_ENV" ]; then uv pip install ${quoted}; else uv pip install --system ${quoted}; fi`;
-    }
-    if (manager === 'pip') {
-      return `if python3 -m pip --version >/dev/null 2>&1; then if python3 -m pip install --help 2>/dev/null | grep -q -- '--break-system-packages'; then python3 -m pip install --break-system-packages ${quoted}; else python3 -m pip install ${quoted}; fi; else ${ENSURE_UV_SNIPPET} uv pip install --system --python "$(command -v python3)" ${quoted}; fi`;
+    if (manager === 'uv' || manager === 'pip') {
+      const prepPython = [
+        ENSURE_SHELL_PROFILE_SNIPPET,
+        'export PIP_NO_INPUT=1 UV_NO_PROGRESS=1',
+        'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi',
+        'if ! command -v python3 >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.python3 nixpkgs.python3Packages.pip >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 || true; fi; fi',
+        ENSURE_UV_SNIPPET.replace(/;$/, ''),
+        ENSURE_PYTHON_VENV_SNIPPET.replace(/;$/, ''),
+      ].join('\n');
+      const venvInstall =
+        manager === 'uv'
+          ? `if [ -x "$HOME/.venv/bin/python3" ]; then if command -v uv >/dev/null 2>&1; then uv pip install --python "$HOME/.venv/bin/python3" ${quoted}; else "$HOME/.venv/bin/python3" -m pip install ${quoted}; fi; exit $?; fi`
+          : `if [ -x "$HOME/.venv/bin/python3" ]; then if "$HOME/.venv/bin/python3" -m pip --version >/dev/null 2>&1; then "$HOME/.venv/bin/python3" -m pip install ${quoted} && exit 0; fi; if command -v uv >/dev/null 2>&1; then uv pip install --python "$HOME/.venv/bin/python3" ${quoted}; exit $?; fi; fi`;
+      const fallbackInstall =
+        'if command -v uv >/dev/null 2>&1; then uv pip install --system --break-system-packages --python "$(command -v python3)" ' +
+        quoted +
+        ' || uv pip install --system --python "$(command -v python3)" ' +
+        quoted +
+        ' || (python3 -m pip --version >/dev/null 2>&1 && (python3 -m pip install --user --break-system-packages ' +
+        quoted +
+        ' || python3 -m pip install --user ' +
+        quoted +
+        ')); else python3 -m pip install --user --break-system-packages ' +
+        quoted +
+        ' || python3 -m pip install --user ' +
+        quoted +
+        ' || python3 -m pip install --break-system-packages ' +
+        quoted +
+        ' || python3 -m pip install ' +
+        quoted +
+        '; fi';
+      return `${prepPython}\n${venvInstall}\n${fallbackInstall}`;
     }
     if (manager === 'npm') {
       return `SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v npm >/dev/null 2>&1; then if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.nodejs >/dev/null 2>&1 || true; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm >/dev/null 2>&1 || true; fi; fi; if [ ! -f package.json ]; then npm init -y >/dev/null 2>&1; fi && npm install --no-audit --no-fund ${quoted}`;
@@ -2307,7 +2468,7 @@ async function installWorkspacePackages(
 
   const result = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd(packages)}`)}`,
+    `sh -c ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd(packages)}`)}`,
     WORKSPACE_ROOT,
     240_000,
   );
@@ -2332,7 +2493,7 @@ async function installWorkspacePackages(
     for (const pkg of packages) {
       const singleRes = await runSandboxCommand(
         session.sandbox,
-        `sh -lc ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd([pkg])}`)}`,
+        `sh -c ${shellQuote(`${RUNTIME_PATH_PREFIX}\n${buildPackageCmd([pkg])}`)}`,
         WORKSPACE_ROOT,
         120_000,
       );
@@ -2384,10 +2545,10 @@ async function runWorkspaceCommand(
     );
   }
   const session = await getOrAwakeSession(workspaceId);
-  const wrappedCommand = `${RUNTIME_PATH_PREFIX}\nset -a; [ -f .env ] && . ./.env; set +a\n${command}`;
+  const wrappedCommand = `${RUNTIME_PATH_PREFIX}\n${ENSURE_SHELL_PROFILE_SNIPPET}\n[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1 || true\n${RUNTIME_PATH_PREFIX}\nset -a; [ -f .env ] && . ./.env; set +a\n${command}`;
   const result = await runSandboxCommand(
     session.sandbox,
-    `bash -lc ${shellQuote(wrappedCommand)}`,
+    `bash -c ${shellQuote(wrappedCommand)}`,
     WORKSPACE_ROOT,
     180_000,
   );
@@ -2400,6 +2561,24 @@ async function runWorkspaceCommand(
 
 const MAX_PROXY_RESPONSE_BYTES = 20 * 1024 * 1024;
 
+function rewriteProxyJsText(text: string, cleanPrefix: string, escapedPrefixNoSlash: string): string {
+  let out = text.replace(
+    new RegExp(
+      `(\\bfrom\\s*|\\bimport\\s*\\(|\\bimport\\s+)(["\'])\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$))`,
+      'g',
+    ),
+    `$1$2${cleanPrefix}/`,
+  );
+  out = out.replace(
+    new RegExp(
+      `(\\bfetch\\s*\\(\\s*)(["\'])\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$))`,
+      'g',
+    ),
+    `$1$2${cleanPrefix}/`,
+  );
+  return out;
+}
+
 function rewriteProxyHtmlAndCss(
   text: string,
   contentType: string,
@@ -2408,29 +2587,48 @@ function rewriteProxyHtmlAndCss(
   const prefix = proxyPrefix.replace(/\/+$/, '');
   if (!prefix) return text;
   const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedPrefixNoSlash = escapedPrefix.slice(1);
   if (contentType.includes('text/html')) {
     const attrRegex = new RegExp(
-      `\\b(href|src|action|poster)=("|\')\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$|"|\'))`,
+      `\\b(href|src|action|poster)=("|\')\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$|"|\'))`,
       'gi',
     );
     let out = text.replace(attrRegex, `$1=$2${prefix}/`);
     out = out.replace(
+      /\bsrcset=("|')([^"']+)("|')/gi,
+      (_m, q1: string, val: string, q2: string) => {
+        const rewritten = val.replace(
+          new RegExp(`(^|,\\s*)\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$))`, 'g'),
+          `$1${prefix}/`,
+        );
+        return `srcset=${q1}${rewritten}${q2}`;
+      },
+    );
+    out = out.replace(
       new RegExp(
-        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$))`,
+        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$))`,
         'gi',
       ),
       `url($1${prefix}/`,
+    );
+    out = out.replace(
+      /(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi,
+      (_m, openTag: string, body: string, closeTag: string) =>
+        `${openTag}${rewriteProxyJsText(body, prefix, escapedPrefixNoSlash)}${closeTag}`,
     );
     return out;
   }
   if (contentType.includes('text/css')) {
     return text.replace(
       new RegExp(
-        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefix.slice(1)}(?:\\/|$))`,
+        `url\\((["\']?)\\/(?!\\/)(?!${escapedPrefixNoSlash}(?:\\/|$))`,
         'gi',
       ),
       `url($1${prefix}/`,
     );
+  }
+  if (contentType.includes('javascript') || contentType.includes('ecmascript')) {
+    return rewriteProxyJsText(text, prefix, escapedPrefixNoSlash);
   }
   return text;
 }
@@ -2470,38 +2668,45 @@ async function streamPreviewHttpProxy(
       session.sandbox.trafficAccessToken;
   }
 
-  const chunks: Buffer[] = [];
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
+  const method = req.method.toUpperCase();
+  let fetchBody: BodyInit | undefined;
+  if (method !== 'GET' && method !== 'HEAD') {
     if (req.body && Buffer.isBuffer(req.body)) {
-      chunks.push(req.body);
+      fetchBody = new Uint8Array(req.body);
     } else if (typeof req.body === 'string') {
-      chunks.push(Buffer.from(req.body, 'utf-8'));
+      fetchBody = Buffer.from(req.body, 'utf-8');
     } else if (req.body && typeof req.body === 'object') {
-      chunks.push(Buffer.from(JSON.stringify(req.body), 'utf-8'));
+      fetchBody = Buffer.from(JSON.stringify(req.body), 'utf-8');
+    } else if (!req.readableEnded) {
+      fetchBody = Readable.toWeb(req) as unknown as BodyInit;
     }
   }
 
-  const method = req.method.toUpperCase();
   const controller = new AbortController();
   const headerTimer = setTimeout(() => controller.abort(), 30_000);
-  const onClientClose = () => controller.abort();
-  req.on('close', onClientClose);
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on('close', onClientClose);
 
   let response: globalThis.Response;
   try {
-    response = await fetch(targetUrl, {
+    const fetchOpts: RequestInit & { duplex?: 'half' } = {
       method,
       headers: forwardHeaders,
-      body:
-        method !== 'GET' && method !== 'HEAD' && chunks.length > 0
-          ? new Uint8Array(Buffer.concat(chunks))
-          : undefined,
+      body: fetchBody,
       redirect: 'manual',
       signal: controller.signal,
-    });
+    };
+    if (fetchBody && typeof (fetchBody as { getReader?: unknown }).getReader === 'function') {
+      fetchOpts.duplex = 'half';
+    }
+    response = await fetch(targetUrl, fetchOpts);
   } finally {
     clearTimeout(headerTimer);
-    req.off('close', onClientClose);
+    res.off('close', onClientClose);
   }
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -2559,7 +2764,10 @@ async function streamPreviewHttpProxy(
   const needsTextRewrite =
     method !== 'HEAD' &&
     Boolean(cleanPrefix) &&
-    (contentType.includes('text/html') || contentType.includes('text/css'));
+    (contentType.includes('text/html') ||
+      contentType.includes('text/css') ||
+      contentType.includes('javascript') ||
+      contentType.includes('ecmascript'));
   const needsPortErrorCheck =
     Boolean(options?.notOpenHtmlPort) &&
     response.status === 502 &&
@@ -2641,7 +2849,18 @@ async function streamPreviewHttpProxy(
           }
         }
         if (!res.writableEnded) {
-          res.write(Buffer.from(value));
+          const canContinue = res.write(Buffer.from(value));
+          if (!canContinue && !clientClosed) {
+            await new Promise<void>((resolve) => {
+              const doneDrain = () => {
+                res.off('drain', doneDrain);
+                res.off('close', doneDrain);
+                resolve();
+              };
+              res.once('drain', doneDrain);
+              res.once('close', doneDrain);
+            });
+          }
         }
       }
     }
@@ -2768,8 +2987,9 @@ function looksLikeShellProcess(entry: {
     '-sh',
     '-zsh',
   ]);
-  if (args.includes('-i')) return candidates.has(base) || base.startsWith('-');
-  return false;
+  if (!candidates.has(base) && !base.startsWith('-')) return false;
+  if (args.includes('-i') || args.includes('-l') || args.includes('--login')) return true;
+  return !args.some((a) => !a.startsWith('-'));
 }
 
 async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
@@ -2954,9 +3174,12 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
         listeners: new Set(),
         handle: null,
       };
+      await ensureWorkspaceReady(session.sandbox).catch(() => undefined);
       const envMap = await readSandboxEnvMap(session.sandbox).catch(() => new Map<string, string>());
       const ptyEnvs: Record<string, string> = {
         ...Object.fromEntries(envMap),
+        VIRTUAL_ENV: '/home/user/.venv',
+        PATH: '/home/user/.venv/bin:/home/user/.local/bin:/home/user/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         PYTHONPATH: DEVICE_BRIDGE_ROOT,
         DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
       };
@@ -3158,12 +3381,15 @@ async function startRunState(
   const pidFile = buildWorkspaceRunPidFile(workspaceId);
   const quotedPidFile = shellQuote(pidFile);
   const wrappedCommand = `${RUNTIME_PATH_PREFIX}
+${ENSURE_SHELL_PROFILE_SNIPPET}
+[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1 || true
+${RUNTIME_PATH_PREFIX}
 echo $$ > ${quotedPidFile}
 trap 'rm -f ${quotedPidFile}' EXIT
 set -a; [ -f .env ] && . ./.env; set +a
 ${command}`;
   const handle = await session.sandbox.commands.run(
-    `bash -lc ${shellQuote(wrappedCommand)}`,
+    `setsid bash -c ${shellQuote(wrappedCommand)}`,
     {
       cwd: WORKSPACE_ROOT,
       timeoutMs: 0,
@@ -3241,7 +3467,6 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
   }
 
   let attached: ActiveRunState | null = null;
-  let busy = false;
 
   const attachSocket = (state: ActiveRunState, offset = 0) => {
     attached = state;
@@ -3313,7 +3538,7 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
         const pidFile = buildWorkspaceRunPidFile(workspaceId);
         void runSandboxCommand(
           session.sandbox,
-          `sh -lc 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) pkill -TERM -P "$RP" >/dev/null 2>&1 || true; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
+          `sh -c 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) PGID=$(ps -o pgid= -p "$RP" 2>/dev/null | tr -d " "); if [ -n "$PGID" ]; then kill -TERM -"$PGID" >/dev/null 2>&1 || true; fi; pkill -TERM -P "$RP" >/dev/null 2>&1 || true; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
           WORKSPACE_ROOT,
           10_000,
         )
@@ -3325,7 +3550,6 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
       return;
     }
 
-    if (busy) return;
     const processMessage = async () => {
       if (parsed && parsed.type === 'attach') {
         const state = activeRuns.get(workspaceId) ?? null;
@@ -3356,6 +3580,13 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
         }
         return;
       }
+      if (command.length > 4000) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'stderr', data: 'Command exceeds 4000 characters limit.\n' }));
+          ws.send(JSON.stringify({ type: 'exit', code: 1 }));
+        }
+        return;
+      }
 
       try {
         let state = activeRuns.get(workspaceId) ?? null;
@@ -3365,6 +3596,13 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
             : 0;
         if (state && state.status === 'running' && state.command !== command) {
           state.listeners.clear();
+          const pidFile = buildWorkspaceRunPidFile(workspaceId);
+          await runSandboxCommand(
+            session.sandbox,
+            `sh -c 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) PGID=$(ps -o pgid= -p "$RP" 2>/dev/null | tr -d " "); if [ -n "$PGID" ]; then kill -TERM -"$PGID" >/dev/null 2>&1 || true; fi; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
+            WORKSPACE_ROOT,
+            10_000,
+          ).catch(() => undefined);
           await state.handle.kill().catch(() => undefined);
           if (activeRuns.get(workspaceId) === state) {
             activeRuns.delete(workspaceId);
@@ -3391,10 +3629,14 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
         }
       }
     };
-    busy = true;
-    void processMessage().finally(() => {
-      busy = false;
+    const prevChain = inFlightRunByWorkspaceId.get(workspaceId) ?? Promise.resolve();
+    const nextChain = prevChain.catch(() => undefined).then(processMessage);
+    const tracked = nextChain.finally(() => {
+      if (inFlightRunByWorkspaceId.get(workspaceId) === tracked) {
+        inFlightRunByWorkspaceId.delete(workspaceId);
+      }
     });
+    inFlightRunByWorkspaceId.set(workspaceId, tracked);
   };
 
   onReadyMessage = handleMsg;
@@ -3492,6 +3734,12 @@ async function handlePreviewWsProxy(
       : undefined;
 
   const headers: Record<string, string> = {};
+  if (typeof incomingHeaders.cookie === 'string' && incomingHeaders.cookie) {
+    headers.cookie = incomingHeaders.cookie;
+  }
+  if (typeof incomingHeaders.origin === 'string' && incomingHeaders.origin) {
+    headers.origin = incomingHeaders.origin;
+  }
   if (session.sandbox.trafficAccessToken) {
     headers['e2b-traffic-access-token'] = session.sandbox.trafficAccessToken;
   }
@@ -3648,8 +3896,8 @@ function parseEnvContent(raw: string): Map<string, string> {
       while (idx < len && raw[idx] !== '\n') idx += 1;
       continue;
     }
-    if (raw.startsWith('export ', idx)) {
-      idx += 7;
+    if (raw.startsWith('export', idx) && (raw[idx + 6] === ' ' || raw[idx + 6] === '\t')) {
+      idx += 6;
       while (idx < len && (raw[idx] === ' ' || raw[idx] === '\t')) idx += 1;
     }
     const keyStart = idx;
@@ -3727,7 +3975,7 @@ function formatEnvValue(val: string): string {
       .replace(/"/g, '\\"')
       .replace(/\$/g, '\\$')
       .replace(/`/g, '\\`')
-      .replace(/\r\n|\r|\n/g, '\\n');
+      .replace(/\r\n?/g, '\n');
     return `"${escaped}"`;
   }
   if (/[\s#"'\\$=]/.test(val)) {
@@ -3757,16 +4005,28 @@ async function stopDeploymentProcessSafe(
   sandbox: WorkspaceSession['sandbox'],
   pid: number,
   expectedHint?: string,
+  expectedDeployId?: string,
 ): Promise<void> {
-  const hint = expectedHint ? expectedHint.replace(/[^a-zA-Z0-9._-]/g, '') : '';
+  const hint = expectedHint ? expectedHint.replace(/[^a-zA-Z0-9._/-]/g, '') : '';
+  const deployId = expectedDeployId ? expectedDeployId.replace(/[^a-zA-Z0-9_-]/g, '') : '';
   const script = [
     `if kill -0 ${pid} 2>/dev/null; then`,
+    `  MATCH=0`,
+    deployId
+      ? `  if tr '\\0' '\\n' < /proc/${pid}/environ 2>/dev/null | grep -Fqx ${shellQuote(`WS_DEPLOY_ID=${deployId}`)}; then MATCH=1; fi`
+      : '',
     hint
-      ? `  CMD="$(ps -o args= -p ${pid} 2>/dev/null || true)"; PGID="$(ps -o pgid= -p ${pid} 2>/dev/null | tr -d ' ')"; if [ -n "$CMD" ]; then if [ "$PGID" = "${pid}" ]; then kill -TERM -${pid} 2>/dev/null || true; else kill -TERM ${pid} 2>/dev/null || true; fi; fi`
-      : `  PGID="$(ps -o pgid= -p ${pid} 2>/dev/null | tr -d ' ')"; if [ "$PGID" = "${pid}" ]; then kill -TERM -${pid} 2>/dev/null || true; else kill -TERM ${pid} 2>/dev/null || true; fi`,
+      ? `  FD1=$(readlink -f /proc/${pid}/fd/1 2>/dev/null || true); FD2=$(readlink -f /proc/${pid}/fd/2 2>/dev/null || true); CMD=$(ps -o args= -p ${pid} 2>/dev/null || true); BASE=$(basename ${shellQuote(hint)}); if [ "$FD1" = ${shellQuote(hint)} ] || [ "$FD2" = ${shellQuote(hint)} ] || echo "$CMD" | grep -Fq "$BASE"; then MATCH=1; fi`
+      : `  MATCH=1`,
+    `  if [ "$MATCH" = "1" ]; then`,
+    `    PGID="$(ps -o pgid= -p ${pid} 2>/dev/null | tr -d ' ')"`,
+    `    if [ "$PGID" = "${pid}" ]; then kill -TERM -${pid} 2>/dev/null || true; else kill -TERM ${pid} 2>/dev/null || true; fi`,
+    `  fi`,
     'fi',
-  ].join('\n');
-  await runSandboxCommand(sandbox, `sh -lc ${shellQuote(script)}`, WORKSPACE_ROOT, 10_000).catch(
+  ]
+    .filter(Boolean)
+    .join('\n');
+  await runSandboxCommand(sandbox, `sh -c ${shellQuote(script)}`, WORKSPACE_ROOT, 10_000).catch(
     () => undefined,
   );
 }
@@ -3867,7 +4127,7 @@ ${buildCommand}`;
   const stoppedOldRecords: WorkspaceDeploymentRecord[] = [];
   for (const prev of previousLiveForSlugOrPort) {
     if (prev.pid) {
-      await stopDeploymentProcessSafe(session.sandbox, prev.pid, prev.logPath);
+      await stopDeploymentProcessSafe(session.sandbox, prev.pid, prev.logPath, prev.id);
       stoppedOldRecords.push(prev);
     }
   }
@@ -3879,6 +4139,7 @@ ${buildCommand}`;
   const launchScript = `${RUNTIME_PATH_PREFIX}
 set -a; [ -f .env ] && . ./.env; set +a
 export PORT=${port}
+export WS_DEPLOY_ID=${shellQuote(deployId)}
 setsid nohup bash -lc ${shellQuote(effectiveRun)} > ${shellQuote(logPath)} 2>&1 < /dev/null &
 PID=$!
 echo "$PID"
@@ -3913,7 +4174,7 @@ tail -n 60 ${shellQuote(logPath)} 2>/dev/null || true`;
   const aliveRes = pid
     ? await runSandboxCommand(
         session.sandbox,
-        `sh -lc 'kill -0 ${pid} 2>/dev/null && echo ALIVE || echo DEAD'`,
+        `sh -c 'kill -0 ${pid} 2>/dev/null && echo ALIVE || echo DEAD'`,
         WORKSPACE_ROOT,
         5_000,
       )
@@ -3983,7 +4244,7 @@ async function stopWorkspaceDeployment(workspaceId: string, deployId: string) {
   }
   const session = await getOrAwakeSession(workspaceId);
   if (rec.pid) {
-    await stopDeploymentProcessSafe(session.sandbox, rec.pid, rec.logPath);
+    await stopDeploymentProcessSafe(session.sandbox, rec.pid, rec.logPath, rec.id);
   }
   rec.status = 'Stopped';
   saveDeploymentsIndex();
@@ -3996,8 +4257,19 @@ async function getDeploymentLogs(workspaceId: string, deployId: string) {
     throw new HttpStatusError(404, 'Deployment not found.');
   }
   const session = await getOrAwakeSession(workspaceId);
-  const checkCmd = `echo "__PID_CHECK__:$(if [ -n '${rec.pid ?? ''}' ] && kill -0 '${rec.pid ?? ''}' 2>/dev/null; then echo ALIVE; else echo DEAD; fi)"
-tail -n 120 ${shellQuote(rec.logPath)} 2>/dev/null || true`;
+  const pidStr = rec.pid ? String(rec.pid) : '';
+  const checkCmd = [
+    `ALIVE=DEAD`,
+    pidStr
+      ? `if kill -0 ${pidStr} 2>/dev/null; then`
+      : 'if false; then',
+    `  FD1=$(readlink -f /proc/${pidStr || '0'}/fd/1 2>/dev/null || true)`,
+    `  FD2=$(readlink -f /proc/${pidStr || '0'}/fd/2 2>/dev/null || true)`,
+    `  if tr '\\0' '\\n' < /proc/${pidStr || '0'}/environ 2>/dev/null | grep -Fqx ${shellQuote(`WS_DEPLOY_ID=${rec.id}`)} || [ "$FD1" = ${shellQuote(rec.logPath)} ] || [ "$FD2" = ${shellQuote(rec.logPath)} ]; then ALIVE=ALIVE; fi`,
+    `fi`,
+    `echo "__PID_CHECK__:$ALIVE"`,
+    `tail -n 120 ${shellQuote(rec.logPath)} 2>/dev/null || true`,
+  ].join('\n');
   const res = await runSandboxCommand(
     session.sandbox,
     `bash -lc ${shellQuote(checkCmd)}`,
@@ -4089,7 +4361,10 @@ find ${shellQuote(WORKSPACE_ROOT)} -maxdepth 3 -type f \\( -name "*.db" -o -name
 
 async function provisionWorkspaceDatabase(workspaceId: string) {
   const session = await getOrAwakeSession(workspaceId);
-  const generatedPassword = crypto.randomBytes(18).toString('base64url');
+  const existingEnv = await readSandboxEnvMap(session.sandbox);
+  const existingPassword = existingEnv.get('PGPASSWORD')?.trim() || '';
+  const hasExistingPassword = Boolean(existingPassword);
+  const effectivePassword = existingPassword || crypto.randomBytes(18).toString('base64url');
   const dbUser = 'workspace_user';
   const dbName = 'workspace';
 
@@ -4150,13 +4425,12 @@ fi
   }
 
   const sqlInitFile = `/tmp/.ws_pg_init_${crypto.randomUUID()}.sql`;
-  const escapedPass = generatedPassword.replace(/'/g, "''");
+  const escapedPass = effectivePassword.replace(/'/g, "''");
   const initSql = `DO $$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${dbUser}') THEN
     CREATE ROLE ${dbUser} WITH LOGIN PASSWORD '${escapedPass}';
-  ELSE
-    ALTER ROLE ${dbUser} WITH PASSWORD '${escapedPass}';
+  ${hasExistingPassword ? '' : `ELSE\n    ALTER ROLE ${dbUser} WITH PASSWORD '${escapedPass}';`}
   END IF;
 END
 $$;
@@ -4168,7 +4442,7 @@ GRANT ALL PRIVILEGES ON DATABASE ${dbName} TO ${dbUser};
   const roleRes = await runSandboxCommand(
     session.sandbox,
     `bash -lc ${shellQuote(
-      `${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; PG_OWNER="$(id -un)"; if [ -f "$HOME/.postgres-data/PG_VERSION" ] || ! id -u postgres >/dev/null 2>&1; then psql -h 127.0.0.1 -p 5432 -U "$PG_OWNER" -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)} || psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; else $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}" || psql -h 127.0.0.1 -p 5432 -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; fi; RC=$?; rm -f ${shellQuote(sqlInitFile)}; exit $RC`,
+      `${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; PG_OWNER="$(id -un)"; if [ -f "$HOME/.postgres-data/PG_VERSION" ] || ! id -u postgres >/dev/null 2>&1; then psql -h 127.0.0.1 -p 5432 -U "$PG_OWNER" -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)} || psql -h /tmp -p 5432 -U "$PG_OWNER" -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; else $SUDO su - postgres -c "psql -v ON_ERROR_STOP=1 -f ${sqlInitFile}" || psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -f ${shellQuote(sqlInitFile)}; fi; RC=$?; rm -f ${shellQuote(sqlInitFile)}; exit $RC`,
     )}`,
     WORKSPACE_ROOT,
     30_000,
@@ -4189,19 +4463,19 @@ GRANT ALL PRIVILEGES ON DATABASE ${dbName} TO ${dbUser};
   await runSandboxCommand(
     session.sandbox,
     `bash -lc ${shellQuote(
-      `${RUNTIME_PATH_PREFIX} if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet psycopg2-binary >/dev/null 2>&1 || true; fi`,
+      `${RUNTIME_PATH_PREFIX} if [ -x "$HOME/.venv/bin/python3" ] && command -v uv >/dev/null 2>&1; then uv pip install --python "$HOME/.venv/bin/python3" --quiet psycopg2-binary >/dev/null 2>&1 || true; elif [ -x "$HOME/.venv/bin/python3" ] && "$HOME/.venv/bin/python3" -m pip --version >/dev/null 2>&1; then "$HOME/.venv/bin/python3" -m pip install -q psycopg2-binary >/dev/null 2>&1 || true; elif command -v uv >/dev/null 2>&1; then uv pip install --system --break-system-packages --quiet psycopg2-binary >/dev/null 2>&1 || uv pip install --system --quiet psycopg2-binary >/dev/null 2>&1 || true; fi`,
     )}`,
     WORKSPACE_ROOT,
     60_000,
   ).catch(() => undefined);
 
-  const databaseUrl = `postgresql://${dbUser}:${encodeURIComponent(generatedPassword)}@127.0.0.1:5432/${dbName}`;
+  const databaseUrl = `postgresql://${dbUser}:${encodeURIComponent(effectivePassword)}@127.0.0.1:5432/${dbName}`;
   const envUpdates: Record<string, string> = {
     DATABASE_URL: databaseUrl,
     PGHOST: '127.0.0.1',
     PGPORT: '5432',
     PGUSER: dbUser,
-    PGPASSWORD: generatedPassword,
+    PGPASSWORD: effectivePassword,
     PGDATABASE: dbName,
   };
   await upsertSandboxEnvVars(session.sandbox, envUpdates);
@@ -4303,6 +4577,7 @@ SELECT json_build_object(
         c.table_name AS name,
         c.table_schema AS schema,
         COALESCE(
+          (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', c.table_schema, c.table_name), false, true, '')))[1]::text::bigint,
           NULLIF(s.n_live_tup, 0),
           CASE WHEN cl.reltuples >= 0 THEN cl.reltuples::bigint ELSE 0 END,
           0
@@ -4323,8 +4598,10 @@ SELECT json_build_object(
         ON n.nspname = c.table_schema
       LEFT JOIN pg_class cl
         ON cl.relnamespace = n.oid AND cl.relname = c.table_name AND cl.relkind = 'r'
-      WHERE c.table_schema = 'public' AND c.table_type = 'BASE TABLE'
-      ORDER BY c.table_name
+      WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
+        AND c.table_schema NOT LIKE 'pg_toast%'
+        AND c.table_type = 'BASE TABLE'
+      ORDER BY c.table_schema, c.table_name
     ) t
   ), '[]'::json)
 )::text;
@@ -4466,15 +4743,169 @@ else:
     );
   }
 
+  const nullSentinel = `__WS_SQL_NULL_${crypto.randomBytes(12).toString('hex')}__`;
   const sqlFile = `/tmp/.ws_pg_q_${crypto.randomUUID()}.sql`;
   const pyFile = `/tmp/.ws_pg_run_${crypto.randomUUID()}.py`;
   await session.sandbox.files.write(sqlFile, trimmedSql);
   await session.sandbox.files.write(
     pyFile,
     `
-import csv, io, json, os, re, subprocess, sys
+import csv, datetime, decimal, io, json, math, os, re, subprocess, sys
 sql_path = sys.argv[1]
-NULL_SENTINEL = "__WS_SQL_NULL_7f9a2d__"
+NULL_SENTINEL = ${JSON.stringify(nullSentinel)}
+
+def safe_pg_val(v):
+    if v is None:
+        return None
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(v).hex()
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return str(v)
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, decimal.Decimal):
+        return str(v)
+    if isinstance(v, (dict, list, bool, int, float, str)):
+        return v
+    return str(v)
+
+def split_pg_statements(sql_text):
+    stmts = []
+    buf = []
+    i = 0
+    n = len(sql_text)
+    in_sq = False
+    in_dq = False
+    in_lc = False
+    in_bc = False
+    dollar_tag = None
+    while i < n:
+        ch = sql_text[i]
+        nxt = sql_text[i + 1] if i + 1 < n else ""
+        if in_lc:
+            buf.append(ch)
+            if ch == "\\n":
+                in_lc = False
+            i += 1
+            continue
+        if in_bc:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_bc = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if dollar_tag is not None:
+            if sql_text.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if in_sq:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_lc = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_bc = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            m = re.match(r"\\$[A-Za-z_0-9]*\\$", sql_text[i:])
+            if m:
+                dollar_tag = m.group(0)
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
+        if ch == ";":
+            s = "".join(buf).strip()
+            if s:
+                stmts.append(s)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+with open(sql_path, "r", encoding="utf-8") as f:
+    sql_text = f.read()
+
+try:
+    import psycopg2
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    conn.autocommit = False
+    try:
+        cur = conn.cursor()
+        stmts = split_pg_statements(sql_text)
+        last_cols = []
+        last_rows = []
+        total_affected = 0
+        for stmt in stmts:
+            cur.execute(stmt)
+            if cur.description:
+                last_cols = [d[0] for d in cur.description]
+                raw_rows = cur.fetchmany(500)
+                last_rows = [{k: safe_pg_val(v) for k, v in zip(last_cols, r)} for r in raw_rows]
+            else:
+                last_cols = []
+                last_rows = []
+                if cur.rowcount is not None and cur.rowcount >= 0:
+                    total_affected += cur.rowcount
+        conn.commit()
+        if last_cols:
+            print(json.dumps({"columns": last_cols, "rows": last_rows, "rowCount": len(last_rows), "message": f"{len(last_rows)} row(s) returned"}, allow_nan=False))
+        else:
+            print(json.dumps({"columns": [], "rows": [], "rowCount": total_affected, "message": f"Query executed ({total_affected} row(s) affected)"}, allow_nan=False))
+    except Exception as exc:
+        conn.rollback()
+        sys.stderr.write(str(exc))
+        sys.exit(1)
+    finally:
+        conn.close()
+    sys.exit(0)
+except ImportError:
+    pass
+
 proc = subprocess.run(
     ["psql", os.environ["DATABASE_URL"], "-v", "ON_ERROR_STOP=1", f"--pset=null={NULL_SENTINEL}", "--csv", "-f", sql_path],
     capture_output=True, text=True
@@ -4486,15 +4917,23 @@ out = proc.stdout.strip()
 if not out:
     print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "Query executed successfully."}))
     sys.exit(0)
-lines = [l.strip() for l in out.splitlines() if l.strip()]
 cmd_tag_re = re.compile(r"^(CREATE|INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|ANALYZE|VACUUM|COPY|SET|COMMENT|DO|DISCARD|LOCK|MERGE|REFRESH|REINDEX|SECURITY|UNLISTEN|NOTIFY|LISTEN)\\b")
-if lines and all(cmd_tag_re.match(l) for l in lines):
-    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "; ".join(lines)}))
+raw_lines = out.splitlines()
+filtered_lines = []
+tag_lines = []
+for ln in raw_lines:
+    stripped = ln.strip()
+    if stripped and cmd_tag_re.match(stripped) and "," not in stripped:
+        tag_lines.append(stripped)
+    elif stripped or filtered_lines:
+        filtered_lines.append(ln)
+if not filtered_lines:
+    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "; ".join(tag_lines) or "OK"}))
     sys.exit(0)
-reader = csv.reader(io.StringIO(out))
+reader = csv.reader(io.StringIO("\\n".join(filtered_lines)))
 all_rows = list(reader)
 if not all_rows:
-    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "OK"}))
+    print(json.dumps({"columns": [], "rows": [], "rowCount": 0, "message": "; ".join(tag_lines) or "OK"}))
     sys.exit(0)
 cols = all_rows[0]
 data_rows = []
@@ -4547,9 +4986,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const MAX_AGENT_FILES = 30;
 const MAX_HISTORY_MESSAGES = 12;
 
+app.use('/api/ide-state', express.text({ type: 'text/*', limit: '100mb' }));
+app.use('/api/ide-state', express.json({ limit: '100mb' }));
 app.use('/api', express.json({ limit: '4mb' }));
-app.use('/apps', express.raw({ type: () => true, limit: '20mb' }));
-app.use('/preview-proxy', express.raw({ type: () => true, limit: '20mb' }));
 
 let cachedApiKey = '';
 let cachedAiClient: GoogleGenAI | null = null;
@@ -4689,10 +5128,10 @@ async function snapshotWorkspacePackages(
     `cat ${shellQuote(`${WORKSPACE_ROOT}/.workspace-installed-packages`)} 2>/dev/null || true`,
     'echo "===PIP_USER==="',
     'python3 -m pip list --user --format=freeze 2>/dev/null | head -n 200 || true',
-    'echo "===PIP_SYS==="',
-    'python3 -m pip list --format=freeze 2>/dev/null | head -n 200 || true',
+    'echo "===PIP_REQ==="',
+    `cat ${shellQuote(`${WORKSPACE_ROOT}/requirements.txt`)} 2>/dev/null | head -n 200 || true`,
     'echo "===UV_PIP==="',
-    'uv pip list --format=freeze 2>/dev/null | head -n 200 || true',
+    'if [ -n "$VIRTUAL_ENV" ]; then uv pip list --format=freeze 2>/dev/null | head -n 200 || true; fi',
     'echo "===NPM_DEPS==="',
     `node -e "try{const p=require('${WORKSPACE_ROOT}/package.json');console.log(Object.keys({...p.dependencies,...p.devDependencies}).join('\\n'))}catch{}" 2>/dev/null || true`,
     'echo "===NPM_GLOBAL==="',
@@ -4705,7 +5144,7 @@ async function snapshotWorkspacePackages(
 
   const probe = await runSandboxCommand(
     session.sandbox,
-    `sh -lc ${shellQuote(probeScript)}`,
+    `sh -c ${shellQuote(probeScript)}`,
     WORKSPACE_ROOT,
     25_000,
   );
@@ -4744,7 +5183,7 @@ async function snapshotWorkspacePackages(
     .map((x) => x.replace(/^(?:pip|uv|\d+(?:\.\d+)*|unknown):/i, '').trim())
     .filter((x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'));
   const userPip = filterPythonFreeze(sections['===PIP_USER===']);
-  const sysPip = filterPythonFreeze(sections['===PIP_SYS===']);
+  const reqPip = filterPythonFreeze(sections['===PIP_REQ===']);
   const uvPip = filterPythonFreeze(sections['===UV_PIP===']);
   const npmLocal = (sections['===NPM_DEPS==='] || []).filter(
     (x) => x && SAFE_PACKAGE_REGEX.test(x) && !x.startsWith('-'),
@@ -4764,7 +5203,7 @@ async function snapshotWorkspacePackages(
     .map((r) => r.id);
 
   const manifest: PersistedPackageManifest = {
-    pip: mergeStringLists(prev.pip, [...markerPip, ...userPip, ...sysPip]),
+    pip: mergeStringLists(prev.pip, [...markerPip, ...userPip, ...reqPip]),
     uv: mergeStringLists(prev.uv, uvPip),
     npm: mergeStringLists(prev.npm, [...npmLocal, ...npmGlobal]),
     cargo: mergeStringLists(prev.cargo, cargoDeps),
@@ -4883,9 +5322,10 @@ async function restoreWorkspacePackages(
       if (batch.length === 0) continue;
       try {
         const res = await installWorkspacePackages(workspaceId, m.id, batch);
-        if (res.exit_code === 0) {
-          restored[m.id] = (restored[m.id] ?? 0) + batch.length;
-        } else {
+        if (res.packages.length > 0) {
+          restored[m.id] = (restored[m.id] ?? 0) + res.packages.length;
+        }
+        if (res.exit_code !== 0 || res.packages.length < batch.length) {
           errors.push(
             `${m.id}: ${res.stderr.trim().slice(0, 200) || 'telepítés sikertelen'}`,
           );
@@ -5045,14 +5485,14 @@ function scrubGitSecrets(text: string, token?: string): string {
 async function ensureGitAvailable(sandbox: Sandbox): Promise<void> {
   const probe = await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} command -v git >/dev/null 2>&1'`,
+    `sh -c ${shellQuote(`${RUNTIME_PATH_PREFIX} command -v git >/dev/null 2>&1`)}`,
     WORKSPACE_ROOT,
     10_000,
   );
   if (probe.exitCode === 0) return;
   const installRes = await runSandboxCommand(
     sandbox,
-    `sh -lc '${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.git; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else echo "Nem található csomagkezelő a git telepítéséhez" >&2; exit 1; fi'`,
+    `sh -c ${shellQuote(`${RUNTIME_PATH_PREFIX} SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if command -v nix-env >/dev/null 2>&1; then nix-env -iA nixpkgs.git; elif command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else echo "Nem található csomagkezelő a git telepítéséhez" >&2; exit 1; fi`)}`,
     WORKSPACE_ROOT,
     180_000,
   );
@@ -5108,7 +5548,7 @@ async function runGitCommand(
     ];
     const res = await runSandboxCommand(
       sandbox,
-      `sh -lc ${shellQuote(setupLines.join('\n'))}`,
+      `sh -c ${shellQuote(setupLines.join('\n'))}`,
       cwd,
       timeoutMs,
     );
@@ -5122,7 +5562,7 @@ async function runGitCommand(
   const lines = [RUNTIME_PATH_PREFIX, ...envExports, gitCmd];
   return runSandboxCommand(
     sandbox,
-    `sh -lc ${shellQuote(lines.join('\n'))}`,
+    `sh -c ${shellQuote(lines.join('\n'))}`,
     cwd,
     timeoutMs,
   );
@@ -5134,6 +5574,8 @@ async function ensureWorkspaceGitignore(sandbox: Sandbox): Promise<void> {
     '.env.local',
     '.workspace-installed-packages',
     '.workspace-state/',
+    '.device_bridge/',
+    '.shortcut_inputs/',
   ];
   const giPath = `${WORKSPACE_ROOT}/.gitignore`;
   let existing = '';
@@ -5329,7 +5771,7 @@ async function getGitDiff(
           (content.length > 0 && replacementChars / content.length > 0.1)
         ) {
           return {
-            diff: `Binary file a/dev/null and b/${safePath} differ`,
+            diff: `Binary file /dev/null and b/${safePath} differ`,
             truncated: false,
           };
         }
@@ -5458,8 +5900,911 @@ async function getGitBranches(workspaceId: string) {
   return { local, remote };
 }
 
+const VALID_IDE_APP_FIELDS = new Set<string>([
+  'files',
+  'secrets',
+  'workflows',
+  'chats',
+  'deployments',
+  'tabs',
+  'activeTabId',
+  'activeFileName',
+  'activeChatId',
+  'cloudWorkspaceId',
+  'previewPort',
+  'previewSourceMode',
+]);
+const deletedIdeAppIds = new Set<string>();
+let ideDbInstance: DatabaseSync | null = null;
+
+function getIdeDb(): DatabaseSync {
+  if (ideDbInstance) return ideDbInstance;
+  const db = new DatabaseSync(IDE_STATE_DB_FILE);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS ide_meta (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ide_apps (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL,
+      template TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      last_opened_at INTEGER NOT NULL,
+      file_count INTEGER NOT NULL,
+      languages_json TEXT NOT NULL,
+      cloud_workspace_id TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS ide_app_kv (
+      app_id TEXT NOT NULL,
+      field TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (app_id, field)
+    );
+  `);
+  ideDbInstance = db;
+  return db;
+}
+
+function withIdeDbTransaction<T>(fn: (db: DatabaseSync) => T): T {
+  const db = getIdeDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn(db);
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+    }
+    throw err;
+  }
+}
+
+function parseJsonSafe(raw: string, fallback: unknown = undefined): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeIdeAppFieldName(rawField: string): string | null {
+  const trimmed = rawField.trim();
+  if (trimmed === 'previewMode') return 'previewSourceMode';
+  return VALID_IDE_APP_FIELDS.has(trimmed) ? trimmed : null;
+}
+
+function upsertIdeAppRow(
+  db: DatabaseSync,
+  rawApp: Record<string, unknown>,
+  sortOrder?: number,
+): void {
+  const id = typeof rawApp.id === 'string' ? rawApp.id.trim() : '';
+  if (!id || deletedIdeAppIds.has(id)) return;
+  const now = Date.now();
+  const name = typeof rawApp.name === 'string' && rawApp.name.trim() ? rawApp.name : 'Alkalmazás';
+  const description = typeof rawApp.description === 'string' ? rawApp.description : '';
+  const template = typeof rawApp.template === 'string' && rawApp.template ? rawApp.template : 'blank';
+  const createdAt = typeof rawApp.createdAt === 'number' && Number.isFinite(rawApp.createdAt) ? rawApp.createdAt : now;
+  const updatedAt = typeof rawApp.updatedAt === 'number' && Number.isFinite(rawApp.updatedAt) ? rawApp.updatedAt : now;
+  const lastOpenedAt =
+    typeof rawApp.lastOpenedAt === 'number' && Number.isFinite(rawApp.lastOpenedAt)
+      ? rawApp.lastOpenedAt
+      : updatedAt;
+  const fileCount = typeof rawApp.fileCount === 'number' && Number.isFinite(rawApp.fileCount) ? rawApp.fileCount : 0;
+  const languages = Array.isArray(rawApp.languages)
+    ? rawApp.languages.filter((x): x is string => typeof x === 'string')
+    : [];
+  const cloudWorkspaceId =
+    typeof rawApp.cloudWorkspaceId === 'string' && rawApp.cloudWorkspaceId.trim()
+      ? rawApp.cloudWorkspaceId.trim()
+      : null;
+
+  if (typeof sortOrder === 'number') {
+    db.prepare(
+      `INSERT INTO ide_apps (id, name, description, template, created_at, updated_at, last_opened_at, file_count, languages_json, cloud_workspace_id, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         description = excluded.description,
+         template = excluded.template,
+         updated_at = excluded.updated_at,
+         last_opened_at = excluded.last_opened_at,
+         file_count = excluded.file_count,
+         languages_json = excluded.languages_json,
+         cloud_workspace_id = excluded.cloud_workspace_id,
+         sort_order = excluded.sort_order`,
+    ).run(
+      id,
+      name,
+      description,
+      template,
+      createdAt,
+      updatedAt,
+      lastOpenedAt,
+      fileCount,
+      JSON.stringify(languages),
+      cloudWorkspaceId,
+      sortOrder,
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO ide_apps (id, name, description, template, created_at, updated_at, last_opened_at, file_count, languages_json, cloud_workspace_id, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         description = excluded.description,
+         template = excluded.template,
+         updated_at = excluded.updated_at,
+         last_opened_at = excluded.last_opened_at,
+         file_count = excluded.file_count,
+         languages_json = excluded.languages_json,
+         cloud_workspace_id = excluded.cloud_workspace_id`,
+    ).run(
+      id,
+      name,
+      description,
+      template,
+      createdAt,
+      updatedAt,
+      lastOpenedAt,
+      fileCount,
+      JSON.stringify(languages),
+      cloudWorkspaceId,
+    );
+  }
+}
+
+function writeIdeSnapshotFields(
+  db: DatabaseSync,
+  appId: string,
+  fieldsObj: Record<string, unknown>,
+  now = Date.now(),
+): void {
+  const upsertKv = db.prepare(
+    `INSERT INTO ide_app_kv (app_id, field, value_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(app_id, field) DO UPDATE SET
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`,
+  );
+  const deleteKv = db.prepare(`DELETE FROM ide_app_kv WHERE app_id = ? AND field = ?`);
+
+  for (const [rawKey, val] of Object.entries(fieldsObj)) {
+    const field = normalizeIdeAppFieldName(rawKey);
+    if (!field || val === undefined) continue;
+    if (field === 'cloudWorkspaceId') {
+      const cleanWs = typeof val === 'string' && val.trim() ? val.trim() : null;
+      if (cleanWs === null) {
+        deleteKv.run(appId, field);
+      } else {
+        upsertKv.run(appId, field, JSON.stringify(cleanWs), now);
+      }
+      db.prepare(`UPDATE ide_apps SET cloud_workspace_id = ? WHERE id = ?`).run(cleanWs, appId);
+    } else {
+      upsertKv.run(appId, field, JSON.stringify(val), now);
+    }
+  }
+}
+
+function readIdeBootstrapPayload() {
+  const db = getIdeDb();
+  const metaRows = db.prepare(`SELECT key, value_json FROM ide_meta`).all() as Array<{
+    key: string;
+    value_json: string;
+  }>;
+  const metaMap: Record<string, unknown> = {};
+  for (const row of metaRows) {
+    metaMap[row.key] = parseJsonSafe(row.value_json);
+  }
+
+  const appRows = db
+    .prepare(
+      `SELECT id, name, description, template, created_at, updated_at, last_opened_at, file_count, languages_json, cloud_workspace_id
+       FROM ide_apps
+       ORDER BY sort_order ASC, last_opened_at DESC, created_at DESC`,
+    )
+    .all() as Array<{
+    id: string;
+    name: string;
+    description: string;
+    template: string;
+    created_at: number;
+    updated_at: number;
+    last_opened_at: number;
+    file_count: number;
+    languages_json: string;
+    cloud_workspace_id: string | null;
+  }>;
+
+  const apps = appRows.map((r) => {
+    const parsedLangs = parseJsonSafe(r.languages_json, []);
+    return {
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      template: r.template,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      lastOpenedAt: r.last_opened_at,
+      fileCount: r.file_count,
+      languages: Array.isArray(parsedLangs)
+        ? parsedLangs.filter((x): x is string => typeof x === 'string')
+        : [],
+      cloudWorkspaceId: r.cloud_workspace_id ?? null,
+    };
+  });
+
+  const kvRows = db.prepare(`SELECT app_id, field, value_json FROM ide_app_kv`).all() as Array<{
+    app_id: string;
+    field: string;
+    value_json: string;
+  }>;
+  const snapshots: Record<string, Record<string, unknown>> = {};
+  for (const row of kvRows) {
+    const field = normalizeIdeAppFieldName(row.field);
+    if (!field) continue;
+    if (!snapshots[row.app_id]) {
+      snapshots[row.app_id] = {};
+    }
+    snapshots[row.app_id]![field] = parseJsonSafe(row.value_json);
+  }
+
+  return {
+    empty: apps.length === 0,
+    apps,
+    activeAppId: typeof metaMap.activeAppId === 'string' ? metaMap.activeAppId : null,
+    viewMode: metaMap.viewMode === 'ide' ? 'ide' : 'home',
+    settings: metaMap.settings ?? null,
+    sshKeys: Array.isArray(metaMap.sshKeys) ? metaMap.sshKeys : null,
+    snapshots,
+  };
+}
+
+function parseRequestBodyRecord(req: Request): Record<string, unknown> {
+  if (typeof req.body === 'string') {
+    const parsed = parseJsonSafe(req.body, null);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return {};
+  }
+  if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+    return req.body as Record<string, unknown>;
+  }
+  return {};
+}
+
+const REDIS_PREFIX = 'workspace_ide:v1';
+const REDIS_META_KEY = `${REDIS_PREFIX}:meta`;
+const REDIS_APPS_KEY = `${REDIS_PREFIX}:apps`;
+const redisKvKey = (appId: string) => `${REDIS_PREFIX}:kv:${appId}`;
+
+let ideRedisClient: Redis | null = null;
+let ideRedisMigratedChecked = false;
+
+function getRedisConnectionUrl(): string {
+  return (
+    process.env.REDIS_URL?.trim() ||
+    process.env.DRAGONFLY_URL?.trim() ||
+    ''
+  );
+}
+
+function getIdeRedis(): Redis | null {
+  const url = getRedisConnectionUrl();
+  if (!url) return null;
+  if (!ideRedisClient) {
+    const client = new Redis(url, {
+      maxRetriesPerRequest: 3,
+      connectTimeout: 10_000,
+      enableReadyCheck: true,
+    });
+    client.on('error', (err) => {
+      console.error('Redis connection error:', err instanceof Error ? err.message : err);
+    });
+    ideRedisClient = client;
+  }
+  return ideRedisClient;
+}
+
+function normalizeAppRecordObject(
+  rawApp: Record<string, unknown>,
+  sortOrder?: number,
+): (Record<string, unknown> & { id: string; sortOrder: number }) | null {
+  const id = typeof rawApp.id === 'string' ? rawApp.id.trim() : '';
+  if (!id || deletedIdeAppIds.has(id)) return null;
+  const now = Date.now();
+  const name = typeof rawApp.name === 'string' && rawApp.name.trim() ? rawApp.name : 'Alkalmazás';
+  const description = typeof rawApp.description === 'string' ? rawApp.description : '';
+  const template = typeof rawApp.template === 'string' && rawApp.template ? rawApp.template : 'blank';
+  const createdAt =
+    typeof rawApp.createdAt === 'number' && Number.isFinite(rawApp.createdAt)
+      ? rawApp.createdAt
+      : now;
+  const updatedAt =
+    typeof rawApp.updatedAt === 'number' && Number.isFinite(rawApp.updatedAt)
+      ? rawApp.updatedAt
+      : now;
+  const lastOpenedAt =
+    typeof rawApp.lastOpenedAt === 'number' && Number.isFinite(rawApp.lastOpenedAt)
+      ? rawApp.lastOpenedAt
+      : updatedAt;
+  const fileCount =
+    typeof rawApp.fileCount === 'number' && Number.isFinite(rawApp.fileCount)
+      ? rawApp.fileCount
+      : 0;
+  const languages = Array.isArray(rawApp.languages)
+    ? rawApp.languages.filter((x): x is string => typeof x === 'string')
+    : [];
+  const cloudWorkspaceId =
+    typeof rawApp.cloudWorkspaceId === 'string' && rawApp.cloudWorkspaceId.trim()
+      ? rawApp.cloudWorkspaceId.trim()
+      : null;
+  const resolvedSort =
+    typeof sortOrder === 'number'
+      ? sortOrder
+      : typeof rawApp.sortOrder === 'number' && Number.isFinite(rawApp.sortOrder)
+        ? rawApp.sortOrder
+        : 0;
+
+  return {
+    id,
+    name,
+    description,
+    template,
+    createdAt,
+    updatedAt,
+    lastOpenedAt,
+    fileCount,
+    languages,
+    cloudWorkspaceId,
+    sortOrder: resolvedSort,
+  };
+}
+
+async function importPayloadIntoRedis(
+  redis: Redis,
+  payload: {
+    apps?: unknown[];
+    activeAppId?: unknown;
+    viewMode?: unknown;
+    settings?: unknown;
+    sshKeys?: unknown[] | null;
+    snapshots?: Record<string, unknown>;
+  },
+): Promise<boolean> {
+  const existingCount = await redis.hlen(REDIS_APPS_KEY);
+  if (existingCount > 0) {
+    return false;
+  }
+
+  const pipe = redis.pipeline();
+  if (typeof payload.activeAppId === 'string' && payload.activeAppId) {
+    pipe.hset(REDIS_META_KEY, 'activeAppId', JSON.stringify(payload.activeAppId));
+  }
+  if (payload.viewMode === 'ide' || payload.viewMode === 'home') {
+    pipe.hset(REDIS_META_KEY, 'viewMode', JSON.stringify(payload.viewMode));
+  }
+  if (payload.settings && typeof payload.settings === 'object') {
+    pipe.hset(REDIS_META_KEY, 'settings', JSON.stringify(payload.settings));
+  }
+  if (Array.isArray(payload.sshKeys)) {
+    pipe.hset(REDIS_META_KEY, 'sshKeys', JSON.stringify(payload.sshKeys));
+  }
+
+  const incomingApps = Array.isArray(payload.apps) ? payload.apps : [];
+  for (let i = 0; i < incomingApps.length; i += 1) {
+    const item = incomingApps[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const normalized = normalizeAppRecordObject(item as Record<string, unknown>, i);
+    if (!normalized) continue;
+    deletedIdeAppIds.delete(normalized.id);
+    pipe.hset(REDIS_APPS_KEY, normalized.id, JSON.stringify(normalized));
+  }
+
+  const incomingSnapshots =
+    payload.snapshots && typeof payload.snapshots === 'object' && !Array.isArray(payload.snapshots)
+      ? payload.snapshots
+      : {};
+  for (const [appId, rawSnap] of Object.entries(incomingSnapshots)) {
+    if (!appId || !rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) continue;
+    deletedIdeAppIds.delete(appId);
+    const kvKey = redisKvKey(appId);
+    for (const [rawKey, val] of Object.entries(rawSnap as Record<string, unknown>)) {
+      const field = normalizeIdeAppFieldName(rawKey);
+      if (!field || val === undefined) continue;
+      if (field === 'cloudWorkspaceId') {
+        const cleanWs = typeof val === 'string' && val.trim() ? val.trim() : null;
+        if (cleanWs === null) {
+          pipe.hdel(kvKey, field);
+        } else {
+          pipe.hset(kvKey, field, JSON.stringify(cleanWs));
+        }
+      } else {
+        pipe.hset(kvKey, field, JSON.stringify(val));
+      }
+    }
+  }
+
+  await pipe.exec();
+  return true;
+}
+
+async function ensureRedisSeededFromSqlite(redis: Redis): Promise<void> {
+  if (ideRedisMigratedChecked) return;
+  ideRedisMigratedChecked = true;
+  if (!fs.existsSync(IDE_STATE_DB_FILE)) return;
+  try {
+    const existingCount = await redis.hlen(REDIS_APPS_KEY);
+    if (existingCount > 0) return;
+    const sqliteData = readIdeBootstrapPayload();
+    if (!sqliteData.empty && sqliteData.apps.length > 0) {
+      await importPayloadIntoRedis(redis, sqliteData);
+    }
+  } catch (err) {
+    console.error('SQLite to Redis migration skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function readIdeBootstrapFromRedis(redis: Redis) {
+  await ensureRedisSeededFromSqlite(redis);
+  const res = await redis.pipeline().hgetall(REDIS_META_KEY).hgetall(REDIS_APPS_KEY).exec();
+  const rawMeta = (res?.[0]?.[1] as Record<string, string> | undefined) ?? {};
+  const rawApps = (res?.[1]?.[1] as Record<string, string> | undefined) ?? {};
+
+  const metaMap: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawMeta)) {
+    metaMap[k] = parseJsonSafe(v);
+  }
+
+  const parsedApps: Array<Record<string, unknown> & { id: string; sortOrder: number }> = [];
+  for (const rawJson of Object.values(rawApps)) {
+    const parsed = parseJsonSafe(rawJson, null);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const normalized = normalizeAppRecordObject(parsed as Record<string, unknown>);
+      if (normalized) parsedApps.push(normalized);
+    }
+  }
+
+  parsedApps.sort((a, b) => {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    const aOpen = typeof a.lastOpenedAt === 'number' ? a.lastOpenedAt : 0;
+    const bOpen = typeof b.lastOpenedAt === 'number' ? b.lastOpenedAt : 0;
+    if (aOpen !== bOpen) return bOpen - aOpen;
+    const aCreated = typeof a.createdAt === 'number' ? a.createdAt : 0;
+    const bCreated = typeof b.createdAt === 'number' ? b.createdAt : 0;
+    return bCreated - aCreated;
+  });
+
+  const apps = parsedApps.map((item) => ({
+    id: item.id,
+    name: item.name,
+    description: item.description,
+    template: item.template,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    lastOpenedAt: item.lastOpenedAt,
+    fileCount: item.fileCount,
+    languages: item.languages,
+    cloudWorkspaceId: item.cloudWorkspaceId,
+  }));
+
+  const snapshots: Record<string, Record<string, unknown>> = {};
+  if (apps.length > 0) {
+    const kvPipe = redis.pipeline();
+    for (const app of apps) {
+      kvPipe.hgetall(redisKvKey(app.id));
+    }
+    const kvResults = await kvPipe.exec();
+    apps.forEach((app, idx) => {
+      const rowMap = (kvResults?.[idx]?.[1] as Record<string, string> | undefined) ?? {};
+      const snap: Record<string, unknown> = {};
+      for (const [rawField, rawVal] of Object.entries(rowMap)) {
+        const field = normalizeIdeAppFieldName(rawField);
+        if (!field) continue;
+        snap[field] = parseJsonSafe(rawVal);
+      }
+      if (Object.keys(snap).length > 0) {
+        snapshots[app.id] = snap;
+      }
+    });
+  }
+
+  return {
+    empty: apps.length === 0,
+    apps,
+    activeAppId: typeof metaMap.activeAppId === 'string' ? metaMap.activeAppId : null,
+    viewMode: metaMap.viewMode === 'ide' ? 'ide' : 'home',
+    settings: metaMap.settings ?? null,
+    sshKeys: Array.isArray(metaMap.sshKeys) ? metaMap.sshKeys : null,
+    snapshots,
+  };
+}
+
+async function saveIdeMetaToRedis(redis: Redis, body: Record<string, unknown>): Promise<void> {
+  const pipe = redis.pipeline();
+  for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+    if (body[key] !== undefined) {
+      pipe.hset(REDIS_META_KEY, key, JSON.stringify(body[key]));
+    }
+  }
+  if (Array.isArray(body.apps)) {
+    for (let i = 0; i < body.apps.length; i += 1) {
+      const item = body.apps[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const normalized = normalizeAppRecordObject(item as Record<string, unknown>, i);
+      if (normalized) {
+        pipe.hset(REDIS_APPS_KEY, normalized.id, JSON.stringify(normalized));
+      }
+    }
+  }
+  await pipe.exec();
+}
+
+async function saveIdeSnapshotToRedis(
+  redis: Redis,
+  appId: string,
+  body: Record<string, unknown>,
+): Promise<void> {
+  const existingAppRaw = await redis.hget(REDIS_APPS_KEY, appId);
+  const existingAppObj = existingAppRaw
+    ? (parseJsonSafe(existingAppRaw, null) as Record<string, unknown> | null)
+    : null;
+
+  const pipe = redis.pipeline();
+  let appToSave: (Record<string, unknown> & { id: string; sortOrder: number }) | null = null;
+
+  if (body.app && typeof body.app === 'object' && !Array.isArray(body.app)) {
+    appToSave = normalizeAppRecordObject(
+      body.app as Record<string, unknown>,
+      typeof existingAppObj?.sortOrder === 'number' ? existingAppObj.sortOrder : undefined,
+    );
+  } else if (existingAppObj) {
+    appToSave = normalizeAppRecordObject(existingAppObj);
+  }
+
+  if (body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)) {
+    const metaObj = body.meta as Record<string, unknown>;
+    for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+      if (metaObj[key] !== undefined) {
+        pipe.hset(REDIS_META_KEY, key, JSON.stringify(metaObj[key]));
+      }
+    }
+  }
+
+  const snapshotObj =
+    body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
+      ? (body.snapshot as Record<string, unknown>)
+      : body;
+
+  const kvKey = redisKvKey(appId);
+  for (const [rawKey, val] of Object.entries(snapshotObj)) {
+    const field = normalizeIdeAppFieldName(rawKey);
+    if (!field || val === undefined) continue;
+    if (field === 'cloudWorkspaceId') {
+      const cleanWs = typeof val === 'string' && val.trim() ? val.trim() : null;
+      if (cleanWs === null) {
+        pipe.hdel(kvKey, field);
+      } else {
+        pipe.hset(kvKey, field, JSON.stringify(cleanWs));
+      }
+      if (appToSave) {
+        appToSave.cloudWorkspaceId = cleanWs;
+      }
+    } else {
+      pipe.hset(kvKey, field, JSON.stringify(val));
+    }
+  }
+
+  if (appToSave) {
+    pipe.hset(REDIS_APPS_KEY, appToSave.id, JSON.stringify(appToSave));
+  }
+
+  await pipe.exec();
+}
+
+async function saveIdeFieldToRedis(
+  redis: Redis,
+  appId: string,
+  field: string,
+  value: unknown,
+): Promise<void> {
+  const kvKey = redisKvKey(appId);
+  const pipe = redis.pipeline();
+  if (field === 'cloudWorkspaceId') {
+    const cleanWs = typeof value === 'string' && value.trim() ? value.trim() : null;
+    if (cleanWs === null) {
+      pipe.hdel(kvKey, field);
+    } else {
+      pipe.hset(kvKey, field, JSON.stringify(cleanWs));
+    }
+    const existingAppRaw = await redis.hget(REDIS_APPS_KEY, appId);
+    if (existingAppRaw) {
+      const parsed = parseJsonSafe(existingAppRaw, null);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        rec.cloudWorkspaceId = cleanWs;
+        pipe.hset(REDIS_APPS_KEY, appId, JSON.stringify(rec));
+      }
+    }
+  } else {
+    pipe.hset(kvKey, field, JSON.stringify(value));
+  }
+  await pipe.exec();
+}
+
+async function deleteIdeAppFromRedis(
+  redis: Redis,
+  appId: string,
+  nextActiveAppId: string | null,
+): Promise<void> {
+  const pipe = redis.pipeline();
+  pipe.del(redisKvKey(appId));
+  pipe.hdel(REDIS_APPS_KEY, appId);
+  if (nextActiveAppId) {
+    pipe.hset(REDIS_META_KEY, 'activeAppId', JSON.stringify(nextActiveAppId));
+  }
+  await pipe.exec();
+}
+
+app.get('/api/ide-state/bootstrap', async (_req, res) => {
+  try {
+    const redis = getIdeRedis();
+    if (redis) {
+      res.json(await readIdeBootstrapFromRedis(redis));
+      return;
+    }
+    res.json(readIdeBootstrapPayload());
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült betölteni a munkaterület adatbázist.');
+  }
+});
+
+app.post('/api/ide-state/migrate', async (req: Request, res: Response) => {
+  try {
+    const body = parseRequestBodyRecord(req);
+    const redis = getIdeRedis();
+    if (redis) {
+      await ensureRedisSeededFromSqlite(redis);
+      const imported = await importPayloadIntoRedis(redis, {
+        apps: Array.isArray(body.apps) ? body.apps : [],
+        activeAppId: body.activeAppId,
+        viewMode: body.viewMode,
+        settings: body.settings,
+        sshKeys: Array.isArray(body.sshKeys) ? body.sshKeys : undefined,
+        snapshots:
+          body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
+            ? (body.snapshots as Record<string, unknown>)
+            : {},
+      });
+      res.json({ ok: true, imported, ...(await readIdeBootstrapFromRedis(redis)) });
+      return;
+    }
+
+    const result = withIdeDbTransaction((db) => {
+      const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_apps`).get() as {
+        cnt: number;
+      };
+      if (countRow.cnt > 0) {
+        return { imported: false };
+      }
+
+      const now = Date.now();
+      const upsertMeta = db.prepare(
+        `INSERT INTO ide_meta (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      );
+
+      if (typeof body.activeAppId === 'string' && body.activeAppId) {
+        upsertMeta.run('activeAppId', JSON.stringify(body.activeAppId), now);
+      }
+      if (body.viewMode === 'ide' || body.viewMode === 'home') {
+        upsertMeta.run('viewMode', JSON.stringify(body.viewMode), now);
+      }
+      if (body.settings && typeof body.settings === 'object') {
+        upsertMeta.run('settings', JSON.stringify(body.settings), now);
+      }
+      if (Array.isArray(body.sshKeys)) {
+        upsertMeta.run('sshKeys', JSON.stringify(body.sshKeys), now);
+      }
+
+      const incomingApps = Array.isArray(body.apps) ? body.apps : [];
+      for (let i = 0; i < incomingApps.length; i += 1) {
+        const item = incomingApps[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.id === 'string' && rec.id) {
+            deletedIdeAppIds.delete(rec.id);
+            upsertIdeAppRow(db, rec, i);
+          }
+        }
+      }
+
+      const incomingSnapshots =
+        body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
+          ? (body.snapshots as Record<string, unknown>)
+          : {};
+      for (const [appId, rawSnap] of Object.entries(incomingSnapshots)) {
+        if (!appId || !rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) continue;
+        deletedIdeAppIds.delete(appId);
+        writeIdeSnapshotFields(db, appId, rawSnap as Record<string, unknown>, now);
+      }
+      return { imported: true };
+    });
+
+    res.json({ ok: true, imported: result.imported, ...readIdeBootstrapPayload() });
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült átmigrálni az adatokat az adatbázisba.');
+  }
+});
+
+app.put('/api/ide-state/meta', async (req: Request, res: Response) => {
+  try {
+    const body = parseRequestBodyRecord(req);
+    const redis = getIdeRedis();
+    if (redis) {
+      await saveIdeMetaToRedis(redis, body);
+      res.json({ ok: true });
+      return;
+    }
+
+    withIdeDbTransaction((db) => {
+      const now = Date.now();
+      const upsertMeta = db.prepare(
+        `INSERT INTO ide_meta (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      );
+      for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+        if (body[key] !== undefined) {
+          upsertMeta.run(key, JSON.stringify(body[key]), now);
+        }
+      }
+      if (Array.isArray(body.apps)) {
+        for (let i = 0; i < body.apps.length; i += 1) {
+          const item = body.apps[i];
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            upsertIdeAppRow(db, item as Record<string, unknown>, i);
+          }
+        }
+      }
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült menteni az alkalmazás metaadatait.');
+  }
+});
+
+const handleSaveIdeSnapshot = async (req: Request, res: Response) => {
+  try {
+    const appId = String(req.params.appId || '').trim();
+    if (!appId) {
+      res.status(400).json({ error: 'Hiányzó app azonosító.' });
+      return;
+    }
+    if (deletedIdeAppIds.has(appId)) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+    const body = parseRequestBodyRecord(req);
+    const redis = getIdeRedis();
+    if (redis) {
+      await saveIdeSnapshotToRedis(redis, appId, body);
+      res.json({ ok: true });
+      return;
+    }
+
+    withIdeDbTransaction((db) => {
+      const now = Date.now();
+      if (body.app && typeof body.app === 'object' && !Array.isArray(body.app)) {
+        upsertIdeAppRow(db, body.app as Record<string, unknown>);
+      }
+      if (body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)) {
+        const metaObj = body.meta as Record<string, unknown>;
+        const upsertMeta = db.prepare(
+          `INSERT INTO ide_meta (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        );
+        for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+          if (metaObj[key] !== undefined) {
+            upsertMeta.run(key, JSON.stringify(metaObj[key]), now);
+          }
+        }
+      }
+      const snapshotObj =
+        body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
+          ? (body.snapshot as Record<string, unknown>)
+          : body;
+      writeIdeSnapshotFields(db, appId, snapshotObj, now);
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült menteni az app állapotát az adatbázisba.');
+  }
+};
+
+app.put('/api/ide-state/apps/:appId/snapshot', handleSaveIdeSnapshot);
+app.post('/api/ide-state/apps/:appId/beacon', handleSaveIdeSnapshot);
+
+app.put('/api/ide-state/apps/:appId/field/:field', async (req: Request, res: Response) => {
+  try {
+    const appId = String(req.params.appId || '').trim();
+    const field = normalizeIdeAppFieldName(String(req.params.field || ''));
+    if (!appId || !field) {
+      res.status(400).json({ error: 'Érvénytelen app vagy mező azonosító.' });
+      return;
+    }
+    if (deletedIdeAppIds.has(appId)) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+    const body = parseRequestBodyRecord(req);
+    const redis = getIdeRedis();
+    if (redis) {
+      await saveIdeFieldToRedis(redis, appId, field, body.value);
+      res.json({ ok: true });
+      return;
+    }
+
+    withIdeDbTransaction((db) => {
+      writeIdeSnapshotFields(db, appId, { [field]: body.value }, Date.now());
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült menteni a munkaterület mezőjét az adatbázisba.');
+  }
+});
+
+app.delete('/api/ide-state/apps/:appId', async (req: Request, res: Response) => {
+  try {
+    const appId = String(req.params.appId || '').trim();
+    if (!appId) {
+      res.status(400).json({ error: 'Hiányzó app azonosító.' });
+      return;
+    }
+    deletedIdeAppIds.add(appId);
+    const nextActiveAppId =
+      typeof req.query.nextActiveAppId === 'string' && req.query.nextActiveAppId.trim()
+        ? req.query.nextActiveAppId.trim()
+        : null;
+    const redis = getIdeRedis();
+    if (redis) {
+      await deleteIdeAppFromRedis(redis, appId, nextActiveAppId);
+      res.json({ ok: true });
+      return;
+    }
+
+    withIdeDbTransaction((db) => {
+      db.prepare(`DELETE FROM ide_app_kv WHERE app_id = ?`).run(appId);
+      db.prepare(`DELETE FROM ide_apps WHERE id = ?`).run(appId);
+      if (nextActiveAppId) {
+        db.prepare(
+          `INSERT INTO ide_meta (key, value_json, updated_at)
+           VALUES ('activeAppId', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        ).run(JSON.stringify(nextActiveAppId), Date.now());
+      }
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    sendRouteError(res, err, 'Nem sikerült törölni az appot az adatbázisból.');
+  }
+});
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
+  res.json({ ok: true, store: getIdeRedis() ? 'redis' : 'sqlite' });
 });
 
 app.get('/api/workspaces/config', (_req, res) => {
@@ -6254,6 +7599,8 @@ app.post(
           `rm -rf ${shellQuote(backupWs)}`,
           `mkdir -p ${shellQuote(backupWs)}`,
           `find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec mv -t ${shellQuote(backupWs)} -- {} +`,
+          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.env`)} ]; then rm -f ${shellQuote(`${tmpDir}/.env`)}; fi`,
+          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.device_bridge`)} ]; then rm -rf ${shellQuote(`${tmpDir}/.device_bridge`)}; fi`,
           `if ! cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/; then`,
           `  find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec rm -rf -- {} +`,
           `  if [ -d ${shellQuote(backupWs)} ]; then cp -a ${shellQuote(backupWs)}/. ${shellQuote(WORKSPACE_ROOT)}/ || true; fi`,
@@ -6263,7 +7610,7 @@ app.post(
         ].join('\n');
         const syncRes = await runSandboxCommand(
           session.sandbox,
-          `sh -lc ${shellQuote(copyScript)}`,
+          `sh -c ${shellQuote(copyScript)}`,
           '/tmp',
           60_000,
         );
@@ -7109,10 +8456,13 @@ async function captureWorkspaceFileFingerprints(
   const map = new Map<string, string>();
   try {
     const session = await getOrAwakeSession(workspaceId);
-    const findCmd = `find ${shellQuote(WORKSPACE_ROOT)} \\( -name node_modules -o -name .git -o -name __pycache__ -o -name .venv -o -name venv -o -name dist -o -name build -o -name target -o -name .next -o -name .cache \\) -prune -o -type f -printf '%T@\\t%s\\t%P\\0' 2>/dev/null || true`;
+    const pruneExpr = [...PRUNED_SYNC_DIRS, 'venv', 'build', '.shortcut_inputs']
+      .map((dir) => `-name ${shellQuote(dir)}`)
+      .join(' -o ');
+    const findCmd = `find ${shellQuote(WORKSPACE_ROOT)} \\( ${pruneExpr} \\) -prune -o -type f -printf '%T@\\t%s\\t%P\\0' 2>/dev/null || true`;
     const res = await runSandboxCommand(
       session.sandbox,
-      `sh -lc ${shellQuote(findCmd)}`,
+      `sh -c ${shellQuote(findCmd)}`,
       WORKSPACE_ROOT,
       10_000,
     );
@@ -7211,9 +8561,13 @@ async function executeWorkspaceAgentTool(
         };
       }
       const res = await writeWorkspaceFile(workspaceId, filePath, content);
-      modifiedFiles.add(
-        filePath.replace(/^\/home\/user\/workspace\//, '').replace(/^\/+/, ''),
-      );
+      const normalizedRel = posixPath
+        .normalize(filePath.replace(/\\/g, '/').replace(/^\/home\/user\/workspace\/?/, ''))
+        .replace(/^\.\//, '')
+        .replace(/^\/+/, '');
+      if (normalizedRel && normalizedRel !== '.') {
+        modifiedFiles.add(normalizedRel);
+      }
       return {
         output: {
           ok: true,
@@ -7452,7 +8806,7 @@ CURRENT MODE: ${modeInstruction}`;
         abortController.abort();
       }
     };
-    req.on('close', handleClientAbort);
+    res.on('close', handleClientAbort);
 
     const runAgentLoop = async (modelName: string) => {
       const contents: Content[] = [{ role: 'user', parts: [{ text: fullPrompt }] }];
@@ -7593,7 +8947,7 @@ CURRENT MODE: ${modeInstruction}`;
         loopResult = await runAgentLoop('gemini-3.5-flash-lite');
       }
     } finally {
-      req.off('close', handleClientAbort);
+      res.off('close', handleClientAbort);
     }
 
     if (res.writableEnded || abortController.signal.aborted) {
@@ -7722,6 +9076,48 @@ function wakeDeviceBridgePoll(workspaceId: string): void {
   }
 }
 
+async function withRpcTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} időtúllépés (${timeoutMs} ms).`)),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function computeDeviceRpcTimeoutMs(args: Record<string, unknown> | undefined): number {
+  if (!args) return 125_000;
+  const rawMs =
+    typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+      ? args.timeout_ms
+      : typeof args.duration_ms === 'number' && Number.isFinite(args.duration_ms)
+        ? args.duration_ms
+        : typeof args.max_duration_ms === 'number' && Number.isFinite(args.max_duration_ms)
+          ? args.max_duration_ms
+          : typeof args.seconds === 'number' && Number.isFinite(args.seconds)
+            ? args.seconds * 1000
+            : typeof args.duration === 'number' && Number.isFinite(args.duration)
+              ? args.duration * 1000
+              : 0;
+  if (rawMs <= 0) return 125_000;
+  return Math.min(600_000, Math.max(125_000, Math.trunc(rawMs) + 15_000));
+}
+
 async function writeDeviceRpcResponse(
   workspaceId: string,
   reqId: string,
@@ -7730,9 +9126,23 @@ async function writeDeviceRpcResponse(
   const session = sessions.get(workspaceId);
   if (!session || session.status !== 'ready') return;
   const resPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, `${reqId}.res.json`);
+  const tmpPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, `${reqId}.res.tmp`);
   try {
     await session.sandbox.files.makeDir(DEVICE_BRIDGE_RPC_DIR);
-    await session.sandbox.files.write(resPath, JSON.stringify(payload));
+    await session.sandbox.files.write(tmpPath, JSON.stringify(payload));
+    const filesApi = session.sandbox.files as {
+      rename?: (from: string, to: string) => Promise<unknown>;
+    };
+    if (typeof filesApi.rename === 'function') {
+      await filesApi.rename(tmpPath, resPath);
+    } else {
+      await runSandboxCommand(
+        session.sandbox,
+        `mv -f ${shellQuote(tmpPath)} ${shellQuote(resPath)}`,
+        WORKSPACE_ROOT,
+        5_000,
+      );
+    }
   } catch {
   }
 }
@@ -7752,7 +9162,11 @@ async function pollDeviceBridgeRequests(
   try {
     let entries: EntryInfo[] = [];
     try {
-      entries = await session.sandbox.files.list(DEVICE_BRIDGE_RPC_DIR, { depth: 1 });
+      entries = await withRpcTimeout(
+        session.sandbox.files.list(DEVICE_BRIDGE_RPC_DIR, { depth: 1 }),
+        10_000,
+        'Device Bridge files.list',
+      );
     } catch {
       return;
     }
@@ -7780,13 +9194,19 @@ async function pollDeviceBridgeRequests(
 
       const reqPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, entry.name);
       try {
-        const rawText = await session.sandbox.files.read(reqPath, { format: 'text' });
+        const rawText = await withRpcTimeout(
+          session.sandbox.files.read(reqPath, { format: 'text' }),
+          10_000,
+          'Device Bridge files.read',
+        );
         await session.sandbox.files.remove(reqPath).catch(() => undefined);
         const parsed = JSON.parse(rawText) as {
           module?: string;
           method?: string;
           args?: Record<string, unknown>;
         };
+        const cleanArgs = parsed.args && typeof parsed.args === 'object' ? parsed.args : {};
+        const rpcTimeoutMs = computeDeviceRpcTimeoutMs(cleanArgs);
         const timer = setTimeout(() => {
           hub.pendingRequests.delete(reqId);
           hub.inFlightIds.delete(reqId);
@@ -7794,7 +9214,7 @@ async function pollDeviceBridgeRequests(
             ok: false,
             error: 'A kliens eszköz nem válaszolt időben.',
           });
-        }, 125_000);
+        }, rpcTimeoutMs);
         timer.unref?.();
         hub.pendingRequests.set(reqId, { ws: targetWs, timer });
         targetWs.send(
@@ -7803,10 +9223,15 @@ async function pollDeviceBridgeRequests(
             requestId: reqId,
             module: String(parsed.module || ''),
             method: String(parsed.method || ''),
-            args: parsed.args && typeof parsed.args === 'object' ? parsed.args : {},
+            args: cleanArgs,
           }),
         );
       } catch (err) {
+        const pending = hub.pendingRequests.get(reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          hub.pendingRequests.delete(reqId);
+        }
         hub.inFlightIds.delete(reqId);
         await writeDeviceRpcResponse(workspaceId, reqId, {
           ok: false,
@@ -7942,6 +9367,10 @@ interface ShortcutJobRecord {
   stdout: string;
   stderr: string;
   background: boolean;
+  pidFile?: string;
+  tempCodePath?: string | null;
+  tempStdinPath?: string | null;
+  inputsJobDir?: string;
   handle?: CommandHandle;
   renewTimer?: ReturnType<typeof setInterval> | null;
 }
@@ -8124,10 +9553,12 @@ async function runWorkspaceShortcut(
   const args = params.args ?? [];
   const targetScript = resolvedScriptPath ?? tempCodePath!;
   const argString = args.map((a) => shellQuote(a)).join(' ');
-  const cleanupFiles = [tempCodePath, tempStdinPath].filter(Boolean).map((p) => shellQuote(p!)).join(' ');
+  const pidFile = `/tmp/.ws_shortcut_${jobId}.pid`;
+  const cleanupFiles = [tempCodePath, tempStdinPath, pidFile].filter(Boolean).map((p) => shellQuote(p!)).join(' ');
 
   const bashScript = [
     RUNTIME_PATH_PREFIX,
+    `echo $$ > ${shellQuote(pidFile)}`,
     'set -a; [ -f .env ] && . ./.env; set +a',
     `export SHORTCUT_ARGS=${shellQuote(JSON.stringify(args))}`,
     `export SHORTCUT_INPUT_FILES=${shellQuote(JSON.stringify(stagedFiles))}`,
@@ -8153,6 +9584,10 @@ async function runWorkspaceShortcut(
     stdout: '',
     stderr: '',
     background: Boolean(params.background),
+    pidFile,
+    tempCodePath,
+    tempStdinPath,
+    inputsJobDir: stagedFiles.length > 0 ? inputsJobDir : undefined,
     renewTimer: null,
   };
   shortcutJobs.set(jobId, job);
@@ -8168,7 +9603,7 @@ async function runWorkspaceShortcut(
   };
 
   const handle = await session.sandbox.commands.run(
-    `bash -lc ${shellQuote(bashScript)}`,
+    `setsid bash -lc ${shellQuote(bashScript)}`,
     {
       cwd: WORKSPACE_ROOT,
       timeoutMs: 0,
@@ -8207,10 +9642,16 @@ async function runWorkspaceShortcut(
         clearInterval(job.renewTimer);
         job.renewTimer = null;
       }
-      if (stagedFiles.length > 0) {
+      const cleanupCmd = [
+        cleanupFiles ? `rm -f ${cleanupFiles}` : '',
+        stagedFiles.length > 0 ? `rm -rf ${shellQuote(inputsJobDir)}` : '',
+      ]
+        .filter(Boolean)
+        .join('; ');
+      if (cleanupCmd) {
         void runSandboxCommand(
           session.sandbox,
-          `rm -rf ${shellQuote(inputsJobDir)}`,
+          `sh -c ${shellQuote(cleanupCmd)}`,
           WORKSPACE_ROOT,
           10_000,
         ).catch(() => undefined);
@@ -8228,15 +9669,24 @@ async function runWorkspaceShortcut(
       : 60_000;
 
   let timedOut = false;
-  await Promise.race([
-    completionPromise,
-    new Promise<void>((resolve) => {
-      setTimeout(() => {
-        timedOut = true;
-        resolve();
-      }, waitMs);
-    }),
-  ]);
+  let waitTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      completionPromise,
+      new Promise<void>((resolve) => {
+        waitTimer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, waitMs);
+        waitTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (waitTimer) {
+      clearTimeout(waitTimer);
+      waitTimer = null;
+    }
+  }
 
   if (timedOut && job.status === 'running') {
     job.background = true;
@@ -8373,14 +9823,40 @@ app.post('/api/workspaces/:workspaceId/shortcuts/jobs/:jobId/cancel', async (req
     res.status(404).json({ error: 'Shortcut feladat nem található.' });
     return;
   }
-  if (job.status === 'running' && job.handle) {
+  if (job.status === 'running') {
     job.status = 'cancelled';
     job.finishedAt = Date.now();
     if (job.renewTimer) {
       clearInterval(job.renewTimer);
       job.renewTimer = null;
     }
-    await job.handle.kill().catch(() => undefined);
+    const session = sessions.get(workspaceId);
+    if (session && session.status === 'ready') {
+      const cleanupFiles = [job.tempCodePath, job.tempStdinPath, job.pidFile]
+        .filter((p): p is string => Boolean(p))
+        .map((p) => shellQuote(p))
+        .join(' ');
+      const killCmd = [
+        job.pidFile
+          ? `if [ -s ${shellQuote(job.pidFile)} ]; then RP=$(cat ${shellQuote(job.pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) PGID=$(ps -o pgid= -p "$RP" 2>/dev/null | tr -d " "); if [ -n "$PGID" ]; then kill -TERM -"$PGID" >/dev/null 2>&1 || true; sleep 0.2; kill -KILL -"$PGID" >/dev/null 2>&1 || true; fi; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; fi`
+          : '',
+        cleanupFiles ? `rm -f ${cleanupFiles}` : '',
+        job.inputsJobDir ? `rm -rf ${shellQuote(job.inputsJobDir)}` : '',
+      ]
+        .filter(Boolean)
+        .join('; ');
+      if (killCmd) {
+        await runSandboxCommand(
+          session.sandbox,
+          `sh -c ${shellQuote(killCmd)}`,
+          WORKSPACE_ROOT,
+          10_000,
+        ).catch(() => undefined);
+      }
+    }
+    if (job.handle) {
+      await job.handle.kill().catch(() => undefined);
+    }
   }
   res.json(serializeShortcutJob(job));
 });
@@ -8392,10 +9868,14 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   }
   const errObj =
     typeof err === 'object' && err !== null
-      ? (err as { type?: string; status?: number; message?: string })
+      ? (err as { type?: string; status?: number; limit?: number; message?: string })
       : {};
   if (errObj.type === 'entity.too.large') {
-    res.status(413).json({ error: 'Workspace payload exceeds the 4 MB request limit.' });
+    const limitMb =
+      typeof errObj.limit === 'number' && errObj.limit > 0
+        ? Math.round((errObj.limit / (1024 * 1024)) * 10) / 10
+        : 4;
+    res.status(413).json({ error: `Workspace payload exceeds the ${limitMb} MB request limit.` });
     return;
   }
   if (errObj.type === 'entity.parse.failed' || err instanceof SyntaxError) {
@@ -8463,6 +9943,14 @@ async function startServer() {
         deploymentWriteChain.catch(() => undefined),
       ]);
       await Promise.all([flushPersistedIndexNow(), flushDeploymentsIndexNow()]);
+      if (ideDbInstance) {
+        ideDbInstance.close();
+        ideDbInstance = null;
+      }
+      if (ideRedisClient) {
+        await ideRedisClient.quit().catch(() => undefined);
+        ideRedisClient = null;
+      }
     } catch {
     }
     for (const client of wss.clients) {

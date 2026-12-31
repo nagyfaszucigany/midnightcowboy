@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { copyTextToClipboard } from '../../lib/clipboard';
 import {
   bundleWebPreviewHtml,
   computeWorkspaceMetrics,
@@ -186,9 +187,35 @@ export function PreviewPane({
     return Array.from(merged).sort((a, b) => a - b);
   }, [openPorts]);
 
+  const previewEntryFile = useMemo(() => {
+    const fileKeys = Object.keys(files);
+    if (previewSourceMode === 'static') {
+      if (files['index.html']) return 'index.html';
+      const firstHtml = fileKeys.find((name) => name.toLowerCase().endsWith('.html'));
+      if (firstHtml) return firstHtml;
+    }
+    const candidates = [
+      'main.py',
+      'app.py',
+      'server.py',
+      'index.html',
+      'server.ts',
+      'server.js',
+      'index.ts',
+      'index.js',
+      'app.ts',
+      'app.js',
+    ];
+    for (const candidate of candidates) {
+      if (files[candidate]) return candidate;
+    }
+    const firstNonPackager = Object.values(files).find((f) => f.category !== 'packager')?.name;
+    return firstNonPackager ?? fileKeys[0] ?? 'main.py';
+  }, [files, previewSourceMode]);
+
   const displayUrl = useLiveRemote
     ? proxyUrl || liveUrl || `http://localhost:${previewPort}`
-    : 'preview://index.html';
+    : `preview://${previewEntryFile}`;
 
   const handlePortSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -200,21 +227,17 @@ export function PreviewPane({
   };
 
   const handleCopyUrl = async () => {
-    if (!liveUrl || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      return;
+    if (!liveUrl) return;
+    const ok = await copyTextToClipboard(liveUrl);
+    if (!ok) return;
+    setCopiedUrl(true);
+    if (copyUrlTimerRef.current !== null) {
+      window.clearTimeout(copyUrlTimerRef.current);
     }
-    try {
-      await navigator.clipboard.writeText(liveUrl);
-      setCopiedUrl(true);
-      if (copyUrlTimerRef.current !== null) {
-        window.clearTimeout(copyUrlTimerRef.current);
-      }
-      copyUrlTimerRef.current = window.setTimeout(() => {
-        setCopiedUrl(false);
-        copyUrlTimerRef.current = null;
-      }, 1500);
-    } catch {
-    }
+    copyUrlTimerRef.current = window.setTimeout(() => {
+      setCopiedUrl(false);
+      copyUrlTimerRef.current = null;
+    }, 1500);
   };
 
   return (
@@ -258,12 +281,12 @@ export function PreviewPane({
 
         <WebPreviewUrl
           readOnly
-          value={useLiveRemote ? liveUrl || displayUrl : 'Előnézet · index.html'}
+          value={useLiveRemote ? liveUrl || displayUrl : `Előnézet · ${previewEntryFile}`}
           aria-label="Előnézeti cím"
-          className="h-8 min-w-[120px] flex-1 border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] font-mono text-xs text-[var(--ide-text-secondary)]"
+          className="order-last basis-full sm:order-none sm:basis-auto sm:flex-1 h-8 min-w-0 border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] font-mono text-xs text-[var(--ide-text-secondary)]"
         />
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="ml-auto sm:ml-0 flex items-center gap-1 shrink-0">
           <WebPreviewNavigationButton
             tooltip="Előnézet újratöltése"
             aria-label="Előnézet újratöltése"
@@ -311,7 +334,7 @@ export function PreviewPane({
           <button
             type="button"
             onClick={onToggleRun}
-            className={`ml-0.5 flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
+            className={`ml-0.5 hidden sm:flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
               isRunning
                 ? 'bg-[var(--ide-red)] hover:opacity-90'
                 : 'bg-[var(--ide-green)] hover:opacity-90'
@@ -460,7 +483,7 @@ export function PreviewPane({
           />
         )
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+        <div className="flex flex-1 flex-col items-center justify-center p-6 pb-10 text-center">
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)]">
             <SvgIcon d={ICONS.monitor} size={24} className="text-[var(--ide-text-muted)]" />
           </div>
@@ -472,7 +495,7 @@ export function PreviewPane({
               ? `Nyomd meg a Futtatás gombot az élő előnézet csatolásához a(z) ${previewPort} porthoz.`
               : 'Nyomd meg a Futtatás gombot az előnézet elindításához.'}
           </p>
-          <div className="mt-4 flex items-center gap-2">
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
               onClick={onToggleRun}
@@ -483,10 +506,10 @@ export function PreviewPane({
             </button>
             <button
               type="button"
-              onClick={() => onOpenEditor('index.html')}
+              onClick={() => onOpenEditor(previewEntryFile)}
               className="flex h-9 items-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
             >
-              index.html szerkesztése
+              {previewEntryFile} szerkesztése
             </button>
           </div>
         </div>

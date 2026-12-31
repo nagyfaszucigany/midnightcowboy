@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { buildWorkspaceWsUrl } from '../lib/workspaceApi';
 import { ICONS, SvgIcon } from './Icons';
 
@@ -178,36 +179,60 @@ export function PtyTerminal({
     }
   }, [pasteText]);
 
+  const showCopiedNotice = useCallback((label: string) => {
+    setCopiedNotice(label);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedNotice('');
+      copiedTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const extractBufferOutput = useCallback((term: Terminal, maxLines = 400): string => {
+    const buffer = term.buffer?.active;
+    if (!buffer || buffer.length <= 0) return '';
+    const startRow = Math.max(0, buffer.length - maxLines);
+    const lines: string[] = [];
+    for (let i = startRow; i < buffer.length; i += 1) {
+      const line = buffer.getLine(i);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      if (line.isWrapped && lines.length > 0) {
+        lines[lines.length - 1] += text;
+      } else {
+        lines.push(text);
+      }
+    }
+    while (lines.length > 0 && lines[0]!.trim() === '') {
+      lines.shift();
+    }
+    while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') {
+      lines.pop();
+    }
+    return lines.join('\n');
+  }, []);
+
   const handleCopySelection = useCallback(async () => {
     const term = terminalRef.current;
     if (!term) return;
-    const selection = term.getSelection();
-    if (!selection) return;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(selection);
-      } else {
-        const helper = document.createElement('textarea');
-        helper.value = selection;
-        helper.style.position = 'fixed';
-        helper.style.opacity = '0';
-        document.body.appendChild(helper);
-        helper.select();
-        document.execCommand('copy');
-        document.body.removeChild(helper);
-      }
-      setCopiedNotice('Másolva');
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopiedNotice('');
-        copiedTimerRef.current = null;
-      }, 1200);
-    } catch {
-      setCopiedNotice('');
+    const termSelection = term.getSelection();
+    const domSelection =
+      typeof window !== 'undefined' ? window.getSelection()?.toString() ?? '' : '';
+    const hasSelection = termSelection.length > 0 || domSelection.length > 0;
+    const textToCopy = termSelection || domSelection || extractBufferOutput(term);
+    if (!textToCopy) {
+      showCopiedNotice('Nincs másolható szöveg');
+      return;
     }
-  }, []);
+    const ok = await copyTextToClipboard(textToCopy);
+    if (ok) {
+      showCopiedNotice(hasSelection ? 'Kijelölés másolva' : 'Kimenet másolva');
+    } else {
+      showCopiedNotice('Másolás sikertelen');
+    }
+  }, [extractBufferOutput, showCopiedNotice]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -534,8 +559,9 @@ export function PtyTerminal({
         )}
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => void handleCopySelection()}
-          aria-label="Kijelölés másolása a terminálból"
+          aria-label="Kijelölés vagy kimenet másolása a terminálból"
           className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"
         >
           <SvgIcon d={ICONS.clipboard} size={13} />
@@ -543,6 +569,7 @@ export function PtyTerminal({
         </button>
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => void pasteFromClipboard()}
           aria-label="Beillesztés a terminálba"
           className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-3 text-[12px] font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer"

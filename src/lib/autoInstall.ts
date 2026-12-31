@@ -1956,65 +1956,47 @@ export async function autoInstallWorkspaceImports(
   const newlyInstalledMarkerTags: string[] = [];
 
   for (const batch of chunkPackageList(pendingPython, 20)) {
-    let batchOk = false;
-    try {
-      const res = await installWorkspacePackages(workspaceId, 'pip', batch);
-      const output = `${res.stdout}\n${res.stderr}`.trim();
-      if (output) result.outputs.push(output.slice(-4000));
-      if (res.exit_code === 0) {
-        result.installedPackages.push(...batch);
-        newlyInstalledMarkerTags.push(
-          ...batch.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
-        );
-        batchOk = true;
-      }
-    } catch {
-      batchOk = false;
-    }
-    if (batchOk) continue;
+    let remaining = [...batch];
+    const batchErrors: string[] = [];
 
-    try {
-      const uvRes = await installWorkspacePackages(workspaceId, 'uv', batch);
-      const uvOutput = `${uvRes.stdout}\n${uvRes.stderr}`.trim();
-      if (uvOutput) result.outputs.push(uvOutput.slice(-4000));
-      if (uvRes.exit_code === 0) {
-        result.installedPackages.push(...batch);
-        newlyInstalledMarkerTags.push(
-          ...batch.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
-        );
-        continue;
-      }
-    } catch {
-    }
-
-    for (const pkg of batch) {
-      let installed = false;
-      const pkgErrors: string[] = [];
-      for (const manager of ['pip', 'uv'] as const) {
-        try {
-          const single = await installWorkspacePackages(workspaceId, manager, [pkg]);
-          const singleOut = `${single.stdout}\n${single.stderr}`.trim();
-          if (singleOut) pkgErrors.push(`[${manager}:${pkg}] ${singleOut.slice(-1000)}`);
-          if (single.exit_code === 0) {
-            installed = true;
-            break;
-          }
-        } catch (err) {
-          pkgErrors.push(
-            `[${manager}:${pkg}] ${err instanceof Error ? err.message : 'install failed'}`,
+    for (const manager of ['uv', 'pip'] as const) {
+      if (remaining.length === 0) break;
+      try {
+        const res = await installWorkspacePackages(workspaceId, manager, remaining);
+        const output = `${res.stdout}\n${res.stderr}`.trim();
+        if (output) result.outputs.push(output.slice(-4000));
+        if (res.exit_code === 0) {
+          result.installedPackages.push(...remaining);
+          newlyInstalledMarkerTags.push(
+            ...remaining.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
           );
+          remaining = [];
+          break;
         }
+        const succeeded = Array.isArray(res.packages) ? res.packages : [];
+        if (succeeded.length > 0) {
+          const succeededSet = new Set(succeeded.map((p) => p.toLowerCase()));
+          const matched = remaining.filter((p) => succeededSet.has(p.toLowerCase()));
+          if (matched.length > 0) {
+            result.installedPackages.push(...matched);
+            newlyInstalledMarkerTags.push(
+              ...matched.map((pkg) => (pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase())),
+            );
+            remaining = remaining.filter((p) => !succeededSet.has(p.toLowerCase()));
+          }
+        }
+        if (res.stderr.trim()) {
+          batchErrors.push(`[${manager}] ${res.stderr.trim().slice(-1500)}`);
+        }
+      } catch (err) {
+        batchErrors.push(`[${manager}] ${err instanceof Error ? err.message : 'install failed'}`);
       }
-      if (installed) {
-        result.installedPackages.push(pkg);
-        newlyInstalledMarkerTags.push(
-          pyVer !== 'unknown' ? `${pyVer}:${pkg.toLowerCase()}` : pkg.toLowerCase(),
-        );
-      } else {
-        result.failedPackages.push(pkg);
-        if (pkgErrors.length > 0) {
-          result.outputs.push(pkgErrors.join('\n').slice(-4000));
-        }
+    }
+
+    if (remaining.length > 0) {
+      result.failedPackages.push(...remaining);
+      if (batchErrors.length > 0) {
+        result.outputs.push(batchErrors.join('\n').slice(-4000));
       }
     }
   }

@@ -87,6 +87,16 @@ import {
   type WorkspaceRuntimeEntry,
 } from './lib/workspaceApi';
 import {
+  deleteIdeAppRemote,
+  fetchIdeBootstrap,
+  migrateIdeStateToDb,
+  saveIdeAppFieldRemote,
+  saveIdeMetaRemote,
+  saveIdeSnapshotRemote,
+  sendIdeSnapshotBeacon,
+  type IdeBootstrapResponse,
+} from './lib/ideStorageApi';
+import {
   MAX_AGENT_FILES,
   computePreviewAssetSignature,
   detectProjectRunCommand,
@@ -530,140 +540,148 @@ function computeDependencyFilesHash(files: Record<string, WorkspaceFile>): strin
   return entries.join('|');
 }
 
-function readFilesStorage(
-  key: string,
+function normalizeFilesMap(
+  raw: unknown,
   fallback: Record<string, WorkspaceFile>,
 ): Record<string, WorkspaceFile> {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) return fallback;
-    const clean: Record<string, WorkspaceFile> = {};
-    for (const entryKey of Object.keys(parsed)) {
-      if (entryKey === '__proto__' || entryKey === 'constructor' || entryKey === 'prototype') {
-        continue;
-      }
-      const item = parsed[entryKey];
-      if (!isPlainRecord(item)) continue;
-      if (
-        typeof item.name === 'string' &&
-        item.name === entryKey &&
-        typeof item.content === 'string' &&
-        typeof item.language === 'string'
-      ) {
-        clean[entryKey] = {
-          name: entryKey,
-          content: item.content,
-          language: item.language,
-          category:
-            item.category === 'packager' || item.category === 'root'
-              ? item.category
-              : getFileCategory(entryKey),
-          modifiedAt: isFiniteNumber(item.modifiedAt) ? item.modifiedAt : Date.now(),
-        };
-      }
+  if (!isPlainRecord(raw)) return fallback;
+  const clean: Record<string, WorkspaceFile> = {};
+  for (const entryKey of Object.keys(raw)) {
+    if (entryKey === '__proto__' || entryKey === 'constructor' || entryKey === 'prototype') {
+      continue;
     }
-    return clean;
-  } catch {
-    return fallback;
+    const item = raw[entryKey];
+    if (!isPlainRecord(item)) continue;
+    if (
+      typeof item.name === 'string' &&
+      item.name === entryKey &&
+      typeof item.content === 'string' &&
+      typeof item.language === 'string'
+    ) {
+      clean[entryKey] = {
+        name: entryKey,
+        content: item.content,
+        language: item.language,
+        category:
+          item.category === 'packager' || item.category === 'root'
+            ? item.category
+            : getFileCategory(entryKey),
+        modifiedAt: isFiniteNumber(item.modifiedAt) ? item.modifiedAt : Date.now(),
+      };
+    }
   }
+  return clean;
 }
 
-function readArrayStorage<T>(
-  key: string,
+function normalizeArrayValue<T>(
+  raw: unknown,
   fallback: T[],
   guard: (item: unknown) => item is T,
 ): T[] {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return fallback;
-    return parsed.filter(guard);
-  } catch {
-    return fallback;
-  }
+  if (!Array.isArray(raw)) return fallback;
+  return raw.filter(guard);
 }
 
-function readSettingsStorage(key: string, fallback: UserSettingsState): UserSettingsState {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) return fallback;
-    const fontSize: UserSettingsState['fontSize'] =
-      parsed.fontSize === 12 ||
-      parsed.fontSize === 13 ||
-      parsed.fontSize === 14 ||
-      parsed.fontSize === 16
-        ? parsed.fontSize
-        : fallback.fontSize;
-    const forwardPorts: UserSettingsState['forwardPorts'] =
-      parsed.forwardPorts === 'automatic' ||
-      parsed.forwardPorts === 'manual' ||
-      parsed.forwardPorts === 'off' ||
-      parsed.forwardPorts === 'disabled'
-        ? parsed.forwardPorts
-        : fallback.forwardPorts;
-    const indentSize: UserSettingsState['indentSize'] =
-      parsed.indentSize === 2 || parsed.indentSize === 4
-        ? parsed.indentSize
-        : fallback.indentSize;
-    return {
-      agentPosition:
-        parsed.agentPosition === 'rightSidebar' || parsed.agentPosition === 'leftSidebar'
-          ? parsed.agentPosition
-          : fallback.agentPosition,
-      agentAudio: typeof parsed.agentAudio === 'boolean' ? parsed.agentAudio : fallback.agentAudio,
-      agentPush: typeof parsed.agentPush === 'boolean' ? parsed.agentPush : fallback.agentPush,
-      autoPreview:
-        typeof parsed.autoPreview === 'boolean' ? parsed.autoPreview : fallback.autoPreview,
-      forwardPorts,
-      fontSize,
-      indentSize,
-      wordWrap: typeof parsed.wordWrap === 'boolean' ? parsed.wordWrap : fallback.wordWrap,
-      theme: parsed.theme === 'Dark' || parsed.theme === 'Light' ? parsed.theme : fallback.theme,
-    };
-  } catch {
-    return fallback;
-  }
+function normalizeSettingsValue(raw: unknown, fallback: UserSettingsState): UserSettingsState {
+  if (!isPlainRecord(raw)) return fallback;
+  const fontSize: UserSettingsState['fontSize'] =
+    raw.fontSize === 12 ||
+    raw.fontSize === 13 ||
+    raw.fontSize === 14 ||
+    raw.fontSize === 16
+      ? raw.fontSize
+      : fallback.fontSize;
+  const forwardPorts: UserSettingsState['forwardPorts'] =
+    raw.forwardPorts === 'automatic' ||
+    raw.forwardPorts === 'manual' ||
+    raw.forwardPorts === 'off' ||
+    raw.forwardPorts === 'disabled'
+      ? raw.forwardPorts
+      : fallback.forwardPorts;
+  const indentSize: UserSettingsState['indentSize'] =
+    raw.indentSize === 2 || raw.indentSize === 4 ? raw.indentSize : fallback.indentSize;
+  return {
+    agentPosition:
+      raw.agentPosition === 'rightSidebar' || raw.agentPosition === 'leftSidebar'
+        ? raw.agentPosition
+        : fallback.agentPosition,
+    agentAudio: typeof raw.agentAudio === 'boolean' ? raw.agentAudio : fallback.agentAudio,
+    agentPush: typeof raw.agentPush === 'boolean' ? raw.agentPush : fallback.agentPush,
+    autoPreview: typeof raw.autoPreview === 'boolean' ? raw.autoPreview : fallback.autoPreview,
+    forwardPorts,
+    fontSize,
+    indentSize,
+    wordWrap: typeof raw.wordWrap === 'boolean' ? raw.wordWrap : fallback.wordWrap,
+    theme: raw.theme === 'Dark' || raw.theme === 'Light' ? raw.theme : fallback.theme,
+  };
 }
 
-function readTabsStorage(
-  key: string,
+function normalizeTabsValue(
+  raw: unknown,
   files: Record<string, WorkspaceFile>,
   fallback: OpenTab[],
 ): OpenTab[] {
+  if (!Array.isArray(raw)) return fallback;
+  const valid: OpenTab[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    if (typeof item.id !== 'string' || !item.id || seenIds.has(item.id)) continue;
+    if (typeof item.title !== 'string') continue;
+    if (typeof item.pane !== 'string' || !VALID_PANES.has(item.pane as PaneType)) continue;
+    const pane = item.pane as PaneType;
+    const fileName = typeof item.fileName === 'string' ? item.fileName : undefined;
+    if (pane === 'codeEditor' && (!fileName || !hasOwnFile(files, fileName))) {
+      continue;
+    }
+    seenIds.add(item.id);
+    valid.push({
+      id: item.id,
+      pane,
+      title: item.title,
+      fileName,
+      timestamp: isFiniteNumber(item.timestamp) ? item.timestamp : Date.now(),
+    });
+  }
+  return valid.length > 0 ? valid : fallback;
+}
+
+function readLegacyLocalJson(key: string): unknown {
   try {
     const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return fallback;
-    const valid: OpenTab[] = [];
-    const seenIds = new Set<string>();
-    for (const item of parsed) {
-      if (!isPlainRecord(item)) continue;
-      if (typeof item.id !== 'string' || !item.id || seenIds.has(item.id)) continue;
-      if (typeof item.title !== 'string') continue;
-      if (typeof item.pane !== 'string' || !VALID_PANES.has(item.pane as PaneType)) continue;
-      const pane = item.pane as PaneType;
-      const fileName = typeof item.fileName === 'string' ? item.fileName : undefined;
-      if (pane === 'codeEditor' && (!fileName || !hasOwnFile(files, fileName))) {
-        continue;
-      }
-      seenIds.add(item.id);
-      valid.push({
-        id: item.id,
-        pane,
-        title: item.title,
-        fileName,
-        timestamp: isFiniteNumber(item.timestamp) ? item.timestamp : Date.now(),
-      });
-    }
-    return valid.length > 0 ? valid : fallback;
+    if (!raw) return undefined;
+    return JSON.parse(raw) as unknown;
   } catch {
-    return fallback;
+    return undefined;
+  }
+}
+
+function hasLegacyLocalStorageData(): boolean {
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('workspace_ide_')) {
+        return true;
+      }
+    }
+  } catch {
+  }
+  return false;
+}
+
+function clearLegacyLocalStorageData(): void {
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('workspace_ide_')) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
   }
 }
 
@@ -803,77 +821,27 @@ function isWorkspaceAppRecord(v: unknown): v is WorkspaceAppRecord {
   );
 }
 
-function buildInitialLegacyAppRecord(): WorkspaceAppRecord {
-  const legacyFiles = readFilesStorage(STORAGE_KEYS.files, DEFAULT_FILES);
-  const meta = inferAppMetaFromFiles(legacyFiles);
-  let legacyCloudId: string | null = null;
-  try {
-    legacyCloudId = window.localStorage.getItem(STORAGE_KEYS.cloudWorkspaceId) || null;
-  } catch {
-    legacyCloudId = null;
+function normalizeAppsList(rawApps: unknown[]): WorkspaceAppRecord[] {
+  const seen = new Set<string>();
+  const clean: WorkspaceAppRecord[] = [];
+  for (const item of rawApps) {
+    if (!isWorkspaceAppRecord(item) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    clean.push({
+      ...item,
+      description: typeof item.description === 'string' ? item.description : '',
+      lastOpenedAt: isFiniteNumber(item.lastOpenedAt) ? item.lastOpenedAt : item.updatedAt,
+      fileCount: isFiniteNumber(item.fileCount) ? item.fileCount : 0,
+      languages: Array.isArray(item.languages)
+        ? item.languages.filter((l): l is string => typeof l === 'string')
+        : [],
+      cloudWorkspaceId:
+        typeof item.cloudWorkspaceId === 'string' && item.cloudWorkspaceId
+          ? item.cloudWorkspaceId
+          : null,
+    });
   }
-  const now = Date.now();
-  return {
-    id: LEGACY_APP_ID,
-    name: meta.name,
-    description: meta.description,
-    template: meta.template,
-    createdAt: now,
-    updatedAt: now,
-    lastOpenedAt: now,
-    fileCount: Object.keys(legacyFiles).length,
-    languages: extractLanguagesFromFiles(legacyFiles),
-    cloudWorkspaceId: legacyCloudId,
-  };
-}
-
-function readAppsRegistry(): { apps: WorkspaceAppRecord[]; needsPersist: boolean } {
-  const existing = readArrayStorage(APP_REGISTRY_KEY, [], isWorkspaceAppRecord);
-  if (existing.length > 0) {
-    const seen = new Set<string>();
-    const deduped: WorkspaceAppRecord[] = [];
-    for (const app of existing) {
-      if (seen.has(app.id)) continue;
-      seen.add(app.id);
-      deduped.push({
-        ...app,
-        description: typeof app.description === 'string' ? app.description : '',
-        lastOpenedAt: isFiniteNumber(app.lastOpenedAt) ? app.lastOpenedAt : app.updatedAt,
-        fileCount: isFiniteNumber(app.fileCount) ? app.fileCount : 0,
-        languages: Array.isArray(app.languages)
-          ? app.languages.filter((l): l is string => typeof l === 'string')
-          : [],
-        cloudWorkspaceId:
-          typeof app.cloudWorkspaceId === 'string' && app.cloudWorkspaceId
-            ? app.cloudWorkspaceId
-            : null,
-      });
-    }
-    if (deduped.length > 0) {
-      return { apps: deduped, needsPersist: deduped.length !== existing.length };
-    }
-  }
-  return { apps: [buildInitialLegacyAppRecord()], needsPersist: true };
-}
-
-function readInitialActiveAppId(apps: WorkspaceAppRecord[]): string {
-  try {
-    const saved = window.localStorage.getItem(ACTIVE_APP_ID_KEY);
-    if (saved && apps.some((a) => a.id === saved)) {
-      return saved;
-    }
-  } catch {
-  }
-  return apps[0]?.id ?? LEGACY_APP_ID;
-}
-
-function readInitialViewMode(): 'home' | 'ide' {
-  try {
-    const saved = window.localStorage.getItem(VIEW_MODE_KEY);
-    if (saved === 'ide') return 'ide';
-  } catch {
-  }
-  return 'home';
+  return clean;
 }
 
 interface AppSnapshotData {
@@ -909,7 +877,11 @@ function resolveInitialActiveFile(
   return Object.keys(files)[0] ?? '';
 }
 
-function loadAppSnapshot(appId: string, appRecord?: WorkspaceAppRecord | null): AppSnapshotData {
+function buildNormalizedSnapshot(
+  rawSnap: Record<string, unknown> | undefined,
+  appId: string,
+  appRecord?: WorkspaceAppRecord | null,
+): AppSnapshotData {
   const isLegacy = appId === LEGACY_APP_ID;
   const fallbackFiles = isLegacy
     ? DEFAULT_FILES
@@ -919,81 +891,46 @@ function loadAppSnapshot(appId: string, appRecord?: WorkspaceAppRecord | null): 
   const fallbackSecrets = isLegacy ? DEFAULT_SECRETS : [];
   const fallbackWorkflows = isLegacy ? DEFAULT_WORKFLOWS : [];
 
-  const files = readFilesStorage(getAppStorageKey(appId, 'files'), fallbackFiles);
-  const secrets = readArrayStorage(getAppStorageKey(appId, 'secrets'), fallbackSecrets, isSecretEntry);
-  const workflows = readArrayStorage(
-    getAppStorageKey(appId, 'workflows'),
-    fallbackWorkflows,
-    isWorkflowItem,
-  );
-  const storedChats = readArrayStorage(getAppStorageKey(appId, 'chats'), [], isChatSession);
+  const files = normalizeFilesMap(rawSnap?.files, fallbackFiles);
+  const secrets = normalizeArrayValue(rawSnap?.secrets, fallbackSecrets, isSecretEntry);
+  const workflows = normalizeArrayValue(rawSnap?.workflows, fallbackWorkflows, isWorkflowItem);
+  const storedChats = normalizeArrayValue(rawSnap?.chats, [], isChatSession);
   const chats = storedChats.length > 0 ? storedChats : [createInitialChat()];
-  const deployments = readArrayStorage(
-    getAppStorageKey(appId, 'deployments'),
-    [],
-    isDeploymentRecord,
-  );
-  const storedTabs = readTabsStorage(getAppStorageKey(appId, 'tabs'), files, DEFAULT_TABS);
+  const deployments = normalizeArrayValue(rawSnap?.deployments, [], isDeploymentRecord);
+  const storedTabs = normalizeTabsValue(rawSnap?.tabs, files, DEFAULT_TABS);
   const agentTab = storedTabs.find((t) => t.pane === 'agent') ?? {
     id: 'tab-agent',
     pane: 'agent' as const,
     title: 'Ügynök',
     timestamp: Date.now(),
   };
-  const tabs = storedTabs.some((t) => t.pane === 'agent')
-    ? storedTabs
-    : [agentTab, ...storedTabs];
-
+  const tabs = storedTabs.some((t) => t.pane === 'agent') ? storedTabs : [agentTab, ...storedTabs];
   const activeTabId = agentTab.id;
-
-  let storedActiveFile: string | null = null;
-  try {
-    const rawFile = window.localStorage.getItem(getAppStorageKey(appId, 'activeFileName'));
-    const parsed = rawFile ? (JSON.parse(rawFile) as unknown) : null;
-    if (typeof parsed === 'string' && parsed.length > 0) {
-      storedActiveFile = parsed;
-    }
-  } catch {
-  }
+  const storedActiveFile =
+    typeof rawSnap?.activeFileName === 'string' && rawSnap.activeFileName.length > 0
+      ? rawSnap.activeFileName
+      : null;
   const activeFileName = resolveInitialActiveFile(files, tabs, activeTabId, storedActiveFile);
-
-  let activeChatId = chats[0]?.id ?? '';
-  try {
-    const rawChat = window.localStorage.getItem(getAppStorageKey(appId, 'activeChatId'));
-    const parsed = rawChat ? (JSON.parse(rawChat) as unknown) : null;
-    if (typeof parsed === 'string' && chats.some((c) => c.id === parsed)) {
-      activeChatId = parsed;
-    }
-  } catch {
-  }
-
-  let cloudWorkspaceId: string | null = appRecord?.cloudWorkspaceId ?? null;
-  try {
-    const storedWs = window.localStorage.getItem(getAppStorageKey(appId, 'cloudWorkspaceId'));
-    if (storedWs) {
-      cloudWorkspaceId = storedWs;
-    }
-  } catch {
-  }
-
-  let previewPort = 3000;
-  try {
-    const rawPort = window.localStorage.getItem(getAppStorageKey(appId, 'previewPort'));
-    const strictPort = parseStrictPortString(rawPort);
-    if (strictPort !== null) {
-      previewPort = strictPort;
-    }
-  } catch {
-  }
-
-  let previewSourceMode: 'live' | 'static' = 'live';
-  try {
-    previewSourceMode =
-      window.localStorage.getItem(getAppStorageKey(appId, 'previewMode')) === 'static'
-        ? 'static'
-        : 'live';
-  } catch {
-  }
+  const activeChatId =
+    typeof rawSnap?.activeChatId === 'string' && chats.some((c) => c.id === rawSnap.activeChatId)
+      ? rawSnap.activeChatId
+      : (chats[0]?.id ?? '');
+  const cloudWorkspaceId =
+    typeof rawSnap?.cloudWorkspaceId === 'string' && rawSnap.cloudWorkspaceId.length > 0
+      ? rawSnap.cloudWorkspaceId
+      : (appRecord?.cloudWorkspaceId ?? null);
+  const rawPort = rawSnap?.previewPort;
+  const parsedPort =
+    typeof rawPort === 'number' && isValidPortNumber(rawPort)
+      ? rawPort
+      : typeof rawPort === 'string'
+        ? parseStrictPortString(rawPort)
+        : null;
+  const previewPort = parsedPort ?? 3000;
+  const previewSourceMode: 'live' | 'static' =
+    rawSnap?.previewSourceMode === 'static' || rawSnap?.previewMode === 'static'
+      ? 'static'
+      : 'live';
 
   return {
     files,
@@ -1011,91 +948,147 @@ function loadAppSnapshot(appId: string, appRecord?: WorkspaceAppRecord | null): 
   };
 }
 
-const deletedStorageKeys = new Set<string>();
-const debouncedPersistCancellers = new Set<(appId: string) => void>();
-
-function isAppScopedStorageKey(key: string, appId: string): boolean {
-  return APP_SCOPED_FIELDS.some((field) => getAppStorageKey(appId, field) === key);
+function buildStarterWorkspaceData(): {
+  app: WorkspaceAppRecord;
+  snapshot: AppSnapshotData;
+} {
+  const now = Date.now();
+  const meta = inferAppMetaFromFiles(DEFAULT_FILES);
+  const app: WorkspaceAppRecord = {
+    id: LEGACY_APP_ID,
+    name: meta.name,
+    description: meta.description,
+    template: meta.template,
+    createdAt: now,
+    updatedAt: now,
+    lastOpenedAt: now,
+    fileCount: Object.keys(DEFAULT_FILES).length,
+    languages: extractLanguagesFromFiles(DEFAULT_FILES),
+    cloudWorkspaceId: null,
+  };
+  const snapshot = buildNormalizedSnapshot(undefined, LEGACY_APP_ID, app);
+  return { app, snapshot };
 }
 
-function unblockAppStorage(appId: string): void {
-  for (const field of APP_SCOPED_FIELDS) {
-    deletedStorageKeys.delete(getAppStorageKey(appId, field));
+function extractLegacyLocalStorageBundle(): {
+  apps: WorkspaceAppRecord[];
+  activeAppId?: string;
+  viewMode: 'home' | 'ide';
+  settings: UserSettingsState;
+  sshKeys: SshKeyRecord[];
+  snapshots: Record<string, AppSnapshotData>;
+} {
+  const rawApps = readLegacyLocalJson(APP_REGISTRY_KEY);
+  let apps = Array.isArray(rawApps) ? normalizeAppsList(rawApps) : [];
+  if (apps.length === 0) {
+    const legacyFiles = normalizeFilesMap(readLegacyLocalJson(STORAGE_KEYS.files), DEFAULT_FILES);
+    const meta = inferAppMetaFromFiles(legacyFiles);
+    let legacyCloudId: string | null = null;
+    try {
+      legacyCloudId = window.localStorage.getItem(STORAGE_KEYS.cloudWorkspaceId) || null;
+    } catch {
+      legacyCloudId = null;
+    }
+    const now = Date.now();
+    apps = [
+      {
+        id: LEGACY_APP_ID,
+        name: meta.name,
+        description: meta.description,
+        template: meta.template,
+        createdAt: now,
+        updatedAt: now,
+        lastOpenedAt: now,
+        fileCount: Object.keys(legacyFiles).length,
+        languages: extractLanguagesFromFiles(legacyFiles),
+        cloudWorkspaceId: legacyCloudId,
+      },
+    ];
   }
+
+  let savedActiveId: string | undefined;
+  try {
+    const rawActive = window.localStorage.getItem(ACTIVE_APP_ID_KEY);
+    if (rawActive && apps.some((a) => a.id === rawActive)) {
+      savedActiveId = rawActive;
+    }
+  } catch {
+  }
+
+  let viewMode: 'home' | 'ide' = 'home';
+  try {
+    if (window.localStorage.getItem(VIEW_MODE_KEY) === 'ide') {
+      viewMode = 'ide';
+    }
+  } catch {
+  }
+
+  const settings = normalizeSettingsValue(
+    readLegacyLocalJson(STORAGE_KEYS.settings),
+    DEFAULT_SETTINGS,
+  );
+  const sshKeys = normalizeArrayValue(
+    readLegacyLocalJson(STORAGE_KEYS.sshKeys),
+    [],
+    isSshKeyRecord,
+  );
+
+  const snapshots: Record<string, AppSnapshotData> = {};
+  for (const app of apps) {
+    let rawWs: unknown;
+    let rawPort: unknown;
+    let rawMode: unknown;
+    try {
+      rawWs = window.localStorage.getItem(getAppStorageKey(app.id, 'cloudWorkspaceId'));
+      rawPort = window.localStorage.getItem(getAppStorageKey(app.id, 'previewPort'));
+      rawMode = window.localStorage.getItem(getAppStorageKey(app.id, 'previewMode'));
+    } catch {
+    }
+    snapshots[app.id] = buildNormalizedSnapshot(
+      {
+        files: readLegacyLocalJson(getAppStorageKey(app.id, 'files')),
+        secrets: readLegacyLocalJson(getAppStorageKey(app.id, 'secrets')),
+        workflows: readLegacyLocalJson(getAppStorageKey(app.id, 'workflows')),
+        chats: readLegacyLocalJson(getAppStorageKey(app.id, 'chats')),
+        deployments: readLegacyLocalJson(getAppStorageKey(app.id, 'deployments')),
+        tabs: readLegacyLocalJson(getAppStorageKey(app.id, 'tabs')),
+        activeTabId: readLegacyLocalJson(getAppStorageKey(app.id, 'activeTabId')),
+        activeFileName: readLegacyLocalJson(getAppStorageKey(app.id, 'activeFileName')),
+        activeChatId: readLegacyLocalJson(getAppStorageKey(app.id, 'activeChatId')),
+        cloudWorkspaceId: rawWs,
+        previewPort: rawPort,
+        previewSourceMode: rawMode,
+      },
+      app.id,
+      app,
+    );
+  }
+
+  return {
+    apps,
+    activeAppId: savedActiveId ?? apps[0]?.id,
+    viewMode,
+    settings,
+    sshKeys,
+    snapshots,
+  };
+}
+
+const deletedAppStorageIds = new Set<string>();
+const debouncedPersistCancellers = new Set<(appId: string) => void>();
+
+function unblockAppStorage(appId: string): void {
+  deletedAppStorageIds.delete(appId);
 }
 
 function cancelAndBlockAppStorage(appId: string): void {
-  for (const field of APP_SCOPED_FIELDS) {
-    deletedStorageKeys.add(getAppStorageKey(appId, field));
-  }
+  deletedAppStorageIds.add(appId);
   for (const cancel of Array.from(debouncedPersistCancellers)) {
     try {
       cancel(appId);
     } catch {
     }
   }
-}
-
-function persistAppSnapshotSync(appId: string, snapshot: AppSnapshotData): boolean {
-  unblockAppStorage(appId);
-  const entries: Array<[string, string | null]> = [
-    [getAppStorageKey(appId, 'files'), JSON.stringify(snapshot.files)],
-    [getAppStorageKey(appId, 'secrets'), JSON.stringify(snapshot.secrets)],
-    [getAppStorageKey(appId, 'workflows'), JSON.stringify(snapshot.workflows)],
-    [getAppStorageKey(appId, 'chats'), JSON.stringify(snapshot.chats)],
-    [getAppStorageKey(appId, 'deployments'), JSON.stringify(snapshot.deployments)],
-    [getAppStorageKey(appId, 'tabs'), JSON.stringify(snapshot.tabs)],
-    [getAppStorageKey(appId, 'activeTabId'), JSON.stringify(snapshot.activeTabId)],
-    [getAppStorageKey(appId, 'activeFileName'), JSON.stringify(snapshot.activeFileName)],
-    [getAppStorageKey(appId, 'activeChatId'), JSON.stringify(snapshot.activeChatId)],
-    [getAppStorageKey(appId, 'previewPort'), String(snapshot.previewPort)],
-    [getAppStorageKey(appId, 'previewMode'), snapshot.previewSourceMode],
-    [getAppStorageKey(appId, 'cloudWorkspaceId'), snapshot.cloudWorkspaceId || null],
-  ];
-
-  const previous = new Map<string, string | null>();
-  const written: string[] = [];
-  try {
-    for (const [k] of entries) {
-      previous.set(k, window.localStorage.getItem(k));
-    }
-    for (const [k, v] of entries) {
-      if (v === null) {
-        window.localStorage.removeItem(k);
-      } else {
-        window.localStorage.setItem(k, v);
-      }
-      written.push(k);
-    }
-    return true;
-  } catch {
-    for (const k of written) {
-      try {
-        const prev = previous.get(k);
-        if (prev === null || prev === undefined) {
-          window.localStorage.removeItem(k);
-        } else {
-          window.localStorage.setItem(k, prev);
-        }
-      } catch {
-      }
-    }
-    return false;
-  }
-}
-
-function removeAppStorageKeys(appId: string): { ok: boolean; failedKeys: string[] } {
-  cancelAndBlockAppStorage(appId);
-  const failedKeys: string[] = [];
-  for (const field of APP_SCOPED_FIELDS) {
-    const key = getAppStorageKey(appId, field);
-    try {
-      window.localStorage.removeItem(key);
-    } catch {
-      failedKeys.push(key);
-    }
-  }
-  return { ok: failedKeys.length === 0, failedKeys };
 }
 
 const debouncedPersistFlushers = new Set<() => void>();
@@ -1135,21 +1128,33 @@ function registerDebouncedPersistFlusher(fn: () => void): () => void {
   };
 }
 
-function useDebouncedPersist<T>(
-  key: string,
+function useDebouncedDbPersist<T>(
+  appIdScope: string | null,
+  fieldKey: string,
   value: T,
-  onQuotaError: (msg: string) => void,
+  commitValue: (targetValue: T) => Promise<void>,
+  onError: (msg: string) => void,
   delayMs = 350,
   enabled = true,
 ) {
-  const mountedRef = useRef(false);
-  const lastSavedKeyRef = useRef(key);
+  const compositeKey = appIdScope ? `${appIdScope}::${fieldKey}` : `meta::${fieldKey}`;
+  const hydratedBaselineRef = useRef(false);
+  const lastSavedKeyRef = useRef(compositeKey);
   const lastValueRef = useRef(value);
-  const pendingRef = useRef<{ key: string; value: T; timer: number; idleId: number | null } | null>(null);
-  const errorCallbackRef = useRef(onQuotaError);
+  const commitFnRef = useRef(commitValue);
+  const errorCallbackRef = useRef(onError);
+  const pendingRef = useRef<{
+    appIdScope: string | null;
+    key: string;
+    value: T;
+    commit: (val: T) => Promise<void>;
+    timer: number;
+    idleId: number | null;
+  } | null>(null);
 
   useLayoutEffect(() => {
-    errorCallbackRef.current = onQuotaError;
+    commitFnRef.current = commitValue;
+    errorCallbackRef.current = onError;
   });
 
   const cancelPending = useCallback(() => {
@@ -1157,42 +1162,38 @@ function useDebouncedPersist<T>(
     if (!pending) return;
     pendingRef.current = null;
     window.clearTimeout(pending.timer);
-    if (
-      pending.idleId !== null &&
-      typeof window.cancelIdleCallback === 'function'
-    ) {
+    if (pending.idleId !== null && typeof window.cancelIdleCallback === 'function') {
       window.cancelIdleCallback(pending.idleId);
     }
   }, []);
 
-  const commitValue = useCallback((targetKey: string, targetValue: T): boolean => {
-    if (deletedStorageKeys.has(targetKey)) {
-      return true;
-    }
-    try {
-      window.localStorage.setItem(targetKey, JSON.stringify(targetValue));
-      return true;
-    } catch (err) {
-      const msg =
-        err instanceof DOMException && err.name === 'QuotaExceededError'
-          ? 'A böngésző tárhelykvótája betelt; a legutóbbi módosítások újratöltés után elveszhetnek.'
-          : 'Nem sikerült menteni a munkaterület módosításait a böngésző tárhelyébe.';
-      errorCallbackRef.current(msg);
-      return false;
-    }
-  }, []);
+  const executeCommit = useCallback(
+    (
+      scopeAppId: string | null,
+      val: T,
+      fn: (v: T) => Promise<void>,
+    ) => {
+      if (scopeAppId && deletedAppStorageIds.has(scopeAppId)) {
+        return;
+      }
+      void fn(val).catch(() => {
+        errorCallbackRef.current('Nem sikerült menteni a módosításokat az adatbázisba.');
+      });
+    },
+    [],
+  );
 
   const flushPending = useCallback(() => {
     const pending = pendingRef.current;
     if (!pending) return;
     cancelPending();
-    commitValue(pending.key, pending.value);
-  }, [cancelPending, commitValue]);
+    executeCommit(pending.appIdScope, pending.value, pending.commit);
+  }, [cancelPending, executeCommit]);
 
   useEffect(() => {
-    const cancelForApp = (appId: string) => {
+    const cancelForApp = (targetAppId: string) => {
       const pending = pendingRef.current;
-      if (pending && isAppScopedStorageKey(pending.key, appId)) {
+      if (pending && pending.appIdScope === targetAppId) {
         cancelPending();
       }
     };
@@ -1203,16 +1204,19 @@ function useDebouncedPersist<T>(
   }, [cancelPending]);
 
   useEffect(() => {
-    if (!enabled) return;
-    if (!mountedRef.current) {
-      mountedRef.current = true;
-      lastSavedKeyRef.current = key;
+    if (!enabled) {
+      hydratedBaselineRef.current = false;
+      return;
+    }
+    if (!hydratedBaselineRef.current) {
+      hydratedBaselineRef.current = true;
+      lastSavedKeyRef.current = compositeKey;
       lastValueRef.current = value;
       return;
     }
-    if (lastSavedKeyRef.current !== key) {
+    if (lastSavedKeyRef.current !== compositeKey) {
       flushPending();
-      lastSavedKeyRef.current = key;
+      lastSavedKeyRef.current = compositeKey;
       lastValueRef.current = value;
       return;
     }
@@ -1222,12 +1226,14 @@ function useDebouncedPersist<T>(
     lastValueRef.current = value;
 
     cancelPending();
-    if (deletedStorageKeys.has(key)) {
+    if (appIdScope && deletedAppStorageIds.has(appIdScope)) {
       return;
     }
 
-    const scheduledKey = key;
+    const scheduledKey = compositeKey;
+    const scheduledAppId = appIdScope;
     const scheduledValue = value;
+    const scheduledCommit = commitFnRef.current;
     const timer = window.setTimeout(() => {
       const active = pendingRef.current;
       if (!active || active.timer !== timer) return;
@@ -1236,19 +1242,35 @@ function useDebouncedPersist<T>(
           () => {
             if (pendingRef.current?.timer !== timer) return;
             pendingRef.current = null;
-            commitValue(scheduledKey, scheduledValue);
+            executeCommit(scheduledAppId, scheduledValue, scheduledCommit);
           },
           { timeout: 1000 },
         );
         active.idleId = idleId;
       } else {
         pendingRef.current = null;
-        commitValue(scheduledKey, scheduledValue);
+        executeCommit(scheduledAppId, scheduledValue, scheduledCommit);
       }
     }, delayMs);
 
-    pendingRef.current = { key: scheduledKey, value: scheduledValue, timer, idleId: null };
-  }, [key, value, delayMs, enabled, cancelPending, commitValue, flushPending]);
+    pendingRef.current = {
+      appIdScope: scheduledAppId,
+      key: scheduledKey,
+      value: scheduledValue,
+      commit: scheduledCommit,
+      timer,
+      idleId: null,
+    };
+  }, [
+    appIdScope,
+    compositeKey,
+    value,
+    delayMs,
+    enabled,
+    cancelPending,
+    executeCommit,
+    flushPending,
+  ]);
 
   useEffect(() => {
     const unregister = registerDebouncedPersistFlusher(flushPending);
@@ -1409,30 +1431,26 @@ function persistChatMessageForInactiveApp(
   targetChatId: string,
   updater: (chat: ChatSession) => ChatSession,
   knownApps: WorkspaceAppRecord[],
+  snapshotCache: Record<string, AppSnapshotData>,
   onError: (msg: string) => void,
 ): boolean {
-  if (!knownApps.some((a) => a.id === originAppId)) {
+  if (!knownApps.some((a) => a.id === originAppId) || deletedAppStorageIds.has(originAppId)) {
     return false;
   }
-  const storageKey = getAppStorageKey(originAppId, 'chats');
-  if (deletedStorageKeys.has(storageKey)) {
-    return false;
-  }
-  try {
-    const originChats = readArrayStorage(storageKey, [], isChatSession);
-    let changed = false;
-    const updatedOrigin = originChats.map((c) => {
-      if (c.id !== targetChatId) return c;
-      changed = true;
-      return updater(c);
-    });
-    if (!changed) return false;
-    window.localStorage.setItem(storageKey, JSON.stringify(updatedOrigin));
-    return true;
-  } catch {
-    onError('Nem sikerült elmenteni a háttérben érkezett ügynök-választ a böngésző tárhelyébe.');
-    return false;
-  }
+  const snap = snapshotCache[originAppId];
+  if (!snap) return false;
+  let changed = false;
+  const updatedChats = snap.chats.map((c) => {
+    if (c.id !== targetChatId) return c;
+    changed = true;
+    return updater(c);
+  });
+  if (!changed) return false;
+  snap.chats = updatedChats;
+  void saveIdeAppFieldRemote(originAppId, 'chats', updatedChats).catch(() => {
+    onError('Nem sikerült elmenteni a háttérben érkezett ügynök-választ az adatbázisba.');
+  });
+  return true;
 }
 
 function updateWorkflowForInactiveApp(
@@ -1440,18 +1458,19 @@ function updateWorkflowForInactiveApp(
   workflowId: string,
   updater: (wf: WorkflowItem) => WorkflowItem,
   knownApps: WorkspaceAppRecord[],
+  snapshotCache: Record<string, AppSnapshotData>,
   onError: (msg: string) => void,
 ): void {
-  if (!knownApps.some((a) => a.id === originAppId)) return;
-  const key = getAppStorageKey(originAppId, 'workflows');
-  if (deletedStorageKeys.has(key)) return;
-  try {
-    const originWorkflows = readArrayStorage(key, [], isWorkflowItem);
-    const updated = originWorkflows.map((w) => (w.id === workflowId ? updater(w) : w));
-    window.localStorage.setItem(key, JSON.stringify(updated));
-  } catch {
-    onError('Nem sikerült menteni a munkafolyamat eredményét a háttérben.');
+  if (!knownApps.some((a) => a.id === originAppId) || deletedAppStorageIds.has(originAppId)) {
+    return;
   }
+  const snap = snapshotCache[originAppId];
+  if (!snap) return;
+  const updated = snap.workflows.map((w) => (w.id === workflowId ? updater(w) : w));
+  snap.workflows = updated;
+  void saveIdeAppFieldRemote(originAppId, 'workflows', updated).catch(() => {
+    onError('Nem sikerült menteni a munkafolyamat eredményét az adatbázisba.');
+  });
 }
 
 function buildStableEditorViewKey(): {
@@ -1556,50 +1575,35 @@ export default function App() {
   const [storageWarning, setStorageWarning] = useState<string>('');
   const handleStorageError = useCallback((msg: string) => setStorageWarning(msg), []);
 
-  const [initialBootstrap] = useState<{
-    apps: WorkspaceAppRecord[];
-    needsRegistryPersist: boolean;
-    activeAppId: string;
-    viewMode: 'home' | 'ide';
-    snapshot: AppSnapshotData;
-  }>(() => {
-    const registry = readAppsRegistry();
-    const initialActiveId = readInitialActiveAppId(registry.apps);
-    const activeRecord = registry.apps.find((a) => a.id === initialActiveId) ?? null;
-    return {
-      apps: registry.apps,
-      needsRegistryPersist: registry.needsPersist,
-      activeAppId: initialActiveId,
-      viewMode: readInitialViewMode(),
-      snapshot: loadAppSnapshot(initialActiveId, activeRecord),
-    };
+  const [initialStarter] = useState(() => buildStarterWorkspaceData());
+  const [isDbHydrated, setIsDbHydrated] = useState<boolean>(false);
+  const dbHydratedRef = useRef<boolean>(false);
+  const appSnapshotsCacheRef = useRef<Record<string, AppSnapshotData>>({
+    [initialStarter.app.id]: initialStarter.snapshot,
   });
-  const initialSnapshot = initialBootstrap.snapshot;
 
-  const [apps, setApps] = useState<WorkspaceAppRecord[]>(() => initialBootstrap.apps);
-  const [activeAppId, setActiveAppId] = useState<string>(() => initialBootstrap.activeAppId);
-  const [viewMode, setViewMode] = useState<'home' | 'ide'>(() => initialBootstrap.viewMode);
+  const [apps, setApps] = useState<WorkspaceAppRecord[]>(() => [initialStarter.app]);
+  const [activeAppId, setActiveAppId] = useState<string>(() => initialStarter.app.id);
+  const [viewMode, setViewMode] = useState<'home' | 'ide'>('home');
 
   const [files, setFiles] = useState<Record<string, WorkspaceFile>>(
-    () => initialSnapshot.files,
+    () => initialStarter.snapshot.files,
   );
-  const [secrets, setSecrets] = useState<SecretEntry[]>(() => initialSnapshot.secrets);
-  const [settings, setSettings] = useState<UserSettingsState>(() =>
-    readSettingsStorage(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
+  const [secrets, setSecrets] = useState<SecretEntry[]>(() => initialStarter.snapshot.secrets);
+  const [settings, setSettings] = useState<UserSettingsState>(DEFAULT_SETTINGS);
+  const [workflows, setWorkflows] = useState<WorkflowItem[]>(
+    () => initialStarter.snapshot.workflows,
   );
-  const [workflows, setWorkflows] = useState<WorkflowItem[]>(() => initialSnapshot.workflows);
-  const [chats, setChats] = useState<ChatSession[]>(() => initialSnapshot.chats);
+  const [chats, setChats] = useState<ChatSession[]>(() => initialStarter.snapshot.chats);
   const [deployments, setDeployments] = useState<DeploymentRecord[]>(
-    () => initialSnapshot.deployments,
+    () => initialStarter.snapshot.deployments,
   );
-  const [sshKeys, setSshKeys] = useState<SshKeyRecord[]>(() =>
-    readArrayStorage(STORAGE_KEYS.sshKeys, [], isSshKeyRecord),
-  );
+  const [sshKeys, setSshKeys] = useState<SshKeyRecord[]>([]);
 
-  const [tabs, setTabs] = useState<OpenTab[]>(() => initialSnapshot.tabs);
-  const [activeTabId, setActiveTabId] = useState<string>(() => initialSnapshot.activeTabId);
+  const [tabs, setTabs] = useState<OpenTab[]>(() => initialStarter.snapshot.tabs);
+  const [activeTabId, setActiveTabId] = useState<string>(() => initialStarter.snapshot.activeTabId);
   const [activeFileName, setActiveFileName] = useState<string>(
-    () => initialSnapshot.activeFileName,
+    () => initialStarter.snapshot.activeFileName,
   );
   const [revealNonce, setRevealNonce] = useState<number>(0);
   const tabButtonRefs = useRef<Record<string, HTMLDivElement>>({});
@@ -1607,7 +1611,7 @@ export default function App() {
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [previewRevision, setPreviewRevision] = useState<number>(1);
   const [committedPreviewFiles, setCommittedPreviewFiles] = useState<Record<string, WorkspaceFile>>(
-    () => initialSnapshot.files,
+    () => initialStarter.snapshot.files,
   );
   const [pipActive, setPipActive] = useState<boolean>(false);
   const [shellLines, setShellLines] = useState<string[]>([
@@ -1616,7 +1620,7 @@ export default function App() {
 
   const [e2bConfigured, setE2bConfigured] = useState<boolean | null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(
-    () => initialSnapshot.cloudWorkspaceId,
+    () => initialStarter.snapshot.cloudWorkspaceId,
   );
   const [sandboxId, setSandboxId] = useState<string | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<
@@ -1635,9 +1639,9 @@ export default function App() {
   const [savedPackageManifest, setSavedPackageManifest] =
     useState<PersistedPackageManifest | null>(null);
   const [editorViewStateVersion, setEditorViewStateVersion] = useState<number>(0);
-  const [previewPort, setPreviewPort] = useState<number>(() => initialSnapshot.previewPort);
+  const [previewPort, setPreviewPort] = useState<number>(() => initialStarter.snapshot.previewPort);
   const [previewSourceMode, setPreviewSourceMode] = useState<'live' | 'static'>(
-    () => initialSnapshot.previewSourceMode,
+    () => initialStarter.snapshot.previewSourceMode,
   );
   const [livePreviewInfo, setLivePreviewInfo] = useState<{
     url: string;
@@ -1653,7 +1657,7 @@ export default function App() {
   const [nixPackages, setNixPackages] = useState<string[]>([]);
 
   const [activeChatId, setActiveChatId] = useState<string>(
-    () => initialSnapshot.activeChatId || initialSnapshot.chats[0]?.id || '',
+    () => initialStarter.snapshot.activeChatId || initialStarter.snapshot.chats[0]?.id || '',
   );
   const [agentMode, setAgentMode] = useState<'Build' | 'Plan'>('Build');
   const [fastMode, setFastMode] = useState<boolean>(false);
@@ -1962,69 +1966,334 @@ export default function App() {
   }, [clearDeviceOverlayQueue, sandboxStatus, viewMode, workspaceId]);
 
   useEffect(() => {
-    if (initialBootstrap.needsRegistryPersist) {
-      try {
-        window.localStorage.setItem(APP_REGISTRY_KEY, JSON.stringify(initialBootstrap.apps));
-      } catch {
-        handleStorageError('Nem sikerült menteni az alkalmazásjegyzéket a böngésző tárhelyébe.');
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    const applyHydratedBootstrap = async (boot: IdeBootstrapResponse) => {
+      if (cancelled || !mountedRef.current) return;
+      let normalizedApps = normalizeAppsList(boot.apps);
+      let rawSnapshots = boot.snapshots ?? {};
+      let activeId =
+        boot.activeAppId && normalizedApps.some((a) => a.id === boot.activeAppId)
+          ? boot.activeAppId
+          : (normalizedApps[0]?.id ?? '');
+      let nextViewMode: 'home' | 'ide' = boot.viewMode === 'ide' ? 'ide' : 'home';
+      let nextSettings = normalizeSettingsValue(boot.settings, DEFAULT_SETTINGS);
+      let nextSshKeys = normalizeArrayValue(boot.sshKeys, [], isSshKeyRecord);
+
+      if (normalizedApps.length === 0) {
+        const starter = buildStarterWorkspaceData();
+        normalizedApps = [starter.app];
+        activeId = starter.app.id;
+        nextViewMode = 'home';
+        rawSnapshots = {
+          [starter.app.id]: starter.snapshot as unknown as Record<string, unknown>,
+        };
+        void saveIdeSnapshotRemote(starter.app.id, {
+          app: starter.app,
+          meta: {
+            activeAppId: starter.app.id,
+            viewMode: 'home',
+            settings: nextSettings,
+            sshKeys: nextSshKeys,
+          },
+          snapshot: starter.snapshot as unknown as Record<string, unknown>,
+        }).catch(() => undefined);
       }
-    }
-  }, [handleStorageError, initialBootstrap]);
 
-  useDebouncedPersist(APP_REGISTRY_KEY, apps, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'files'), files, handleStorageError, 500);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'secrets'), secrets, handleStorageError);
-  useDebouncedPersist(STORAGE_KEYS.settings, settings, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'workflows'), workflows, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'chats'), chats, handleStorageError, 500);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'deployments'), deployments, handleStorageError);
-  useDebouncedPersist(STORAGE_KEYS.sshKeys, sshKeys, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'tabs'), tabs, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'activeTabId'), activeTabId, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'activeFileName'), activeFileName, handleStorageError);
-  useDebouncedPersist(getAppStorageKey(activeAppId, 'activeChatId'), activeChatId, handleStorageError);
+      const nextSnapshotsCache: Record<string, AppSnapshotData> = {};
+      for (const appRec of normalizedApps) {
+        unblockAppStorage(appRec.id);
+        nextSnapshotsCache[appRec.id] = buildNormalizedSnapshot(
+          rawSnapshots[appRec.id],
+          appRec.id,
+          appRec,
+        );
+      }
+
+      const activeSnap =
+        nextSnapshotsCache[activeId] ??
+        buildNormalizedSnapshot(undefined, activeId, normalizedApps[0] ?? null);
+      nextSnapshotsCache[activeId] = activeSnap;
+      appSnapshotsCacheRef.current = nextSnapshotsCache;
+
+      const nextChatId = activeSnap.activeChatId || activeSnap.chats[0]?.id || '';
+      appsRef.current = normalizedApps;
+      activeAppIdRef.current = activeId;
+      viewModeRef.current = nextViewMode;
+      filesRef.current = activeSnap.files;
+      secretsRef.current = activeSnap.secrets;
+      settingsRef.current = nextSettings;
+      workspaceIdRef.current = activeSnap.cloudWorkspaceId;
+      tabsRef.current = activeSnap.tabs;
+      activeTabIdRef.current = activeSnap.activeTabId;
+      activeFileNameRef.current = activeSnap.activeFileName;
+      activeChatIdRef.current = nextChatId;
+      previewPortRef.current = activeSnap.previewPort;
+      previewSourceModeRef.current = activeSnap.previewSourceMode;
+      prevFilesAppIdRef.current = activeId;
+      prevFilesContentHashRef.current = Object.keys(activeSnap.files)
+        .sort()
+        .map((n) => `${n}:${hashText(activeSnap.files[n]?.content ?? '')}`)
+        .join('|');
+
+      setApps(normalizedApps);
+      setActiveAppId(activeId);
+      setViewMode(nextViewMode);
+      setSettings(nextSettings);
+      setSshKeys(nextSshKeys);
+      setFiles(activeSnap.files);
+      setCommittedPreviewFiles(activeSnap.files);
+      setSecrets(activeSnap.secrets);
+      setWorkflows(activeSnap.workflows);
+      setChats(activeSnap.chats);
+      setDeployments(activeSnap.deployments);
+      setTabs(activeSnap.tabs);
+      setActiveTabId(activeSnap.activeTabId);
+      setActiveFileName(activeSnap.activeFileName);
+      setActiveChatId(nextChatId);
+      setWorkspaceId(activeSnap.cloudWorkspaceId);
+      setPreviewPort(activeSnap.previewPort);
+      setPreviewSourceMode(activeSnap.previewSourceMode);
+
+      dbHydratedRef.current = true;
+      setIsDbHydrated(true);
+    };
+
+    const loadFromDb = async (attempt = 0) => {
+      try {
+        let boot = await fetchIdeBootstrap();
+        if (cancelled || !mountedRef.current) return;
+        const hasLegacy = hasLegacyLocalStorageData();
+        if (hasLegacy && boot.empty) {
+          const legacyBundle = extractLegacyLocalStorageBundle();
+          boot = await migrateIdeStateToDb(legacyBundle);
+        }
+        clearLegacyLocalStorageData();
+        await applyHydratedBootstrap(boot);
+      } catch {
+        if (cancelled || !mountedRef.current) return;
+        if (attempt < 5) {
+          retryTimer = window.setTimeout(() => {
+            void loadFromDb(attempt + 1);
+          }, 800 * (attempt + 1));
+          return;
+        }
+        handleStorageError('Nem sikerült csatlakozni az adatbázishoz; ideiglenes helyi állapot aktív.');
+        dbHydratedRef.current = true;
+        setIsDbHydrated(true);
+      }
+    };
+
+    void loadFromDb();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, [handleStorageError]);
+
+  useDebouncedDbPersist(
+    null,
+    'apps',
+    apps,
+    useCallback((val: WorkspaceAppRecord[]) => saveIdeMetaRemote({ apps: val }), []),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'files',
+    files,
+    useCallback(
+      (val: Record<string, WorkspaceFile>) => saveIdeAppFieldRemote(activeAppId, 'files', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    500,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'secrets',
+    secrets,
+    useCallback(
+      (val: SecretEntry[]) => saveIdeAppFieldRemote(activeAppId, 'secrets', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    null,
+    'settings',
+    settings,
+    useCallback((val: UserSettingsState) => saveIdeMetaRemote({ settings: val }), []),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'workflows',
+    workflows,
+    useCallback(
+      (val: WorkflowItem[]) => saveIdeAppFieldRemote(activeAppId, 'workflows', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'chats',
+    chats,
+    useCallback(
+      (val: ChatSession[]) => saveIdeAppFieldRemote(activeAppId, 'chats', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    500,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'deployments',
+    deployments,
+    useCallback(
+      (val: DeploymentRecord[]) => saveIdeAppFieldRemote(activeAppId, 'deployments', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    null,
+    'sshKeys',
+    sshKeys,
+    useCallback((val: SshKeyRecord[]) => saveIdeMetaRemote({ sshKeys: val }), []),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'tabs',
+    tabs,
+    useCallback((val: OpenTab[]) => saveIdeAppFieldRemote(activeAppId, 'tabs', val), [activeAppId]),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'activeTabId',
+    activeTabId,
+    useCallback(
+      (val: string) => saveIdeAppFieldRemote(activeAppId, 'activeTabId', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'activeFileName',
+    activeFileName,
+    useCallback(
+      (val: string) => saveIdeAppFieldRemote(activeAppId, 'activeFileName', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+  useDebouncedDbPersist(
+    activeAppId,
+    'activeChatId',
+    activeChatId,
+    useCallback(
+      (val: string) => saveIdeAppFieldRemote(activeAppId, 'activeChatId', val),
+      [activeAppId],
+    ),
+    handleStorageError,
+    350,
+    isDbHydrated,
+  );
+
+  const immediateMetaSavedRef = useRef<{ activeAppId?: string; viewMode?: string }>({});
+  const immediateFieldSavedRef = useRef<Map<string, unknown>>(new Map());
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(ACTIVE_APP_ID_KEY, activeAppId);
-    } catch {
-      handleStorageError('Nem sikerült menteni az aktív alkalmazás azonosítóját.');
+    if (!isDbHydrated) {
+      immediateMetaSavedRef.current.activeAppId = undefined;
+      return;
     }
-  }, [activeAppId, handleStorageError]);
+    if (immediateMetaSavedRef.current.activeAppId === undefined) {
+      immediateMetaSavedRef.current.activeAppId = activeAppId;
+      return;
+    }
+    if (immediateMetaSavedRef.current.activeAppId === activeAppId) return;
+    immediateMetaSavedRef.current.activeAppId = activeAppId;
+    void saveIdeMetaRemote({ activeAppId }).catch(() => {
+      handleStorageError('Nem sikerült menteni az aktív alkalmazás azonosítóját az adatbázisba.');
+    });
+  }, [activeAppId, handleStorageError, isDbHydrated]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(VIEW_MODE_KEY, viewMode);
-    } catch {
-      handleStorageError('Nem sikerült menteni a nézetmódot.');
+    if (!isDbHydrated) {
+      immediateMetaSavedRef.current.viewMode = undefined;
+      return;
     }
-  }, [viewMode, handleStorageError]);
+    if (immediateMetaSavedRef.current.viewMode === undefined) {
+      immediateMetaSavedRef.current.viewMode = viewMode;
+      return;
+    }
+    if (immediateMetaSavedRef.current.viewMode === viewMode) return;
+    immediateMetaSavedRef.current.viewMode = viewMode;
+    void saveIdeMetaRemote({ viewMode }).catch(() => {
+      handleStorageError('Nem sikerült menteni a nézetmódot az adatbázisba.');
+    });
+  }, [viewMode, handleStorageError, isDbHydrated]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', settings.theme === 'Dark');
   }, [settings.theme]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        getAppStorageKey(activeAppId, 'previewPort'),
-        String(previewPort),
-      );
-    } catch {
-      handleStorageError('Nem sikerült menteni az előnézeti portot.');
+    if (!isDbHydrated || deletedAppStorageIds.has(activeAppId)) return;
+    const key = `${activeAppId}::previewPort`;
+    if (!immediateFieldSavedRef.current.has(key)) {
+      immediateFieldSavedRef.current.set(key, previewPort);
+      return;
     }
-  }, [activeAppId, previewPort, handleStorageError]);
+    if (immediateFieldSavedRef.current.get(key) === previewPort) return;
+    immediateFieldSavedRef.current.set(key, previewPort);
+    void saveIdeAppFieldRemote(activeAppId, 'previewPort', previewPort).catch(() => {
+      handleStorageError('Nem sikerült menteni az előnézeti portot az adatbázisba.');
+    });
+  }, [activeAppId, previewPort, handleStorageError, isDbHydrated]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        getAppStorageKey(activeAppId, 'previewMode'),
-        previewSourceMode,
-      );
-    } catch {
-      handleStorageError('Nem sikerült menteni az előnézeti módot.');
+    if (!isDbHydrated || deletedAppStorageIds.has(activeAppId)) return;
+    const key = `${activeAppId}::previewSourceMode`;
+    if (!immediateFieldSavedRef.current.has(key)) {
+      immediateFieldSavedRef.current.set(key, previewSourceMode);
+      return;
     }
-  }, [activeAppId, previewSourceMode, handleStorageError]);
+    if (immediateFieldSavedRef.current.get(key) === previewSourceMode) return;
+    immediateFieldSavedRef.current.set(key, previewSourceMode);
+    void saveIdeAppFieldRemote(activeAppId, 'previewSourceMode', previewSourceMode).catch(() => {
+      handleStorageError('Nem sikerült menteni az előnézeti módot az adatbázisba.');
+    });
+  }, [activeAppId, previewSourceMode, handleStorageError, isDbHydrated]);
 
   const filesMetaHash = useMemo(() => {
     const names = Object.keys(files).sort();
@@ -3095,10 +3364,10 @@ export default function App() {
             }
             workspaceIdRef.current = null;
             setWorkspaceId(null);
-            try {
-              window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
-            } catch {
+            if (appSnapshotsCacheRef.current[originAppId]) {
+              appSnapshotsCacheRef.current[originAppId]!.cloudWorkspaceId = null;
             }
+            void saveIdeAppFieldRemote(originAppId, 'cloudWorkspaceId', null).catch(() => undefined);
             setApps((prev) =>
               prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
             );
@@ -3119,11 +3388,12 @@ export default function App() {
         setSandboxId(session.sandbox_id ?? null);
         setPtyReconnectNonce((n) => n + 1);
         setSavedPackageManifest(session.packages ?? null);
-        try {
-          window.localStorage.setItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'), wsId);
-        } catch {
-          handleStorageError('Nem sikerült menteni a munkaterület azonosítóját.');
+        if (appSnapshotsCacheRef.current[originAppId]) {
+          appSnapshotsCacheRef.current[originAppId]!.cloudWorkspaceId = wsId;
         }
+        void saveIdeAppFieldRemote(originAppId, 'cloudWorkspaceId', wsId).catch(() => {
+          handleStorageError('Nem sikerült menteni a munkaterület azonosítóját az adatbázisba.');
+        });
         setApps((prev) =>
           prev.map((a) =>
             a.id === originAppId
@@ -3327,11 +3597,12 @@ export default function App() {
         }
       }
       userPausedRef.current.delete(targetWsId);
-      try {
-        window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
-      } catch {
-        handleStorageError('Nem sikerült törölni a munkaterület azonosítóját a tárhelyről.');
+      if (appSnapshotsCacheRef.current[originAppId]) {
+        appSnapshotsCacheRef.current[originAppId]!.cloudWorkspaceId = null;
       }
+      void saveIdeAppFieldRemote(originAppId, 'cloudWorkspaceId', null).catch(() => {
+        handleStorageError('Nem sikerült törölni a munkaterület azonosítóját az adatbázisból.');
+      });
       setApps((prev) =>
         prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
       );
@@ -3435,6 +3706,7 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!isDbHydrated) return;
     let cancelled = false;
     let attempt = 0;
 
@@ -3475,7 +3747,7 @@ export default function App() {
         configRetryTimerRef.current = null;
       }
     };
-  }, []);
+  }, [isDbHydrated]);
 
   useEffect(() => {
     if (!workspaceId || sandboxStatus !== 'ready') {
@@ -5313,6 +5585,7 @@ export default function App() {
                 id,
                 updater,
                 appsRef.current,
+                appSnapshotsCacheRef.current,
                 handleStorageError,
               );
             }
@@ -5333,6 +5606,7 @@ export default function App() {
                 id,
                 updater,
                 appsRef.current,
+                appSnapshotsCacheRef.current,
                 handleStorageError,
               );
             }
@@ -5639,6 +5913,7 @@ export default function App() {
             targetChatId,
             (c) => ({ ...c, messages: [...c.messages, assistantMsg], updatedAt: Date.now() }),
             appsRef.current,
+            appSnapshotsCacheRef.current,
             handleStorageError,
           );
         }
@@ -5693,6 +5968,7 @@ export default function App() {
             targetChatId,
             (c) => ({ ...c, messages: [...c.messages, errMsg], updatedAt: Date.now() }),
             appsRef.current,
+            appSnapshotsCacheRef.current,
             handleStorageError,
           );
         }
@@ -5929,21 +6205,22 @@ export default function App() {
             applyActionUpdateToChats(prev, messageId, actionIndex, status, output),
           );
         } else {
-          if (!appsRef.current.some((a) => a.id === originAppId)) return;
-          try {
-            const key = getAppStorageKey(originAppId, 'chats');
-            const originChats = readArrayStorage(key, [], isChatSession);
-            const updated = applyActionUpdateToChats(
-              originChats,
-              messageId,
-              actionIndex,
-              status,
-              output,
-            );
-            window.localStorage.setItem(key, JSON.stringify(updated));
-          } catch {
-            handleStorageError('Nem sikerült menteni a művelet eredményét.');
+          if (!appsRef.current.some((a) => a.id === originAppId) || deletedAppStorageIds.has(originAppId)) {
+            return;
           }
+          const originSnap = appSnapshotsCacheRef.current[originAppId];
+          if (!originSnap) return;
+          const updated = applyActionUpdateToChats(
+            originSnap.chats,
+            messageId,
+            actionIndex,
+            status,
+            output,
+          );
+          originSnap.chats = updated;
+          void saveIdeAppFieldRemote(originAppId, 'chats', updated).catch(() => {
+            handleStorageError('Nem sikerült menteni a művelet eredményét az adatbázisba.');
+          });
         }
       };
 
@@ -6073,18 +6350,48 @@ export default function App() {
     [chats, deployments, workflows],
   );
 
+  const captureCurrentSnapshotRef = useRef(captureCurrentSnapshot);
+  useLayoutEffect(() => {
+    captureCurrentSnapshotRef.current = captureCurrentSnapshot;
+  });
+
+  useEffect(() => {
+    if (!isDbHydrated) return;
+    const onPageHide = () => {
+      const currentAppId = activeAppIdRef.current;
+      if (!currentAppId || deletedAppStorageIds.has(currentAppId)) return;
+      const snap = captureCurrentSnapshotRef.current();
+      appSnapshotsCacheRef.current[currentAppId] = snap;
+      sendIdeSnapshotBeacon(currentAppId, {
+        app: appsRef.current.find((a) => a.id === currentAppId),
+        meta: {
+          activeAppId: currentAppId,
+          viewMode: viewModeRef.current,
+          settings: settingsRef.current,
+        },
+        snapshot: snap as unknown as Record<string, unknown>,
+      });
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [isDbHydrated]);
+
   const switchWorkspaceAppState = useCallback(
     (targetId: string, openIntoIde: boolean, providedSnapshot?: AppSnapshotData) => {
       const currentId = activeAppIdRef.current;
       if (currentId !== targetId) {
         clearDeviceOverlayQueue('Alkalmazásváltás miatt megszakítva.');
         const currentSnap = captureCurrentSnapshot();
-        const savedOk = persistAppSnapshotSync(currentId, currentSnap);
-        if (!savedOk) {
-          handleStorageError(
-            'Nem sikerült teljes egészében elmenteni az előző alkalmazás állapotát.',
-          );
-        }
+        appSnapshotsCacheRef.current[currentId] = currentSnap;
+        const currentRecord = appsRef.current.find((a) => a.id === currentId);
+        void saveIdeSnapshotRemote(currentId, {
+          app: currentRecord,
+          snapshot: currentSnap as unknown as Record<string, unknown>,
+        }).catch(() => {
+          handleStorageError('Nem sikerült elmenteni az előző alkalmazás állapotát az adatbázisba.');
+        });
         const prevWsId = workspaceIdRef.current;
         if (prevWsId) {
           const prevLabel = appsRef.current.find((a) => a.id === currentId)?.name;
@@ -6116,8 +6423,17 @@ export default function App() {
         setExternalLinkedFiles({});
 
         const targetRecord = appsRef.current.find((a) => a.id === targetId) ?? null;
-        const snap = providedSnapshot ?? loadAppSnapshot(targetId, targetRecord);
+        const snap =
+          providedSnapshot ??
+          appSnapshotsCacheRef.current[targetId] ??
+          buildNormalizedSnapshot(undefined, targetId, targetRecord);
+        appSnapshotsCacheRef.current[targetId] = snap;
         const nextChatId = snap.activeChatId || snap.chats[0]?.id || '';
+        immediateFieldSavedRef.current.set(`${targetId}::previewPort`, snap.previewPort);
+        immediateFieldSavedRef.current.set(
+          `${targetId}::previewSourceMode`,
+          snap.previewSourceMode,
+        );
         activeAppIdRef.current = targetId;
         setActiveAppId(targetId);
         filesRef.current = snap.files;
@@ -6219,10 +6535,16 @@ export default function App() {
   const handleGoHome = useCallback(() => {
     clearDeviceOverlayQueue('Főoldalra lépés miatt megszakítva.');
     const currentId = activeAppIdRef.current;
-    const savedOk = persistAppSnapshotSync(currentId, captureCurrentSnapshot());
-    if (!savedOk) {
+    const currentSnap = captureCurrentSnapshot();
+    appSnapshotsCacheRef.current[currentId] = currentSnap;
+    const currentRecord = appsRef.current.find((a) => a.id === currentId);
+    void saveIdeSnapshotRemote(currentId, {
+      app: currentRecord,
+      meta: { viewMode: 'home' },
+      snapshot: currentSnap as unknown as Record<string, unknown>,
+    }).catch(() => {
       handleStorageError('Nem sikerült menteni a munkaterületet a főoldalra lépés előtt.');
-    }
+    });
     const wsId = workspaceIdRef.current;
     if (wsId) {
       const label = appsRef.current.find((a) => a.id === currentId)?.name;
@@ -6290,11 +6612,6 @@ export default function App() {
         previewPort: 3000,
         previewSourceMode: payload.template === 'web' ? 'static' : 'live',
       };
-      const savedOk = persistAppSnapshotSync(newId, newSnap);
-      if (!savedOk) {
-        handleStorageError('Az új app nem mentődött a böngésző tárhelyébe, de memóriában megnyílt.');
-      }
-
       const newRecord: WorkspaceAppRecord = {
         id: newId,
         name: payload.name,
@@ -6307,6 +6624,16 @@ export default function App() {
         languages: extractLanguagesFromFiles(templateFiles),
         cloudWorkspaceId: null,
       };
+      unblockAppStorage(newId);
+      appSnapshotsCacheRef.current[newId] = newSnap;
+      void saveIdeSnapshotRemote(newId, {
+        app: newRecord,
+        meta: { activeAppId: newId, viewMode: 'ide' },
+        snapshot: newSnap as unknown as Record<string, unknown>,
+      }).catch(() => {
+        handleStorageError('Az új app nem mentődött az adatbázisba.');
+      });
+
       appsRef.current = [newRecord, ...appsRef.current];
       setApps(appsRef.current);
       switchWorkspaceAppState(newId, true, newSnap);
@@ -6395,15 +6722,19 @@ export default function App() {
         if (remaining.length === 0) return;
         abortAndCleanupAppOperations();
         cancelAndBlockAppStorage(appId);
+        delete appSnapshotsCacheRef.current[appId];
         appsRef.current = remaining;
         setApps(remaining);
+        const nextActiveId =
+          appId === activeAppIdRef.current && remaining[0]
+            ? remaining[0].id
+            : activeAppIdRef.current;
         if (appId === activeAppIdRef.current && remaining[0]) {
           switchWorkspaceAppState(remaining[0].id, false);
         }
-        const removed = removeAppStorageKeys(appId);
-        if (!removed.ok) {
-          handleStorageError('Az app törölve lett, de néhány tárhelykulcs nem távolítható el.');
-        }
+        void deleteIdeAppRemote(appId, nextActiveId).catch(() => {
+          handleStorageError('Az app törölve lett helyben, de az adatbázisból való eltávolítás hibát jelzett.');
+        });
       };
 
       abortAndCleanupAppOperations();
@@ -6674,10 +7005,10 @@ export default function App() {
               workspaceIdRef.current = null;
               setWorkspaceId(null);
               setSandboxId(null);
-              try {
-                window.localStorage.removeItem(getAppStorageKey(originAppId, 'cloudWorkspaceId'));
-              } catch {
+              if (appSnapshotsCacheRef.current[originAppId]) {
+                appSnapshotsCacheRef.current[originAppId]!.cloudWorkspaceId = null;
               }
+              void saveIdeAppFieldRemote(originAppId, 'cloudWorkspaceId', null).catch(() => undefined);
               setApps((prev) =>
                 prev.map((a) => (a.id === originAppId ? { ...a, cloudWorkspaceId: null } : a)),
               );
@@ -7081,6 +7412,17 @@ export default function App() {
     }
   };
 
+  if (!isDbHydrated) {
+    return (
+      <div className="flex h-dvh w-screen items-center justify-center bg-[var(--ide-bg-outer)] text-[var(--ide-text-secondary)]">
+        <div className="flex items-center gap-2.5 text-sm font-medium">
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-[var(--ide-border)] border-t-[var(--ide-accent)]" />
+          <span>Munkaterület betöltése...</span>
+        </div>
+      </div>
+    );
+  }
+
   if (viewMode === 'home') {
     return (
       <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--ide-bg-outer)]">
@@ -7128,14 +7470,14 @@ export default function App() {
         Ugrás a munkaterületre
       </a>
 
-      <header className="flex h-13 items-center justify-between gap-2 border-b border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-3 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="flex h-12 sm:h-13 items-center justify-between gap-1.5 sm:gap-2 border-b border-[var(--ide-border)] bg-[var(--ide-bg-primary)] px-2 sm:px-3 shrink-0">
+        <div className="flex flex-1 items-center gap-1.5 sm:gap-2 min-w-0">
           <button
             type="button"
             onClick={handleGoHome}
             aria-label="Vissza az Appok főoldalra"
             title="Összes app"
-            className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
+            className="flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] sm:px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
           >
             <SvgIcon d={ICONS.home} size={15} />
             <span className="hidden md:inline">Appok</span>
@@ -7145,7 +7487,7 @@ export default function App() {
             type="button"
             onClick={() => setShowFileDrawer((v) => !v)}
             aria-label="Munkaterület fájljainak megnyitása"
-            className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
+            className="flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] sm:px-2.5 text-xs font-medium text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer shrink-0"
           >
             <SvgIcon d={ICONS.folder} size={16} />
             <span className="hidden sm:inline">Fájlok</span>
@@ -7154,28 +7496,30 @@ export default function App() {
           <button
             type="button"
             onClick={() => openPane('agent')}
-            className="flex items-center gap-2 min-w-0 cursor-pointer"
+            className="flex flex-1 items-center gap-1.5 sm:gap-2 min-w-[64px] cursor-pointer text-left"
           >
-            <AgentIcon size={20} />
-            <span className="truncate text-sm font-semibold tracking-tight">
+            <span className="shrink-0"><AgentIcon size={18} /></span>
+            <span className="truncate text-[13px] sm:text-sm font-semibold tracking-tight">
               {activeApp?.name ?? 'Munkaterület IDE'}
             </span>
           </button>
 
-          <span className="hidden sm:inline text-xs text-[var(--ide-text-muted)] truncate tabular-nums">
+          <span className="hidden sm:inline text-xs text-[var(--ide-text-muted)] shrink-0 tabular-nums">
             · {Object.keys(files).length} fájl
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           {activeTab && activeTab.pane !== 'agent' && (
             <button
               type="button"
               onClick={() => openPane('agent')}
-              className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+              aria-label="Ügynök megnyitása"
+              title="Ügynök"
+              className="flex h-8 w-8 min-[460px]:w-auto sm:h-9 items-center justify-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] min-[460px]:px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
             >
               <AgentIcon size={15} />
-              <span>Ügynök</span>
+              <span className="hidden min-[460px]:inline">Ügynök</span>
             </button>
           )}
 
@@ -7183,7 +7527,7 @@ export default function App() {
             type="button"
             onClick={() => void handleToggleRun()}
             aria-pressed={isRunningScript || (!workspaceId && isRunning)}
-            className={`flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
+            className={`flex h-8 sm:h-9 items-center gap-1.5 rounded-lg px-2.5 sm:px-3.5 text-xs font-semibold text-white cursor-pointer whitespace-nowrap ${
               isRunningScript || (!workspaceId && isRunning)
                 ? 'bg-[var(--ide-red)] hover:opacity-90'
                 : 'bg-[var(--ide-green)] hover:opacity-90'
@@ -7200,7 +7544,7 @@ export default function App() {
             type="button"
             onClick={() => setShowMenuDrawer(true)}
             aria-label="Menü megnyitása"
-            className="flex h-9 items-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
+            className="flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] sm:px-2.5 text-xs font-medium text-[var(--ide-text-primary)] hover:bg-[var(--ide-surface-hover)] cursor-pointer whitespace-nowrap"
           >
             <SvgIcon d={ICONS.menu} size={16} />
             <span className="hidden sm:inline">Menü</span>
@@ -7215,7 +7559,7 @@ export default function App() {
               }))
             }
             aria-label={`Váltás ${settings.theme === 'Dark' ? 'világos' : 'sötét'} témára`}
-            className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
+            className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-[var(--ide-border)] bg-[var(--ide-bg-secondary)] text-[var(--ide-text-secondary)] hover:text-[var(--ide-text-primary)] cursor-pointer"
           >
             <SvgIcon d={settings.theme === 'Dark' ? ICONS.sun : ICONS.moon} size={16} />
           </button>
