@@ -106,6 +106,12 @@ interface PreviewConsoleEntry {
 }
 
 const MAX_PREVIEW_CONSOLE_LOGS = 150;
+const ANSI_OUTPUT_RE =
+  /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+
+function stripAnsiOutput(value: string): string {
+  return value.replace(ANSI_OUTPUT_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
 
 export function PreviewPane({
   files,
@@ -3650,12 +3656,12 @@ export function DeveloperPane({
                   </div>
                   {runtimeActionLog.stdout && (
                     <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
-                      {runtimeActionLog.stdout}
+                      {stripAnsiOutput(runtimeActionLog.stdout)}
                     </pre>
                   )}
                   {runtimeActionLog.stderr && (
                     <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
-                      {runtimeActionLog.stderr}
+                      {stripAnsiOutput(runtimeActionLog.stderr)}
                     </pre>
                   )}
                 </div>
@@ -3786,12 +3792,12 @@ export function DeveloperPane({
                     </p>
                     {pyVerResult.stdout && (
                       <pre className="max-h-36 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
-                        {pyVerResult.stdout}
+                        {stripAnsiOutput(pyVerResult.stdout)}
                       </pre>
                     )}
                     {pyVerResult.stderr && (
                       <pre className="max-h-36 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
-                        {pyVerResult.stderr}
+                        {stripAnsiOutput(pyVerResult.stderr)}
                       </pre>
                     )}
                   </div>
@@ -3890,12 +3896,12 @@ export function DeveloperPane({
                     </p>
                     {pkgResult.stdout && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
-                        {pkgResult.stdout}
+                        {stripAnsiOutput(pkgResult.stdout)}
                       </pre>
                     )}
                     {pkgResult.stderr && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
-                        {pkgResult.stderr}
+                        {stripAnsiOutput(pkgResult.stderr)}
                       </pre>
                     )}
                   </div>
@@ -4126,12 +4132,12 @@ export function DeveloperPane({
                     </p>
                     {nixInstallResult.stdout && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
-                        {nixInstallResult.stdout}
+                        {stripAnsiOutput(nixInstallResult.stdout)}
                       </pre>
                     )}
                     {nixInstallResult.stderr && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
-                        {nixInstallResult.stderr}
+                        {stripAnsiOutput(nixInstallResult.stderr)}
                       </pre>
                     )}
                   </div>
@@ -4269,12 +4275,12 @@ export function DeveloperPane({
                     </p>
                     {nixInstallResult.stdout && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-text-primary)]">
-                        {nixInstallResult.stdout}
+                        {stripAnsiOutput(nixInstallResult.stdout)}
                       </pre>
                     )}
                     {nixInstallResult.stderr && (
                       <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[var(--ide-amber)]">
-                        {nixInstallResult.stderr}
+                        {stripAnsiOutput(nixInstallResult.stderr)}
                       </pre>
                     )}
                   </div>

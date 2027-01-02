@@ -26,7 +26,7 @@ import {
 import WebSocket, { WebSocketServer } from 'ws';
 import Redis from 'ioredis';
 
-dotenv.config({ path: '.env.local' });
+dotenv.config({ path: '.env.local', override: true });
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -814,8 +814,41 @@ const ENSURE_UV_SNIPPET =
 const ENSURE_PYTHON_VENV_SNIPPET =
   'WS_VENV="$HOME/.venv"; if [ ! -x "$WS_VENV/bin/python3" ]; then if command -v uv >/dev/null 2>&1; then uv venv --seed "$WS_VENV" >/dev/null 2>&1 || uv venv "$WS_VENV" >/dev/null 2>&1 || true; fi; if [ ! -x "$WS_VENV/bin/python3" ] && command -v python3 >/dev/null 2>&1; then python3 -m venv "$WS_VENV" >/dev/null 2>&1 || python3 -m venv --without-pip "$WS_VENV" >/dev/null 2>&1 || true; fi; fi; if [ -x "$WS_VENV/bin/python3" ]; then if ! "$WS_VENV/bin/python3" -m pip --version >/dev/null 2>&1; then "$WS_VENV/bin/python3" -m ensurepip --upgrade >/dev/null 2>&1 || true; fi; export VIRTUAL_ENV="$WS_VENV"; export PATH="$WS_VENV/bin:$PATH"; fi;';
 
-const ENSURE_NIX_SNIPPET =
-  'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi; if ! command -v nix >/dev/null 2>&1; then if command -v curl >/dev/null 2>&1; then curl --proto "=https" --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install linux --init none --no-confirm || { $SUDO mkdir -p /nix && $SUDO chown -R "$(id -u):$(id -g)" /nix && curl -L https://nixos.org/nix/install | sh -s -- --no-daemon --yes; }; else echo "curl is required to install Nix" >&2; exit 1; fi; fi; mkdir -p "$HOME/.config/nix"; if ! grep -q "experimental-features" "$HOME/.config/nix/nix.conf" 2>/dev/null; then echo "experimental-features = nix-command flakes" >> "$HOME/.config/nix/nix.conf"; fi; if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi; export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH";';
+const ANSI_CONTROL_REGEX = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+function stripAnsiText(input: string): string {
+  return input
+    .replace(ANSI_CONTROL_REGEX, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+}
+
+const ENSURE_NIX_SNIPPET = [
+  'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi;',
+  'if ! command -v nix >/dev/null 2>&1 && [ ! -x /nix/var/nix/profiles/default/bin/nix ] && [ ! -x "$HOME/.nix-profile/bin/nix" ]; then',
+  '  if command -v curl >/dev/null 2>&1; then',
+  '    if ! (curl --proto "=https" --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install linux --init none --no-confirm) >/tmp/ws-nix-install.log 2>&1; then',
+  '      if ! ($SUDO mkdir -p /nix && $SUDO chown -R "$(id -u):$(id -g)" /nix && curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes) >>/tmp/ws-nix-install.log 2>&1; then',
+  '        cat /tmp/ws-nix-install.log >&2; exit 1;',
+  '      fi;',
+  '    fi;',
+  '  else',
+  '    echo "curl is required to install Nix" >&2; exit 1;',
+  '  fi;',
+  'fi;',
+  'mkdir -p "$HOME/.config/nix";',
+  'if ! grep -q "experimental-features" "$HOME/.config/nix/nix.conf" 2>/dev/null; then echo "experimental-features = nix-command flakes" >> "$HOME/.config/nix/nix.conf"; fi;',
+  'if [ -d /etc/nix ] || $SUDO mkdir -p /etc/nix >/dev/null 2>&1; then if ! grep -q "experimental-features" /etc/nix/nix.conf 2>/dev/null; then echo "experimental-features = nix-command flakes" | $SUDO tee -a /etc/nix/nix.conf >/dev/null 2>&1 || true; fi; fi;',
+  'if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh >/dev/null 2>&1 || true; elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then . "$HOME/.nix-profile/etc/profile.d/nix.sh" >/dev/null 2>&1 || true; fi;',
+  'export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH";',
+  'if [ -x /nix/var/nix/profiles/default/bin/nix-daemon ] || command -v nix-daemon >/dev/null 2>&1; then',
+  '  NIX_DAEMON_BIN=$(command -v nix-daemon 2>/dev/null || echo /nix/var/nix/profiles/default/bin/nix-daemon);',
+  '  if [ ! -S /nix/var/nix/daemon-socket/socket ]; then',
+  '    $SUDO sh -c "nohup \'$NIX_DAEMON_BIN\' >/tmp/nix-daemon.log 2>&1 </dev/null &" >/dev/null 2>&1 || true;',
+  '    _nw=0; while [ ! -S /nix/var/nix/daemon-socket/socket ] && [ "$_nw" -lt 20 ]; do sleep 0.25; _nw=$((_nw + 1)); done;',
+  '  fi;',
+  'fi;',
+].join(' ');
 
 const WORKSPACE_RUNTIME_CATALOG: RuntimeCatalogSpec[] = [
   {
@@ -2168,8 +2201,8 @@ async function installPythonVersion(
     version,
     activeVersion: activePy,
     pythonVersions: after.pythonVersions,
-    stdout: res.stdout,
-    stderr: res.stderr,
+    stdout: stripAnsiText(res.stdout),
+    stderr: stripAnsiText(res.stderr),
     exit_code: res.exitCode,
   };
 }
@@ -2210,7 +2243,7 @@ async function installNixPackages(
     RUNTIME_PATH_PREFIX,
     ENSURE_SHELL_PROFILE_SNIPPET,
     ENSURE_NIX_SNIPPET,
-    `nix profile install ${flakeRefs} || nix-env -iA ${legacyRefs}`,
+    `nix --extra-experimental-features "nix-command flakes" profile install ${flakeRefs} || nix-env -iA ${legacyRefs}`,
   ].join('\n');
 
   const res = await runSandboxCommand(
@@ -2228,8 +2261,8 @@ async function installNixPackages(
   return {
     packages,
     nixPackages: after.nixPackages,
-    stdout: res.stdout,
-    stderr: res.stderr,
+    stdout: stripAnsiText(res.stdout),
+    stderr: stripAnsiText(res.stderr),
     exit_code: res.exitCode,
   };
 }
@@ -2245,12 +2278,16 @@ async function searchNixPackages(
 
   const session = await getOrAwakeSession(workspaceId);
   const quotedQuery = shellQuote(query);
+  const marker = '__WS_NIX_SEARCH_JSON__';
 
   const script = [
     RUNTIME_PATH_PREFIX,
     ENSURE_SHELL_PROFILE_SNIPPET,
     ENSURE_NIX_SNIPPET,
-    `nix search nixpkgs ${quotedQuery} --json 2>/dev/null | python3 -c "import json, sys; raw = sys.stdin.read().strip(); data = json.loads(raw) if raw else {}; print(json.dumps(dict(list(data.items())[:25])))"`,
+    `NIX_SEARCH_RAW=$(nix --extra-experimental-features "nix-command flakes" search nixpkgs ${quotedQuery} --json 2>/tmp/ws-nix-search.err) || true`,
+    `printf '%s\\n' '${marker}'`,
+    `printf '%s' "$NIX_SEARCH_RAW" | python3 -c "import json, re, sys; raw = re.sub(r'\\x1b\\[[0-9;?]*[ -/]*[@-~]', '', sys.stdin.read()).strip(); i = raw.find('{'); data = json.loads(raw[i:]) if i >= 0 else {}; print(json.dumps(dict(list(data.items())[:25])))"`,
+    `if [ -s /tmp/ws-nix-search.err ]; then cat /tmp/ws-nix-search.err >&2; fi; rm -f /tmp/ws-nix-search.err`,
   ].join('\n');
 
   const res = await runSandboxCommand(
@@ -2260,10 +2297,17 @@ async function searchNixPackages(
     180_000,
   );
 
+  const cleanStdout = stripAnsiText(res.stdout);
+  const markerIdx = cleanStdout.indexOf(marker);
+  const afterMarker =
+    markerIdx >= 0 ? cleanStdout.slice(markerIdx + marker.length).trim() : cleanStdout.trim();
+  const braceIdx = afterMarker.indexOf('{');
+  const jsonPayload = braceIdx >= 0 ? afterMarker.slice(braceIdx).trim() : '';
+
   const results: NixSearchResult[] = [];
-  if (res.stdout.trim()) {
+  if (jsonPayload) {
     try {
-      const parsed = JSON.parse(res.stdout) as Record<
+      const parsed = JSON.parse(jsonPayload) as Record<
         string,
         { pname?: string; version?: string; description?: string }
       >;
@@ -2280,9 +2324,17 @@ async function searchNixPackages(
     } catch (parseErr) {
       throw new HttpStatusError(
         502,
-        parseErr instanceof Error ? `Nix keresési kimenet feldolgozása sikertelen: ${parseErr.message}` : 'Nix keresési kimenet feldolgozása sikertelen.',
+        parseErr instanceof Error
+          ? `Nix keresési kimenet feldolgozása sikertelen: ${parseErr.message}`
+          : 'Nix keresési kimenet feldolgozása sikertelen.',
       );
     }
+  } else if (res.exitCode !== 0) {
+    const cleanErr = stripAnsiText(res.stderr).trim();
+    throw new HttpStatusError(
+      502,
+      cleanErr || 'A Nixpkgs keresés sikertelen.',
+    );
   }
 
   return { query, results };
@@ -2363,8 +2415,8 @@ async function installWorkspaceRuntime(
 
   return {
     runtime,
-    stdout: installRes.stdout,
-    stderr: installRes.stderr,
+    stdout: stripAnsiText(installRes.stdout),
+    stderr: stripAnsiText(installRes.stderr),
     exit_code: installRes.exitCode,
   };
 }
@@ -2480,16 +2532,16 @@ async function installWorkspacePackages(
     return {
       manager,
       packages,
-      stdout: result.stdout,
-      stderr: result.stderr,
+      stdout: stripAnsiText(result.stdout),
+      stderr: stripAnsiText(result.stderr),
       exit_code: result.exitCode,
     };
   }
 
   if (packages.length > 1) {
     const succeeded: string[] = [];
-    const stdoutParts: string[] = result.stdout ? [result.stdout] : [];
-    const stderrParts: string[] = result.stderr ? [result.stderr] : [];
+    const stdoutParts: string[] = result.stdout ? [stripAnsiText(result.stdout)] : [];
+    const stderrParts: string[] = result.stderr ? [stripAnsiText(result.stderr)] : [];
     for (const pkg of packages) {
       const singleRes = await runSandboxCommand(
         session.sandbox,
@@ -2500,10 +2552,10 @@ async function installWorkspacePackages(
       if (singleRes.exitCode === 0) {
         succeeded.push(pkg);
       } else if (singleRes.stderr) {
-        stderrParts.push(`${pkg}: ${singleRes.stderr}`);
+        stderrParts.push(`${pkg}: ${stripAnsiText(singleRes.stderr)}`);
       }
       if (singleRes.stdout) {
-        stdoutParts.push(singleRes.stdout);
+        stdoutParts.push(stripAnsiText(singleRes.stdout));
       }
     }
     if (succeeded.length > 0) {
@@ -2523,8 +2575,8 @@ async function installWorkspacePackages(
   return {
     manager,
     packages: [],
-    stdout: result.stdout,
-    stderr: result.stderr,
+    stdout: stripAnsiText(result.stdout),
+    stderr: stripAnsiText(result.stderr),
     exit_code: result.exitCode,
   };
 }
@@ -6159,9 +6211,17 @@ function readIdeBootstrapPayload() {
     snapshots[row.app_id]![field] = parseJsonSafe(row.value_json);
   }
 
+  const hydratedApps = apps.map((app) => {
+    if (app.cloudWorkspaceId) return app;
+    const snapWs = snapshots[app.id]?.cloudWorkspaceId;
+    return typeof snapWs === 'string' && snapWs.trim()
+      ? { ...app, cloudWorkspaceId: snapWs.trim() }
+      : app;
+  });
+
   return {
-    empty: apps.length === 0,
-    apps,
+    empty: hydratedApps.length === 0,
+    apps: hydratedApps,
     activeAppId: typeof metaMap.activeAppId === 'string' ? metaMap.activeAppId : null,
     viewMode: metaMap.viewMode === 'ide' ? 'ide' : 'home',
     settings: metaMap.settings ?? null,
@@ -6191,6 +6251,8 @@ const redisKvKey = (appId: string) => `${REDIS_PREFIX}:kv:${appId}`;
 
 let ideRedisClient: Redis | null = null;
 let ideRedisMigratedChecked = false;
+let ideRedisRetryAfter = 0;
+const REDIS_FAILURE_COOLDOWN_MS = 60_000;
 
 function getRedisConnectionUrl(): string {
   return (
@@ -6200,17 +6262,39 @@ function getRedisConnectionUrl(): string {
   );
 }
 
+function markIdeRedisUnavailable(err: unknown): void {
+  const now = Date.now();
+  const shouldLog = now >= ideRedisRetryAfter;
+  ideRedisRetryAfter = now + REDIS_FAILURE_COOLDOWN_MS;
+  if (ideRedisClient) {
+    try {
+      ideRedisClient.disconnect();
+    } catch {
+    }
+    ideRedisClient = null;
+  }
+  if (shouldLog) {
+    console.warn(
+      'Redis unavailable, falling back to SQLite:',
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
 function getIdeRedis(): Redis | null {
   const url = getRedisConnectionUrl();
-  if (!url) return null;
+  if (!url || Date.now() < ideRedisRetryAfter) return null;
   if (!ideRedisClient) {
     const client = new Redis(url, {
-      maxRetriesPerRequest: 3,
-      connectTimeout: 10_000,
+      maxRetriesPerRequest: 1,
+      connectTimeout: 3500,
+      commandTimeout: 4000,
       enableReadyCheck: true,
+      retryStrategy: () => null,
+      ...(url.startsWith('rediss://') ? { tls: { rejectUnauthorized: false } } : {}),
     });
     client.on('error', (err) => {
-      console.error('Redis connection error:', err instanceof Error ? err.message : err);
+      markIdeRedisUnavailable(err);
     });
     ideRedisClient = client;
   }
@@ -6342,18 +6426,20 @@ async function importPayloadIntoRedis(
 
 async function ensureRedisSeededFromSqlite(redis: Redis): Promise<void> {
   if (ideRedisMigratedChecked) return;
-  ideRedisMigratedChecked = true;
-  if (!fs.existsSync(IDE_STATE_DB_FILE)) return;
-  try {
-    const existingCount = await redis.hlen(REDIS_APPS_KEY);
-    if (existingCount > 0) return;
-    const sqliteData = readIdeBootstrapPayload();
-    if (!sqliteData.empty && sqliteData.apps.length > 0) {
-      await importPayloadIntoRedis(redis, sqliteData);
-    }
-  } catch (err) {
-    console.error('SQLite to Redis migration skipped:', err instanceof Error ? err.message : err);
+  if (!fs.existsSync(IDE_STATE_DB_FILE)) {
+    ideRedisMigratedChecked = true;
+    return;
   }
+  const existingCount = await redis.hlen(REDIS_APPS_KEY);
+  if (existingCount > 0) {
+    ideRedisMigratedChecked = true;
+    return;
+  }
+  const sqliteData = readIdeBootstrapPayload();
+  if (!sqliteData.empty && sqliteData.apps.length > 0) {
+    await importPayloadIntoRedis(redis, sqliteData);
+  }
+  ideRedisMigratedChecked = true;
 }
 
 async function readIdeBootstrapFromRedis(redis: Redis) {
@@ -6557,12 +6643,141 @@ async function deleteIdeAppFromRedis(
   await pipe.exec();
 }
 
+function migratePayloadToSqlite(body: Record<string, unknown>): { imported: boolean } {
+  return withIdeDbTransaction((db) => {
+    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_apps`).get() as {
+      cnt: number;
+    };
+    if (countRow.cnt > 0) {
+      return { imported: false };
+    }
+
+    const now = Date.now();
+    const upsertMeta = db.prepare(
+      `INSERT INTO ide_meta (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    );
+
+    if (typeof body.activeAppId === 'string' && body.activeAppId) {
+      upsertMeta.run('activeAppId', JSON.stringify(body.activeAppId), now);
+    }
+    if (body.viewMode === 'ide' || body.viewMode === 'home') {
+      upsertMeta.run('viewMode', JSON.stringify(body.viewMode), now);
+    }
+    if (body.settings && typeof body.settings === 'object') {
+      upsertMeta.run('settings', JSON.stringify(body.settings), now);
+    }
+    if (Array.isArray(body.sshKeys)) {
+      upsertMeta.run('sshKeys', JSON.stringify(body.sshKeys), now);
+    }
+
+    const incomingApps = Array.isArray(body.apps) ? body.apps : [];
+    for (let i = 0; i < incomingApps.length; i += 1) {
+      const item = incomingApps[i];
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.id === 'string' && rec.id) {
+          deletedIdeAppIds.delete(rec.id);
+          upsertIdeAppRow(db, rec, i);
+        }
+      }
+    }
+
+    const incomingSnapshots =
+      body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
+        ? (body.snapshots as Record<string, unknown>)
+        : {};
+    for (const [appId, rawSnap] of Object.entries(incomingSnapshots)) {
+      if (!appId || !rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) continue;
+      deletedIdeAppIds.delete(appId);
+      writeIdeSnapshotFields(db, appId, rawSnap as Record<string, unknown>, now);
+    }
+    return { imported: true };
+  });
+}
+
+function saveIdeMetaToSqlite(body: Record<string, unknown>): void {
+  withIdeDbTransaction((db) => {
+    const now = Date.now();
+    const upsertMeta = db.prepare(
+      `INSERT INTO ide_meta (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    );
+    for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+      if (body[key] !== undefined) {
+        upsertMeta.run(key, JSON.stringify(body[key]), now);
+      }
+    }
+    if (Array.isArray(body.apps)) {
+      for (let i = 0; i < body.apps.length; i += 1) {
+        const item = body.apps[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          upsertIdeAppRow(db, item as Record<string, unknown>, i);
+        }
+      }
+    }
+  });
+}
+
+function saveIdeSnapshotToSqlite(appId: string, body: Record<string, unknown>): void {
+  withIdeDbTransaction((db) => {
+    const now = Date.now();
+    if (body.app && typeof body.app === 'object' && !Array.isArray(body.app)) {
+      upsertIdeAppRow(db, body.app as Record<string, unknown>);
+    }
+    if (body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)) {
+      const metaObj = body.meta as Record<string, unknown>;
+      const upsertMeta = db.prepare(
+        `INSERT INTO ide_meta (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      );
+      for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
+        if (metaObj[key] !== undefined) {
+          upsertMeta.run(key, JSON.stringify(metaObj[key]), now);
+        }
+      }
+    }
+    const snapshotObj =
+      body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
+        ? (body.snapshot as Record<string, unknown>)
+        : body;
+    writeIdeSnapshotFields(db, appId, snapshotObj, now);
+  });
+}
+
+function saveIdeFieldToSqlite(appId: string, field: string, value: unknown): void {
+  withIdeDbTransaction((db) => {
+    writeIdeSnapshotFields(db, appId, { [field]: value }, Date.now());
+  });
+}
+
+function deleteIdeAppFromSqlite(appId: string, nextActiveAppId: string | null): void {
+  withIdeDbTransaction((db) => {
+    db.prepare(`DELETE FROM ide_app_kv WHERE app_id = ?`).run(appId);
+    db.prepare(`DELETE FROM ide_apps WHERE id = ?`).run(appId);
+    if (nextActiveAppId) {
+      db.prepare(
+        `INSERT INTO ide_meta (key, value_json, updated_at)
+         VALUES ('activeAppId', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).run(JSON.stringify(nextActiveAppId), Date.now());
+    }
+  });
+}
+
 app.get('/api/ide-state/bootstrap', async (_req, res) => {
   try {
     const redis = getIdeRedis();
     if (redis) {
-      res.json(await readIdeBootstrapFromRedis(redis));
-      return;
+      try {
+        res.json(await readIdeBootstrapFromRedis(redis));
+        return;
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
+      }
     }
     res.json(readIdeBootstrapPayload());
   } catch (err) {
@@ -6573,75 +6788,28 @@ app.get('/api/ide-state/bootstrap', async (_req, res) => {
 app.post('/api/ide-state/migrate', async (req: Request, res: Response) => {
   try {
     const body = parseRequestBodyRecord(req);
+    const result = migratePayloadToSqlite(body);
     const redis = getIdeRedis();
     if (redis) {
-      await ensureRedisSeededFromSqlite(redis);
-      const imported = await importPayloadIntoRedis(redis, {
-        apps: Array.isArray(body.apps) ? body.apps : [],
-        activeAppId: body.activeAppId,
-        viewMode: body.viewMode,
-        settings: body.settings,
-        sshKeys: Array.isArray(body.sshKeys) ? body.sshKeys : undefined,
-        snapshots:
-          body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
-            ? (body.snapshots as Record<string, unknown>)
-            : {},
-      });
-      res.json({ ok: true, imported, ...(await readIdeBootstrapFromRedis(redis)) });
-      return;
+      try {
+        await ensureRedisSeededFromSqlite(redis);
+        const imported = await importPayloadIntoRedis(redis, {
+          apps: Array.isArray(body.apps) ? body.apps : [],
+          activeAppId: body.activeAppId,
+          viewMode: body.viewMode,
+          settings: body.settings,
+          sshKeys: Array.isArray(body.sshKeys) ? body.sshKeys : undefined,
+          snapshots:
+            body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
+              ? (body.snapshots as Record<string, unknown>)
+              : {},
+        });
+        res.json({ ok: true, imported, ...(await readIdeBootstrapFromRedis(redis)) });
+        return;
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
+      }
     }
-
-    const result = withIdeDbTransaction((db) => {
-      const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_apps`).get() as {
-        cnt: number;
-      };
-      if (countRow.cnt > 0) {
-        return { imported: false };
-      }
-
-      const now = Date.now();
-      const upsertMeta = db.prepare(
-        `INSERT INTO ide_meta (key, value_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      );
-
-      if (typeof body.activeAppId === 'string' && body.activeAppId) {
-        upsertMeta.run('activeAppId', JSON.stringify(body.activeAppId), now);
-      }
-      if (body.viewMode === 'ide' || body.viewMode === 'home') {
-        upsertMeta.run('viewMode', JSON.stringify(body.viewMode), now);
-      }
-      if (body.settings && typeof body.settings === 'object') {
-        upsertMeta.run('settings', JSON.stringify(body.settings), now);
-      }
-      if (Array.isArray(body.sshKeys)) {
-        upsertMeta.run('sshKeys', JSON.stringify(body.sshKeys), now);
-      }
-
-      const incomingApps = Array.isArray(body.apps) ? body.apps : [];
-      for (let i = 0; i < incomingApps.length; i += 1) {
-        const item = incomingApps[i];
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          const rec = item as Record<string, unknown>;
-          if (typeof rec.id === 'string' && rec.id) {
-            deletedIdeAppIds.delete(rec.id);
-            upsertIdeAppRow(db, rec, i);
-          }
-        }
-      }
-
-      const incomingSnapshots =
-        body.snapshots && typeof body.snapshots === 'object' && !Array.isArray(body.snapshots)
-          ? (body.snapshots as Record<string, unknown>)
-          : {};
-      for (const [appId, rawSnap] of Object.entries(incomingSnapshots)) {
-        if (!appId || !rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) continue;
-        deletedIdeAppIds.delete(appId);
-        writeIdeSnapshotFields(db, appId, rawSnap as Record<string, unknown>, now);
-      }
-      return { imported: true };
-    });
 
     res.json({ ok: true, imported: result.imported, ...readIdeBootstrapPayload() });
   } catch (err) {
@@ -6652,34 +6820,15 @@ app.post('/api/ide-state/migrate', async (req: Request, res: Response) => {
 app.put('/api/ide-state/meta', async (req: Request, res: Response) => {
   try {
     const body = parseRequestBodyRecord(req);
+    saveIdeMetaToSqlite(body);
     const redis = getIdeRedis();
     if (redis) {
-      await saveIdeMetaToRedis(redis, body);
-      res.json({ ok: true });
-      return;
+      try {
+        await saveIdeMetaToRedis(redis, body);
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
+      }
     }
-
-    withIdeDbTransaction((db) => {
-      const now = Date.now();
-      const upsertMeta = db.prepare(
-        `INSERT INTO ide_meta (key, value_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      );
-      for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
-        if (body[key] !== undefined) {
-          upsertMeta.run(key, JSON.stringify(body[key]), now);
-        }
-      }
-      if (Array.isArray(body.apps)) {
-        for (let i = 0; i < body.apps.length; i += 1) {
-          const item = body.apps[i];
-          if (item && typeof item === 'object' && !Array.isArray(item)) {
-            upsertIdeAppRow(db, item as Record<string, unknown>, i);
-          }
-        }
-      }
-    });
     res.json({ ok: true });
   } catch (err) {
     sendRouteError(res, err, 'Nem sikerült menteni az alkalmazás metaadatait.');
@@ -6698,37 +6847,15 @@ const handleSaveIdeSnapshot = async (req: Request, res: Response) => {
       return;
     }
     const body = parseRequestBodyRecord(req);
+    saveIdeSnapshotToSqlite(appId, body);
     const redis = getIdeRedis();
     if (redis) {
-      await saveIdeSnapshotToRedis(redis, appId, body);
-      res.json({ ok: true });
-      return;
+      try {
+        await saveIdeSnapshotToRedis(redis, appId, body);
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
+      }
     }
-
-    withIdeDbTransaction((db) => {
-      const now = Date.now();
-      if (body.app && typeof body.app === 'object' && !Array.isArray(body.app)) {
-        upsertIdeAppRow(db, body.app as Record<string, unknown>);
-      }
-      if (body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)) {
-        const metaObj = body.meta as Record<string, unknown>;
-        const upsertMeta = db.prepare(
-          `INSERT INTO ide_meta (key, value_json, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        );
-        for (const key of ['activeAppId', 'viewMode', 'settings', 'sshKeys']) {
-          if (metaObj[key] !== undefined) {
-            upsertMeta.run(key, JSON.stringify(metaObj[key]), now);
-          }
-        }
-      }
-      const snapshotObj =
-        body.snapshot && typeof body.snapshot === 'object' && !Array.isArray(body.snapshot)
-          ? (body.snapshot as Record<string, unknown>)
-          : body;
-      writeIdeSnapshotFields(db, appId, snapshotObj, now);
-    });
     res.json({ ok: true });
   } catch (err) {
     sendRouteError(res, err, 'Nem sikerült menteni az app állapotát az adatbázisba.');
@@ -6751,16 +6878,15 @@ app.put('/api/ide-state/apps/:appId/field/:field', async (req: Request, res: Res
       return;
     }
     const body = parseRequestBodyRecord(req);
+    saveIdeFieldToSqlite(appId, field, body.value);
     const redis = getIdeRedis();
     if (redis) {
-      await saveIdeFieldToRedis(redis, appId, field, body.value);
-      res.json({ ok: true });
-      return;
+      try {
+        await saveIdeFieldToRedis(redis, appId, field, body.value);
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
+      }
     }
-
-    withIdeDbTransaction((db) => {
-      writeIdeSnapshotFields(db, appId, { [field]: body.value }, Date.now());
-    });
     res.json({ ok: true });
   } catch (err) {
     sendRouteError(res, err, 'Nem sikerült menteni a munkaterület mezőjét az adatbázisba.');
@@ -6779,24 +6905,15 @@ app.delete('/api/ide-state/apps/:appId', async (req: Request, res: Response) => 
       typeof req.query.nextActiveAppId === 'string' && req.query.nextActiveAppId.trim()
         ? req.query.nextActiveAppId.trim()
         : null;
+    deleteIdeAppFromSqlite(appId, nextActiveAppId);
     const redis = getIdeRedis();
     if (redis) {
-      await deleteIdeAppFromRedis(redis, appId, nextActiveAppId);
-      res.json({ ok: true });
-      return;
-    }
-
-    withIdeDbTransaction((db) => {
-      db.prepare(`DELETE FROM ide_app_kv WHERE app_id = ?`).run(appId);
-      db.prepare(`DELETE FROM ide_apps WHERE id = ?`).run(appId);
-      if (nextActiveAppId) {
-        db.prepare(
-          `INSERT INTO ide_meta (key, value_json, updated_at)
-           VALUES ('activeAppId', ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        ).run(JSON.stringify(nextActiveAppId), Date.now());
+      try {
+        await deleteIdeAppFromRedis(redis, appId, nextActiveAppId);
+      } catch (redisErr) {
+        markIdeRedisUnavailable(redisErr);
       }
-    });
+    }
     res.json({ ok: true });
   } catch (err) {
     sendRouteError(res, err, 'Nem sikerült törölni az appot az adatbázisból.');
