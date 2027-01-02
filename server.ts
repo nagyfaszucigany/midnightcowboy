@@ -1530,6 +1530,14 @@ async function createOrResumeWorkspace(opts?: {
   return promise;
 }
 
+function isWorkspaceSessionActive(
+  session: WorkspaceSession | undefined | null,
+): session is WorkspaceSession {
+  return Boolean(
+    session && (session.status === 'ready' || session.status === 'running'),
+  );
+}
+
 async function getOrAwakeSession(workspaceId: string): Promise<WorkspaceSession> {
   const inflight = inFlightAwakeByWorkspaceId.get(workspaceId);
   if (inflight) return inflight;
@@ -2796,20 +2804,41 @@ async function streamPreviewHttpProxy(
         respHeaders[key] = `${cleanPrefix}${val}`;
         return;
       }
+      try {
+        const locUrl = new URL(val);
+        if (locUrl.host === host && (locUrl.protocol === 'https:' || locUrl.protocol === 'http:')) {
+          respHeaders[key] = `${cleanPrefix}${locUrl.pathname}${locUrl.search}${locUrl.hash}`;
+          return;
+        }
+      } catch {
+      }
     }
     respHeaders[key] = val;
   });
+
+  const rewriteProxyCookie = (rawCookie: string): string => {
+    if (!cleanPrefix) return rawCookie;
+    return rawCookie
+      .replace(/;\s*Domain=[^;]*/gi, '')
+      .replace(/;\s*Path=\/([^;]*)/gi, (_m, rest: string) => {
+        const p = `/${rest}`;
+        if (p.startsWith(`${cleanPrefix}/`) || p === cleanPrefix) {
+          return `; Path=${p}`;
+        }
+        return `; Path=${cleanPrefix}${p}`;
+      });
+  };
 
   const setCookies =
     typeof response.headers.getSetCookie === 'function'
       ? response.headers.getSetCookie()
       : [];
   if (setCookies.length > 0) {
-    respHeaders['set-cookie'] = setCookies;
+    respHeaders['set-cookie'] = setCookies.map(rewriteProxyCookie);
   } else {
     const singleCookie = response.headers.get('set-cookie');
     if (singleCookie) {
-      respHeaders['set-cookie'] = singleCookie;
+      respHeaders['set-cookie'] = rewriteProxyCookie(singleCookie);
     }
   }
 
@@ -3231,7 +3260,7 @@ async function handleTerminalConnection(ws: WebSocket, workspaceId: string) {
       const ptyEnvs: Record<string, string> = {
         ...Object.fromEntries(envMap),
         VIRTUAL_ENV: '/home/user/.venv',
-        PATH: '/home/user/.venv/bin:/home/user/.local/bin:/home/user/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        PATH: '/home/user/.venv/bin:/home/user/.local/bin:/home/user/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/home/user/.cargo/bin:/usr/local/go/bin:/usr/local/zig:/usr/local/futhark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         PYTHONPATH: DEVICE_BRIDGE_ROOT,
         DEVICE_BRIDGE_DIR: DEVICE_BRIDGE_RPC_DIR,
       };
@@ -3646,12 +3675,12 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
           typeof parsed.offset === 'number' && Number.isFinite(parsed.offset)
             ? parsed.offset
             : 0;
-        if (state && state.status === 'running' && state.command !== command) {
+        if (state && state.status === 'running') {
           state.listeners.clear();
           const pidFile = buildWorkspaceRunPidFile(workspaceId);
           await runSandboxCommand(
             session.sandbox,
-            `sh -c 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) PGID=$(ps -o pgid= -p "$RP" 2>/dev/null | tr -d " "); if [ -n "$PGID" ]; then kill -TERM -"$PGID" >/dev/null 2>&1 || true; fi; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
+            `sh -c 'if [ -s ${shellQuote(pidFile)} ]; then RP=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); case "$RP" in ""|*[!0-9]*) ;; *) PGID=$(ps -o pgid= -p "$RP" 2>/dev/null | tr -d " "); if [ -n "$PGID" ]; then kill -TERM -"$PGID" >/dev/null 2>&1 || true; fi; pkill -TERM -P "$RP" >/dev/null 2>&1 || true; kill -TERM "$RP" >/dev/null 2>&1 || true ;; esac; rm -f ${shellQuote(pidFile)}; fi'`,
             WORKSPACE_ROOT,
             10_000,
           ).catch(() => undefined);
@@ -3660,11 +3689,6 @@ async function handleRunConnection(ws: WebSocket, workspaceId: string) {
             activeRuns.delete(workspaceId);
           }
           state = null;
-        }
-        if (state && state.status === 'running') {
-          detachSocket();
-          attachSocket(state, offset);
-          return;
         }
         state = await startRunState(session, workspaceId, command);
         detachSocket();
@@ -4226,7 +4250,9 @@ tail -n 60 ${shellQuote(logPath)} 2>/dev/null || true`;
   const aliveRes = pid
     ? await runSandboxCommand(
         session.sandbox,
-        `sh -c 'kill -0 ${pid} 2>/dev/null && echo ALIVE || echo DEAD'`,
+        `sh -c ${shellQuote(
+          `if kill -0 ${pid} 2>/dev/null; then FD1=$(readlink -f /proc/${pid}/fd/1 2>/dev/null || true); FD2=$(readlink -f /proc/${pid}/fd/2 2>/dev/null || true); if tr '\\0' '\\n' < /proc/${pid}/environ 2>/dev/null | grep -Fqx ${shellQuote(`WS_DEPLOY_ID=${deployId}`)} || [ "$FD1" = ${shellQuote(logPath)} ] || [ "$FD2" = ${shellQuote(logPath)} ]; then echo ALIVE; else echo DEAD; fi; else echo DEAD; fi`,
+        )}`,
         WORKSPACE_ROOT,
         5_000,
       )
@@ -4628,12 +4654,17 @@ SELECT json_build_object(
       SELECT
         c.table_name AS name,
         c.table_schema AS schema,
-        COALESCE(
-          (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', c.table_schema, c.table_name), false, true, '')))[1]::text::bigint,
-          NULLIF(s.n_live_tup, 0),
-          CASE WHEN cl.reltuples >= 0 THEN cl.reltuples::bigint ELSE 0 END,
-          0
-        )::bigint AS "rowCount",
+        CASE
+          WHEN COALESCE(cl.reltuples, 0) <= 50000 THEN
+            COALESCE(
+              (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', c.table_schema, c.table_name), false, true, '')))[1]::text::bigint,
+              NULLIF(s.n_live_tup, 0),
+              CASE WHEN cl.reltuples >= 0 THEN cl.reltuples::bigint ELSE 0 END,
+              0
+            )
+          ELSE
+            COALESCE(NULLIF(s.n_live_tup, 0), CASE WHEN cl.reltuples >= 0 THEN cl.reltuples::bigint ELSE 0 END, 0)
+        END::bigint AS "rowCount",
         (
           SELECT json_agg(json_build_object(
             'name', cols.column_name,
@@ -6252,7 +6283,9 @@ const redisKvKey = (appId: string) => `${REDIS_PREFIX}:kv:${appId}`;
 let ideRedisClient: Redis | null = null;
 let ideRedisMigratedChecked = false;
 let ideRedisRetryAfter = 0;
+let sqliteAheadOfRedisFlag: boolean | null = null;
 const REDIS_FAILURE_COOLDOWN_MS = 60_000;
+const SQLITE_AHEAD_META_KEY = '__sqlite_ahead';
 
 function getRedisConnectionUrl(): string {
   return (
@@ -6262,10 +6295,54 @@ function getRedisConnectionUrl(): string {
   );
 }
 
+function markSqliteAheadOfRedis(): void {
+  sqliteAheadOfRedisFlag = true;
+  try {
+    const db = getIdeDb();
+    db.prepare(
+      `INSERT INTO ide_meta (key, value_json, updated_at)
+       VALUES (?, '"1"', ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = '"1"', updated_at = excluded.updated_at`,
+    ).run(SQLITE_AHEAD_META_KEY, Date.now());
+  } catch {
+  }
+}
+
+function isSqliteAheadOfRedis(): boolean {
+  if (sqliteAheadOfRedisFlag !== null) {
+    return sqliteAheadOfRedisFlag;
+  }
+  try {
+    if (!fs.existsSync(IDE_STATE_DB_FILE)) {
+      sqliteAheadOfRedisFlag = false;
+      return false;
+    }
+    const db = getIdeDb();
+    const row = db
+      .prepare(`SELECT value_json FROM ide_meta WHERE key = ?`)
+      .get(SQLITE_AHEAD_META_KEY) as { value_json?: string } | undefined;
+    sqliteAheadOfRedisFlag = Boolean(row);
+    return sqliteAheadOfRedisFlag;
+  } catch {
+    return false;
+  }
+}
+
+function clearSqliteAheadOfRedis(): void {
+  sqliteAheadOfRedisFlag = false;
+  try {
+    if (!fs.existsSync(IDE_STATE_DB_FILE)) return;
+    const db = getIdeDb();
+    db.prepare(`DELETE FROM ide_meta WHERE key = ?`).run(SQLITE_AHEAD_META_KEY);
+  } catch {
+  }
+}
+
 function markIdeRedisUnavailable(err: unknown): void {
   const now = Date.now();
   const shouldLog = now >= ideRedisRetryAfter;
   ideRedisRetryAfter = now + REDIS_FAILURE_COOLDOWN_MS;
+  ideRedisMigratedChecked = false;
   if (ideRedisClient) {
     try {
       ideRedisClient.disconnect();
@@ -6291,7 +6368,6 @@ function getIdeRedis(): Redis | null {
       commandTimeout: 4000,
       enableReadyCheck: true,
       retryStrategy: () => null,
-      ...(url.startsWith('rediss://') ? { tls: { rejectUnauthorized: false } } : {}),
     });
     client.on('error', (err) => {
       markIdeRedisUnavailable(err);
@@ -6424,7 +6500,79 @@ async function importPayloadIntoRedis(
   return true;
 }
 
+async function syncSqliteStateToRedis(redis: Redis): Promise<void> {
+  const sqliteData = readIdeBootstrapPayload();
+  const existingAppIds = await redis.hkeys(REDIS_APPS_KEY);
+  const keepIds = new Set(sqliteData.apps.map((a) => a.id));
+
+  const pipe = redis.pipeline();
+  if (sqliteData.activeAppId !== null) {
+    pipe.hset(REDIS_META_KEY, 'activeAppId', JSON.stringify(sqliteData.activeAppId));
+  } else {
+    pipe.hdel(REDIS_META_KEY, 'activeAppId');
+  }
+  pipe.hset(REDIS_META_KEY, 'viewMode', JSON.stringify(sqliteData.viewMode));
+  if (sqliteData.settings !== null) {
+    pipe.hset(REDIS_META_KEY, 'settings', JSON.stringify(sqliteData.settings));
+  }
+  if (sqliteData.sshKeys !== null) {
+    pipe.hset(REDIS_META_KEY, 'sshKeys', JSON.stringify(sqliteData.sshKeys));
+  }
+
+  for (const oldId of existingAppIds) {
+    if (!keepIds.has(oldId)) {
+      pipe.hdel(REDIS_APPS_KEY, oldId);
+      pipe.del(redisKvKey(oldId));
+    }
+  }
+
+  for (let i = 0; i < sqliteData.apps.length; i += 1) {
+    const normalized = normalizeAppRecordObject(
+      sqliteData.apps[i] as unknown as Record<string, unknown>,
+      i,
+    );
+    if (normalized) {
+      deletedIdeAppIds.delete(normalized.id);
+      pipe.hset(REDIS_APPS_KEY, normalized.id, JSON.stringify(normalized));
+    }
+  }
+
+  for (const app of sqliteData.apps) {
+    const kvKey = redisKvKey(app.id);
+    pipe.del(kvKey);
+  }
+
+  for (const [appId, snap] of Object.entries(sqliteData.snapshots)) {
+    const kvKey = redisKvKey(appId);
+    if (!keepIds.has(appId)) {
+      pipe.del(kvKey);
+    }
+    for (const [rawKey, val] of Object.entries(snap)) {
+      const field = normalizeIdeAppFieldName(rawKey);
+      if (!field || val === undefined) continue;
+      if (field === 'cloudWorkspaceId') {
+        const cleanWs = typeof val === 'string' && val.trim() ? val.trim() : null;
+        if (cleanWs === null) {
+          pipe.hdel(kvKey, field);
+        } else {
+          pipe.hset(kvKey, field, JSON.stringify(cleanWs));
+        }
+      } else {
+        pipe.hset(kvKey, field, JSON.stringify(val));
+      }
+    }
+  }
+
+  await pipe.exec();
+  clearSqliteAheadOfRedis();
+}
+
 async function ensureRedisSeededFromSqlite(redis: Redis): Promise<void> {
+  if (isSqliteAheadOfRedis()) {
+    await syncSqliteStateToRedis(redis);
+    ideRedisMigratedChecked = true;
+    return;
+  }
   if (ideRedisMigratedChecked) return;
   if (!fs.existsSync(IDE_STATE_DB_FILE)) {
     ideRedisMigratedChecked = true;
@@ -6824,10 +6972,17 @@ app.put('/api/ide-state/meta', async (req: Request, res: Response) => {
     const redis = getIdeRedis();
     if (redis) {
       try {
-        await saveIdeMetaToRedis(redis, body);
+        if (isSqliteAheadOfRedis()) {
+          await syncSqliteStateToRedis(redis);
+        } else {
+          await saveIdeMetaToRedis(redis, body);
+        }
       } catch (redisErr) {
+        markSqliteAheadOfRedis();
         markIdeRedisUnavailable(redisErr);
       }
+    } else if (getRedisConnectionUrl()) {
+      markSqliteAheadOfRedis();
     }
     res.json({ ok: true });
   } catch (err) {
@@ -6851,10 +7006,17 @@ const handleSaveIdeSnapshot = async (req: Request, res: Response) => {
     const redis = getIdeRedis();
     if (redis) {
       try {
-        await saveIdeSnapshotToRedis(redis, appId, body);
+        if (isSqliteAheadOfRedis()) {
+          await syncSqliteStateToRedis(redis);
+        } else {
+          await saveIdeSnapshotToRedis(redis, appId, body);
+        }
       } catch (redisErr) {
+        markSqliteAheadOfRedis();
         markIdeRedisUnavailable(redisErr);
       }
+    } else if (getRedisConnectionUrl()) {
+      markSqliteAheadOfRedis();
     }
     res.json({ ok: true });
   } catch (err) {
@@ -6882,10 +7044,17 @@ app.put('/api/ide-state/apps/:appId/field/:field', async (req: Request, res: Res
     const redis = getIdeRedis();
     if (redis) {
       try {
-        await saveIdeFieldToRedis(redis, appId, field, body.value);
+        if (isSqliteAheadOfRedis()) {
+          await syncSqliteStateToRedis(redis);
+        } else {
+          await saveIdeFieldToRedis(redis, appId, field, body.value);
+        }
       } catch (redisErr) {
+        markSqliteAheadOfRedis();
         markIdeRedisUnavailable(redisErr);
       }
+    } else if (getRedisConnectionUrl()) {
+      markSqliteAheadOfRedis();
     }
     res.json({ ok: true });
   } catch (err) {
@@ -6909,10 +7078,17 @@ app.delete('/api/ide-state/apps/:appId', async (req: Request, res: Response) => 
     const redis = getIdeRedis();
     if (redis) {
       try {
-        await deleteIdeAppFromRedis(redis, appId, nextActiveAppId);
+        if (isSqliteAheadOfRedis()) {
+          await syncSqliteStateToRedis(redis);
+        } else {
+          await deleteIdeAppFromRedis(redis, appId, nextActiveAppId);
+        }
       } catch (redisErr) {
+        markSqliteAheadOfRedis();
         markIdeRedisUnavailable(redisErr);
       }
+    } else if (getRedisConnectionUrl()) {
+      markSqliteAheadOfRedis();
     }
     res.json({ ok: true });
   } catch (err) {
@@ -7715,11 +7891,13 @@ app.post(
           'set -e',
           `rm -rf ${shellQuote(backupWs)}`,
           `mkdir -p ${shellQuote(backupWs)}`,
-          `find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec mv -t ${shellQuote(backupWs)} -- {} +`,
+          `find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.shortcut_inputs' ! -name '.env' ! -name '.env.local' -exec mv -t ${shellQuote(backupWs)} -- {} +`,
           `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.env`)} ]; then rm -f ${shellQuote(`${tmpDir}/.env`)}; fi`,
+          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.env.local`)} ]; then rm -f ${shellQuote(`${tmpDir}/.env.local`)}; fi`,
           `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.device_bridge`)} ]; then rm -rf ${shellQuote(`${tmpDir}/.device_bridge`)}; fi`,
+          `if [ -e ${shellQuote(`${WORKSPACE_ROOT}/.shortcut_inputs`)} ]; then rm -rf ${shellQuote(`${tmpDir}/.shortcut_inputs`)}; fi`,
           `if ! cp -a ${shellQuote(tmpDir)}/. ${shellQuote(WORKSPACE_ROOT)}/; then`,
-          `  find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.env' -exec rm -rf -- {} +`,
+          `  find ${shellQuote(WORKSPACE_ROOT)} -mindepth 1 -maxdepth 1 ! -name '.device_bridge' ! -name '.shortcut_inputs' ! -name '.env' ! -name '.env.local' -exec rm -rf -- {} +`,
           `  if [ -d ${shellQuote(backupWs)} ]; then cp -a ${shellQuote(backupWs)}/. ${shellQuote(WORKSPACE_ROOT)}/ || true; fi`,
           '  exit 1',
           'fi',
@@ -8390,11 +8568,15 @@ app.post(
 );
 
 app.all(
-  '/preview-proxy/:workspaceId/:port*',
+  /^\/preview-proxy\/([^/]+)\/(\d+)(\/.*)?$/,
   async (req: Request, res: Response) => {
     try {
-      const workspaceId = String(req.params.workspaceId || '');
-      const port = Number.parseInt(String(req.params.port || '3000'), 10);
+      let workspaceId = String(req.params[0] || '');
+      try {
+        workspaceId = decodeURIComponent(workspaceId);
+      } catch {
+      }
+      const port = Number.parseInt(String(req.params[1] || '3000'), 10);
       if (!Number.isFinite(port) || port <= 0 || port > 65535) {
         res.status(400).send('Invalid preview port.');
         return;
@@ -9241,7 +9423,7 @@ async function writeDeviceRpcResponse(
   payload: { ok: boolean; result?: unknown; error?: string },
 ): Promise<void> {
   const session = sessions.get(workspaceId);
-  if (!session || session.status !== 'ready') return;
+  if (!isWorkspaceSessionActive(session)) return;
   const resPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, `${reqId}.res.json`);
   const tmpPath = posixPath.join(DEVICE_BRIDGE_RPC_DIR, `${reqId}.res.tmp`);
   try {
@@ -9270,7 +9452,7 @@ async function pollDeviceBridgeRequests(
 ): Promise<void> {
   if (hub.polling || hub.clients.size === 0) return;
   const session = sessions.get(workspaceId);
-  if (!session || session.status !== 'ready') {
+  if (!isWorkspaceSessionActive(session)) {
     scheduleNextDeviceBridgePoll(workspaceId, hub);
     return;
   }
@@ -9948,7 +10130,7 @@ app.post('/api/workspaces/:workspaceId/shortcuts/jobs/:jobId/cancel', async (req
       job.renewTimer = null;
     }
     const session = sessions.get(workspaceId);
-    if (session && session.status === 'ready') {
+    if (isWorkspaceSessionActive(session)) {
       const cleanupFiles = [job.tempCodePath, job.tempStdinPath, job.pidFile]
         .filter((p): p is string => Boolean(p))
         .map((p) => shellQuote(p))
@@ -10040,7 +10222,11 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found.' });
+        return;
+      }
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
         res.sendFile(indexHtml);
